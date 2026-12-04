@@ -591,8 +591,9 @@ static bool name_is_read(ASTNode* node, const char* name) {
             }
             return name_is_read(node->match_stmt.default_case, name);
         case AST_CASE:
-            return name_is_read(node->case_stmt.pattern, name) ||
-                   name_is_read(node->case_stmt.body,    name);
+            for (int i = 0; i < node->case_stmt.patterns->count; i++)
+                if (name_is_read(node->case_stmt.patterns->nodes[i], name)) return true;
+            return name_is_read(node->case_stmt.body, name);
         default:
             return false;
     }

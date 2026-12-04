@@ -185,12 +185,12 @@ ASTNode* ast_create_match(ASTNode* subject, ASTNodeList* cases,
     return node;                                                   // return match node
 }
 
-// case branch stores a constant pattern and a body block
-ASTNode* ast_create_case(ASTNode* pattern, ASTNode* body, int line, int column) {
+// case branch stores constant pattern alternatives and a body block
+ASTNode* ast_create_case(ASTNodeList* patterns, ASTNode* body, int line, int column) {
     ASTNode* node = ast_create_node(AST_CASE, line, column);  // create case node
-    node->case_stmt.pattern = pattern;                        // store pattern (NULL for default)
-    node->case_stmt.body = body;                              // store case body block
-    return node;                                              // return case node
+    node->case_stmt.patterns = patterns ? patterns : ast_list_create();  // store alternatives
+    node->case_stmt.body = body;                                // store case body block
+    return node;                                                // return case node
 }
 
 // await expression: unwraps a future into its underlying value at runtime
@@ -366,7 +366,9 @@ void ast_free_node(ASTNode* node) {
             ast_free_node(node->match_stmt.default_case);                  // free default case if present
             break;
         case AST_CASE:                                                     // case branch node
-            ast_free_node(node->case_stmt.pattern);                        // free pattern
+            for (int i = 0; i < node->case_stmt.patterns->count; i++)      // free each pattern
+                ast_free_node(node->case_stmt.patterns->nodes[i]);
+            ast_list_free(node->case_stmt.patterns);                       // free patterns list
             ast_free_node(node->case_stmt.body);                           // free body block
             break;
         default:                   // unknown node type

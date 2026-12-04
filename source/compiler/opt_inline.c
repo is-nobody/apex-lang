@@ -253,9 +253,12 @@ static int ast_node_count(ASTNode* node) {
             c += ast_node_count(node->match_stmt.default_case);
             return c;
         }
-        case AST_CASE:
-            return 1 + ast_node_count(node->case_stmt.pattern)
-                     + ast_node_count(node->case_stmt.body);
+        case AST_CASE: {
+            int c = 1;                                              // count case node itself
+            for (int i = 0; i < node->case_stmt.patterns->count; i++)
+                c += ast_node_count(node->case_stmt.patterns->nodes[i]);  // count each alternative
+            return c + ast_node_count(node->case_stmt.body);
+        }
         default:
             return 1;
     }

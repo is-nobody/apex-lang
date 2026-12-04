@@ -44,6 +44,7 @@ run("apex source/tests/integration/table.apex")
 run("apex source/tests/integration/import.apex")
 run("apex source/tests/integration/constant.apex")
 run("apex source/tests/integration/match.apex")
+run("apex source/tests/integration/match_or.apex")
 run("apex source/tests/integration/async_await.apex")
 
 // standard library tests

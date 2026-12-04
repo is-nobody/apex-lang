@@ -109,6 +109,7 @@
   - [Cases Are Checked from Top to Bottom](#cases-are-checked-from-top-to-bottom)
 - [Case Patterns](#case-patterns)
   - [Patterns Must Match the Subject's Type](#patterns-must-match-the-subjects-type)
+  - [Multiple Patterns with `or`](#multiple-patterns-with-or)
   - [Constants Only, No Variables or Expressions](#constants-only-no-variables-or-expressions)
   - [Empty String and Zero Are Valid Patterns](#empty-string-and-zero-are-valid-patterns)
 - [Default Case](#default-case)
@@ -2682,6 +2683,32 @@ The first case can never match, because the subject is a number and `"42"` is a 
 
 So if your subject is a number, all patterns must be numbers. If it's a string, all patterns must be strings. If it's a boolean, all patterns must be booleans. And so on.
 
+#### Multiple Patterns with `or`
+Sometimes several values should run the same block. Instead of repeating the body, list the alternatives in one case separated by `or`:
+
+```apex
+status = 402
+message = ""
+
+match status
+    case 200
+        message = "OK"
+    case 402 or 404
+        message = "Client Error"
+    case 500
+        message = "Server Error"
+    case
+        message = "Other"
+```
+
+After this runs, `message` is `"Client Error"`. The subject `402` matches the second alternative of `case 402 or 404`, so that block runs — exactly as if you had written `case 402` and `case 404` with the same body twice.
+
+The alternatives are checked in the order you write them, and only the body of the case that matched runs, once. A value appearing twice — in the same case or in different cases — is not an error; the first case that can match it wins, just like with single patterns.
+
+The same rules apply to every alternative in the list: each must be a constant (number, string, boolean, or `none`), and each must match the subject's type. A case like `case 1 or "two"` against a number subject is rejected, because `"two"` can never match a number. Only `or` separates alternatives — there is no `and` form, and commas mean something else entirely (they are an error here).
+
+The `or` in a case pattern is not the logical `or` operator. It does not evaluate booleans and does not require conditions on either side. It is purely syntax for "this case matches any of these constants", which is why plain constants are allowed on both sides of it.
+
 #### Constants Only, No Variables or Expressions
 Patterns must be literal constants. You cannot use a variable, a function call, or any expression as a pattern.
 
@@ -2920,23 +2947,17 @@ else
 
 This is the right tool for ranges. `match` is for exact values.
 
-#### 10. No Compound Patterns
-Apex `match` does not support compound patterns like `case 1, 2, 3` or `case 1 or 2`. Each case handles exactly one value.
+#### 10. No Comma Patterns
+Apex `match` does not support comma-separated patterns like `case 1, 2, 3`. To give one case several values, join them with `or` instead (see [Multiple Patterns with `or`](#multiple-patterns-with-or)):
 
 ```apex
 value = 2
 
 match value
-    case 1, 2, 3         // ERROR — compound patterns not supported
+    case 1, 2, 3         // ERROR — commas do not separate patterns
         // ...
-```
-
-If you want to match several values to the same block, you would need to write each case separately, or use an if-else chain.
-
-```apex
-// Alternative: use if-else if you need to group values
-if value == 1 or value == 2 or value == 3
-    // ...
+    case 1 or 2 or 3     // OK — 'or' separates pattern alternatives
+        // ...
 ```
 
 #### 11. No Fallthrough

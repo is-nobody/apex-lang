@@ -111,6 +111,9 @@ int jit_switch_num(Value subj, BytecodeChunk* chunk, int table_idx) {
     uint32_t h = 2166136261u;                                // FNV-1a (must match codegen)
     h ^= (uint32_t)bits;             h *= 16777619u;
     h ^= (uint32_t)(bits >> 32);     h *= 16777619u;
+    h ^= h >> 15;                                            // avalanche (must match num_sw_hash)
+    h *= 2246822519u;
+    h ^= h >> 13;
     Constant* c = &chunk->constants[table_idx];
     int idx = (int)((h ^ c->num_switch.addend) & (uint32_t)c->num_switch.mask);
     NumSwitchEntry* e = &c->num_switch.entries[idx];

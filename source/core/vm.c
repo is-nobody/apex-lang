@@ -2821,6 +2821,9 @@ bool vm_execute(VM* vm, BytecodeChunk* chunk) {
                 uint32_t h = 2166136261u;                          // FNV-1a on 64-bit pattern
                 h ^= (uint32_t)bits;             h *= 16777619u;
                 h ^= (uint32_t)(bits >> 32);     h *= 16777619u;
+                h ^= h >> 15;                                       // avalanche (must match num_sw_hash)
+                h *= 2246822519u;
+                h ^= h >> 13;
                 int idx = (int)((h ^ c->num_switch.addend) & (uint32_t)c->num_switch.mask);
                 NumSwitchEntry* e = &c->num_switch.entries[idx];
                 if (e->target >= 0 && e->bits == bits) {           // 64-bit bit-pattern equality

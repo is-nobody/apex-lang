@@ -189,9 +189,9 @@ struct ASTNode {
             ASTNode* default_case;     // default case node or NULL
         } match_stmt;
 
-        // case branch inside match, pattern is NULL for default
+        // case branch inside match, empty pattern list means default
         struct {
-            ASTNode* pattern;          // constant pattern expression (NULL for default)
+            ASTNodeList* patterns;     // constant pattern alternatives (empty for default)
             ASTNode* body;             // block node for case body
         } case_stmt;
 
@@ -279,8 +279,8 @@ ASTNode* ast_create_ternary(ASTNode* condition, ASTNode* true_expr, ASTNode* fal
 ASTNode* ast_create_match(ASTNode* subject, ASTNodeList* cases,
                           ASTNode* default_case, int line, int column);
 
-// creates a case branch node
-ASTNode* ast_create_case(ASTNode* pattern, ASTNode* body, int line, int column);
+// creates a case branch node, patterns list is empty for the default case
+ASTNode* ast_create_case(ASTNodeList* patterns, ASTNode* body, int line, int column);
 
 // creates an await expression wrapping a future-producing subexpression
 ASTNode* ast_create_await(ASTNode* expression);

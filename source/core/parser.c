@@ -33,6 +33,7 @@
 
 #define MAX_EXPR_DEPTH 256   // cap on expression nesting to prevent stack exhaustion
 #define MAX_CHAIN_DEPTH 512  // cap on single-level operator and else-if chains
+#define MAX_CASE_PATTERNS 64 // cap on 'or' alternatives in a single match case
 
 static Token* current_token(Parser* parser);                         // get current token without consuming
 static ASTNode* parse_statement(Parser* parser);                     // parse a single statement
@@ -2875,23 +2876,47 @@ static ASTNode* parse_match_statement(Parser* parser) {
         }
 
         Token* case_kw = advance(parser);                           // consume 'case'
-        ASTNode* pattern = NULL;                                    // NULL means default
+        ASTNodeList* patterns = ast_list_create();                  // empty list means default
 
         if (!check(parser, TOKEN_NEWLINE) && !check(parser, TOKEN_EOF) &&
             !check(parser, TOKEN_INDENT)) {
-            pattern = parse_expression(parser);                     // parse constant pattern
-            if (pattern && !is_valid_case_pattern(pattern)) {
-                parser_error_at(parser, pattern->line, pattern->column, get_node_len(pattern),
-                                "Match case pattern must be a number, string, boolean, or none constant");
-            } else if (pattern && subject_type_ok && parser->semantic_checks &&
-                       subject_type != TYPE_ANY && subject_type != TYPE_UNKNOWN) {
-                ValueType pat_type = infer_expression_type(parser, pattern);  // infer pattern type
-                if (pat_type != TYPE_ANY && pat_type != TYPE_UNKNOWN &&
-                    pat_type != TYPE_ERROR && pat_type != subject_type) {
-                    parser_error_at(parser, pattern->line, pattern->column,
-                                    get_node_len(pattern),
-                                    "Match case pattern type %s can never match subject type %s",
-                                    type_name(pat_type), type_name(subject_type));  // unreachable case
+            while (true) {
+                ASTNode* pattern = parse_precedence(parser, PREC_OR);  // parse one constant pattern
+                if (!pattern) break;                                   // no pattern on this line
+
+                if (!is_valid_case_pattern(pattern)) {
+                    parser_error_at(parser, pattern->line, pattern->column, get_node_len(pattern),
+                                    "Match case pattern must be a number, string, boolean, or none constant");
+                } else if (subject_type_ok && parser->semantic_checks &&
+                           subject_type != TYPE_ANY && subject_type != TYPE_UNKNOWN) {
+                    ValueType pat_type = infer_expression_type(parser, pattern);  // infer pattern type
+                    if (pat_type != TYPE_ANY && pat_type != TYPE_UNKNOWN &&
+                        pat_type != TYPE_ERROR && pat_type != subject_type) {
+                        parser_error_at(parser, pattern->line, pattern->column,
+                                        get_node_len(pattern),
+                                        "Match case pattern type %s can never match subject type %s",
+                                        type_name(pat_type), type_name(subject_type));  // unreachable case
+                    }
+                }
+                ast_list_add(patterns, pattern);                      // store this alternative
+
+                if (!match(parser, TOKEN_OR)) break;                  // no 'or' separator, list done
+                Token* or_kw = &parser->tokens[parser->current - 1];  // the 'or' just consumed
+
+                if (patterns->count >= MAX_CASE_PATTERNS) {           // 'or' chain too long
+                    parser_error_at(parser, or_kw->line, or_kw->column, 2,
+                                    "Too many 'or' patterns in a case (max %d)",
+                                    MAX_CASE_PATTERNS);
+                    while (!check(parser, TOKEN_NEWLINE) &&           // skip leftover alternatives
+                           !check(parser, TOKEN_EOF)) advance(parser);
+                    break;
+                }
+
+                skip_newlines(parser);                                // allow 'or' to start a new line
+                if (!is_valid_expr_start(current_token(parser)->type)) {
+                    parser_error_at(parser, or_kw->line, or_kw->column, 2,
+                                    "Expected constant pattern after 'or'");  // dangling 'or'
+                    break;
                 }
             }
         }
@@ -2899,10 +2924,10 @@ static ASTNode* parse_match_statement(Parser* parser) {
         parser->symbols.current_scope++;                            // new scope for case body
         ASTNode* body = parse_block(parser, true, "case");          // parse indented case body
         parser_exit_scope(parser);                                  // exit case body scope
-        ASTNode* case_node = ast_create_case(pattern, body,
+        ASTNode* case_node = ast_create_case(patterns, body,
                                              case_kw->line, case_kw->column);
 
-        if (pattern == NULL) {                                      // default case
+        if (patterns->count == 0) {                                 // default case
             if (default_case) {
                 parser_error_at(parser, case_kw->line, case_kw->column, 4,
                                 "Only one default 'case' allowed");  // duplicate default

@@ -215,7 +215,7 @@ static Constant read_constant(FILE* f, long file_size) {
                 int tgt    = (int)read_u32(f);
                 int cidx   = (int)read_u32(f);
                 uint32_t idx = (h ^ addend) & mask;             // reconstruct slot
-                if (entries[idx].target >= 0) { bad = true; break; }  // collision: forged file
+                if (entries[idx].target >= 0) bad = true;       // collision: forged file
                 entries[idx].hash         = h;
                 entries[idx].target       = tgt;
                 entries[idx].case_const_idx = cidx;
@@ -258,8 +258,11 @@ static Constant read_constant(FILE* f, long file_size) {
                 uint32_t h = 2166136261u;                       // must match num_sw_hash
                 h ^= (uint32_t)bits;             h *= 16777619u;
                 h ^= (uint32_t)(bits >> 32);     h *= 16777619u;
+                h ^= h >> 15;                                   // avalanche (must match num_sw_hash)
+                h *= 2246822519u;
+                h ^= h >> 13;
                 uint32_t idx = (h ^ addend) & mask;
-                if (entries[idx].target >= 0) { bad = true; break; }
+                if (entries[idx].target >= 0) bad = true;        // collision: forged file
                 entries[idx].bits   = bits;
                 entries[idx].target = tgt;
             }
