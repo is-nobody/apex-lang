@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stdarg.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -32,6 +33,63 @@ static int utf8_char_bytes(unsigned char c) {
     return 1;                          // fallback
 }
 
+// in-memory capture state so callers can probe for errors without printing
+static bool capture_active = false;    // true while errors are captured
+static char* capture_buf = NULL;       // growable buffer for captured text
+static size_t capture_len = 0;         // used bytes in the buffer
+static size_t capture_cap = 0;         // allocated bytes in the buffer
+
+// routes a chunk of error output to stderr or the capture buffer
+static void error_emit(const char* text, size_t len) {
+    if (!capture_active) {                        // not capturing: print directly
+        fwrite(text, 1, len, stderr);
+        return;
+    }
+    if (capture_len + len + 1 > capture_cap) {    // need more room
+        size_t want = capture_cap ? capture_cap : 256;   // start at 256 bytes
+        while (want < capture_len + len + 1) want *= 2;  // double until it fits
+        char* grown = (char*)realloc(capture_buf, want); // grow the buffer
+        if (!grown) return;                       // out of memory: drop the text
+        capture_buf = grown;                      // keep the new allocation
+        capture_cap = want;                       // and its capacity
+    }
+    memcpy(capture_buf + capture_len, text, len); // append the chunk
+    capture_len += len;                           // advance the length
+    capture_buf[capture_len] = '\0';              // keep it null terminated
+}
+
+// formatted variant of error_emit
+static void error_emitf(const char* format, ...) {
+    char buf[1024];                               // bounded formatting buffer
+    va_list args;                                 // variadic arguments list
+    va_start(args, format);                       // start variadic processing
+    int n = vsnprintf(buf, sizeof(buf), format, args);  // format into the buffer
+    va_end(args);                                 // end variadic processing
+    if (n < 0) return;                            // formatting failed
+    if ((size_t)n >= sizeof(buf)) n = sizeof(buf) - 1;  // clamp to buffer size
+    error_emit(buf, (size_t)n);                   // emit the formatted text
+}
+
+void errors_begin_capture(void) {
+    capture_active = true;                        // start routing to the buffer
+    capture_len = 0;                              // discard previous content
+    if (capture_buf) capture_buf[0] = '\0';       // empty the string view
+}
+
+const char* errors_get_captured(size_t* out_len) {
+    if (out_len) *out_len = capture_len;          // report the length
+    return capture_buf ? capture_buf : "";        // never return null
+}
+
+void errors_end_capture(bool replay) {
+    capture_active = false;                       // stop capturing
+    if (replay && capture_buf && capture_len > 0) {  // caller wants the text shown
+        fwrite(capture_buf, 1, capture_len, stderr);  // print what was captured
+        fflush(stderr);                           // flush before the next prompt
+    }
+    capture_len = 0;                              // reset for the next capture
+}
+
 // prints a formatted error with source context and highlighted underline
 void print_error_with_context(const char* filename, const char* source, 
                               int line, int col, int len, 
@@ -54,13 +112,13 @@ void print_error_with_context(const char* filename, const char* source,
     const char* line_end = line_start;                                        // end of line pointer
     while (*line_end && *line_end != '\n' && *line_end != '\r') line_end++;   // find line terminator
     int line_byte_len = (int)(line_end - line_start);                         // line length in bytes
-
+    
     // copy the line
     char* line_buf = (char*)malloc(line_byte_len + 1);                        // allocate line buffer
     if (!line_buf) return;                                                    // allocation failed
     memcpy(line_buf, line_start, line_byte_len);                              // copy line content
     line_buf[line_byte_len] = '\0';                                           // null terminate
-
+    
     // add artificial spaces if error position extends past end of line
     if (col + len > (int)strlen(line_buf)) {
         int extra = 10;                                                       // extra spaces to append
@@ -72,64 +130,66 @@ void print_error_with_context(const char* filename, const char* source,
         }
     }
 
-    fprintf(stderr, "%s in %s on line %d:\n", type, filename, line);          // print error header
-
+    error_emitf("%s in %s on line %d:\n", type, filename, line);              // error header
+    
     // col and len are in characters, convert to byte offsets
-    int char_count = 0;                                                       // character counter
-    int byte_pos = 0;                                                         // byte position
-    int err_start_byte = 0;                                                   // error start byte offset
-    int err_end_byte = line_byte_len;                                         // error end byte offset
+    int char_count = 0;                                    // character counter
+    int byte_pos = 0;                                      // byte position
+    int err_start_byte = 0;                                // error start byte offset
+    int err_end_byte = line_byte_len;                      // error end byte offset
     
     // find byte offset for error start (col - 1 characters from line start)
     while (byte_pos < line_byte_len && char_count < col - 1) {                // iterate to start position
         int char_bytes = utf8_char_bytes((unsigned char)line_buf[byte_pos]);  // get char byte length
-        byte_pos += char_bytes;                                               // advance byte position
-        char_count++;                                                         // increment character count
+        byte_pos += char_bytes;                                              // advance byte position
+        char_count++;                                                        // increment char count
     }
-    err_start_byte = byte_pos;                                                // store start byte offset
+    err_start_byte = byte_pos;                                              // store error start byte offset
     
     // find byte offset for error end (len characters from error start)
-    int target_chars = char_count + len;                                      // target character position
-    while (byte_pos < line_byte_len && char_count < target_chars) {           // iterate to end position
-        int char_bytes = utf8_char_bytes((unsigned char)line_buf[byte_pos]);  // get char byte length
-        byte_pos += char_bytes;                                               // advance byte position
-        char_count++;                                                         // increment character count
+    int target_chars = char_count + len;                                    // target character position
+    while (byte_pos < line_byte_len && char_count < target_chars) {          // iterate to end position
+        int char_bytes = utf8_char_bytes((unsigned char)line_buf[byte_pos]); // get char byte length
+        byte_pos += char_bytes;                                             // advance byte position
+        char_count++;                                                       // increment char count
     }
-    err_end_byte = byte_pos;                                                  // store end byte offset
+    err_end_byte = byte_pos;                                                // store error end byte offset
 
     if (err_start_byte < 0) err_start_byte = 0;                               // clamp start
     if (err_end_byte > line_byte_len) err_end_byte = line_byte_len;           // clamp end
     if (err_start_byte > err_end_byte) err_start_byte = err_end_byte;         // ensure valid range
 
     // print the line with highlighted error region
-    fprintf(stderr, "    ");                                                      // indent
-    fwrite(line_buf, 1, err_start_byte, stderr);                                  // print before error
-    fprintf(stderr, "%s", ANSI_RED);                                              // start red color
-    fwrite(line_buf + err_start_byte, 1, err_end_byte - err_start_byte, stderr);  // print error region
-    fprintf(stderr, "%s", ANSI_RESET);                                            // reset color
-    fwrite(line_buf + err_end_byte, 1, line_byte_len - err_end_byte, stderr);     // print after error
-    fprintf(stderr, "\n");                                                        // newline
+    error_emit("    ", 4);                                                       // indent
+    error_emit(line_buf, (size_t)err_start_byte);                                // print before error
+    error_emit(ANSI_RED, strlen(ANSI_RED));                                      // start red color
+    error_emit(line_buf + err_start_byte, (size_t)(err_end_byte - err_start_byte));  // print error region
+    error_emit(ANSI_RESET, strlen(ANSI_RESET));                                  // reset color
+    error_emit(line_buf + err_end_byte, (size_t)(line_byte_len - err_end_byte)); // print after error
+    error_emit("\n", 1);                                                         // newline
 
     // print underline aligned by characters (one space per character, not byte)
-    fprintf(stderr, "    ");                                                      // indent
-    byte_pos = 0;                                                                 // reset byte position
-    for (int i = 0; i < col - 1; i++) {                                           // skip to error position
-        if (byte_pos < line_byte_len) {                                           // check bounds
-            int char_bytes = utf8_char_bytes((unsigned char)line_buf[byte_pos]);  // get char byte length
-            fprintf(stderr, " ");                                                 // print space per character
-            byte_pos += char_bytes;                                               // advance byte position
+    error_emit("    ", 4);                                                       // indent
+    byte_pos = 0;                                                                // reset byte position
+    for (int i = 0; i < col - 1; i++) {                                          // skip to error position
+        if (byte_pos < line_byte_len) {                                          // check bounds
+            int char_bytes = utf8_char_bytes((unsigned char)line_buf[byte_pos]); // get char byte length
+            error_emit(" ", 1);                                                  // print space per character
+            byte_pos += char_bytes;                                              // advance byte position
         }
     }
     
-    fprintf(stderr, "%s^", ANSI_RED);                            // print caret at error start
-    int underline = len;                                         // underline length
-    if (underline < 1) underline = 1;                            // minimum length 1
-    for (int i = 1; i < underline; i++) {                        // print tilde for rest
-        fprintf(stderr, "~");
+    error_emit(ANSI_RED, strlen(ANSI_RED));                        // red caret
+    error_emit("^", 1);                                            // print caret at error start
+    int underline = len;                                           // underline length
+    if (underline < 1) underline = 1;                              // minimum length 1
+    for (int i = 1; i < underline; i++) {                          // print tilde for rest
+        error_emit("~", 1);                                        // one tilde per character
     }
-    fprintf(stderr, "%s\n", ANSI_RESET);                         // reset color and newline
+    error_emit(ANSI_RESET, strlen(ANSI_RESET));                    // reset color
+    error_emit("\n", 1);                                           // newline
 
-    fprintf(stderr, "%s%s%s\n", ANSI_RED, message, ANSI_RESET);  // print error message
+    error_emitf("%s%s%s\n", ANSI_RED, message, ANSI_RESET);         // print error message
 
-    free(line_buf);                                              // free line buffer
+    free(line_buf);                                                // free line buffer
 }

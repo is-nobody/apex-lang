@@ -33,6 +33,9 @@ ssize_t terminal_read_blocking(char* c);
 // checks if there is input available on the terminal
 bool terminal_has_input(void);
 
+// returns the terminal width in columns, 80 when it cannot be determined
+int terminal_width(void);
+
 // returns the name of the current platform (e.g., "Windows", "Linux")
 const char* platform_get_name(void);
 

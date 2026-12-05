@@ -63,6 +63,16 @@ bool terminal_has_input(void) {
     return _kbhit() != 0;           // check for keyboard input
 }
 
+// returns the terminal width in columns, 80 when it cannot be determined
+int terminal_width(void) {
+    CONSOLE_SCREEN_BUFFER_INFO csbi;                                    // console info struct
+    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);                      // stdout handle
+    if (GetConsoleScreenBufferInfo(hOut, &csbi) && csbi.srWindow.Right >= csbi.srWindow.Left) {
+        return csbi.srWindow.Right - csbi.srWindow.Left + 1;            // visible column count
+    }
+    return 80;                                                          // fallback for pipes
+}
+
 // reads a character without blocking, returns -1 if none available
 int terminal_read_char(void) {
     if (_kbhit()) return _getch();  // get char if available
@@ -151,6 +161,7 @@ void platform_delete_temp_file(const char* path) {
 #include <termios.h>
 #include <sys/select.h>
 #include <sys/time.h>
+#include <sys/ioctl.h>
 #include <errno.h>
 #include <ftw.h>
 #include <unistd.h>
@@ -181,7 +192,18 @@ bool terminal_has_input(void) {
     fd_set fds;                                                  // file descriptor set
     FD_ZERO(&fds);                                               // clear set
     FD_SET(STDIN_FILENO, &fds);                                  // add stdin
-    return select(STDIN_FILENO + 1, &fds, NULL, NULL, &tv) > 0;  // check for input
+    return select(STDIN_FILENO + 1, &fds, NULL, NULL, &tv) > 0;  // check if data is ready
+}
+
+// returns the terminal width in columns, 80 when it cannot be determined
+int terminal_width(void) {
+#ifdef TIOCGWINSZ
+    struct winsize ws;                           // window size struct
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) {
+        return (int)ws.ws_col;                   // report the real width
+    }
+#endif
+    return 80;                                   // fallback for pipes and odd terminals
 }
 
 // reads a character if available, returns -1 otherwise
