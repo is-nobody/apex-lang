@@ -61,3 +61,6 @@ run("apex source/tests/libraries/string.apex")
 run("apex source/tests/libraries/regex.apex")
 run("apex source/tests/libraries/crypto.apex")
 run("apex source/tests/libraries/datetime.apex")
+
+// network is optional
+// run("apex source/tests/libraries/network.apex")

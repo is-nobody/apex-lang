@@ -22,6 +22,7 @@
 #include "crypto_module.h"
 #include "zip_module.h"
 #include "datetime_module.h"
+#include "network_module.h"
 #include "ui_module.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -1817,6 +1818,7 @@ bool vm_call_builtin(VM* vm, const char* name, int arg_count, Value* args, Value
     if (strncmp(name, "crypto.", 7) == 0) return crypto_call_builtin(vm, name, arg_count, args, result);
     if (strncmp(name, "zip.", 4) == 0) return zip_call_builtin(vm, name, arg_count, args, result);
     if (strncmp(name, "datetime.", 9) == 0) return datetime_call_builtin(vm, name, arg_count, args, result);
+    if (strncmp(name, "network.", 8) == 0) return network_call_builtin(vm, name, arg_count, args, result);
     if (strncmp(name, "ui.", 3) == 0) return ui_call_builtin(vm, name, arg_count, args, result);
 
     if (strcmp(name, "number") == 0) {           // builtin: number(value) -> number

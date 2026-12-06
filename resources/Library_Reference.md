@@ -185,6 +185,18 @@ Apex comes with several built-in libraries. These are ready-to-use tools that so
 - [datetime.add(dt, n, unit)](#datetimeadddt-n-unit)
 - [datetime.diff(a, b, unit)](#datetimediffa-b-unit)
 
+### Network Library (network)
+- [network.http_get(url, headers)](#networkhttp_geturl-headers)
+- [network.http_post(url, data, headers)](#networkhttp_posturl-data-headers)
+- [network.http(method, url, options)](#networkhttpmethod-url-options)
+- [network.download(url, path)](#networkdownloadurl-path)
+- [network.upload(url, file_path, field_name)](#networkuploadurl-file_path-field_name)
+- [network.resolve(hostname)](#networkresolvehostname)
+- [network.ping(host, count)](#networkpinghost-count)
+- [network.local_ip()](#networklocal_ip)
+- [network.url_encode(str)](#networkurl_encodestr)
+- [network.url_decode(str)](#networkurl_decodestr)
+
 ## OS Library (os)
 The OS library lets you interact with the operating system, manage processes, and handle standard I/O. Import it with `import os`.
 
@@ -2360,4 +2372,121 @@ a = datetime.parse("2027-01-01")
 b = datetime.parse("2026-12-25")
 os.output(datetime.diff(a, b, "day"))   // 7
 os.output(datetime.diff(a, b, "week"))  // 1
+```
+
+## Network Library (network)
+The Network library provides high-level functions for HTTP requests, file transfers, DNS resolution, and network diagnostics. Import it with `import network`.
+
+HTTPS support is built from scratch (TLS 1.2 with ECDHE key exchange and AES-128-GCM), so no external dependencies are required. When the platform does not permit raw ICMP sockets, `network.ping` falls back to timing TCP connections, and `avg_ms` then measures TCP round-trip time instead of ICMP latency.
+
+### network.http_get(url, headers)
+Performs an HTTP GET request. `headers` is an optional table of key-value pairs. Returns a table containing `status` (number), `headers` (table), and `body` (string). Returns `none` on failure.
+
+```apex
+import os
+import network
+
+res = network.http_get("https://api.example.com/data")
+if res != none
+    os.output("Status: {res['status']}")
+```
+
+### network.http_post(url, data, headers)
+Performs an HTTP POST request. If `data` is a table, it is automatically JSON-encoded and the `Content-Type` is set to `application/json`. If it's a string, it is sent as-is. Returns the response table or `none`.
+
+```apex
+import os
+import network
+
+payload = ["name" = "Alice", "age" = 30]
+res = network.http_post("https://api.example.com/users", payload)
+```
+
+### network.http(method, url, options)
+Performs a custom HTTP request (PUT, DELETE, PATCH, etc.). `options` is a table that can include `body`, `headers`, and `timeout` (in seconds). Returns the response table or `none`.
+
+```apex
+import os
+import network
+
+opts = ["method" = "DELETE", "headers" = ["Authorization" = "Bearer token123"]]
+res = network.http("https://api.example.com/users/1", opts)
+```
+
+### network.download(url, path)
+Downloads a file from a URL and saves it directly to disk at `path`. Streams the data to handle large files efficiently. Returns `true` on success, `false` on failure.
+
+```apex
+import os
+import network
+
+if network.download("https://example.com/image.png", "image.png") == true
+    os.output("Download complete")
+```
+
+### network.upload(url, file_path, field_name)
+Uploads a local file to a URL using `multipart/form-data`. `field_name` is the form field name for the file. Returns the server's response table or `none`.
+
+```apex
+import os
+import network
+
+res = network.upload("https://upload.example.com/api", "document.pdf", "file")
+```
+
+### network.resolve(hostname)
+Performs a DNS lookup for a hostname. Returns a table of IP addresses (both IPv4 and IPv6) or `none` if the domain cannot be resolved.
+
+```apex
+import os
+import network
+
+ips = network.resolve("example.com")
+if ips != none
+    os.output("First IP: {ips[1]}")
+```
+
+### network.ping(host, count)
+Sends ICMP echo requests to a host. `count` is the number of pings to send. Returns a table with `sent`, `received`, and `avg_ms` (average latency in milliseconds). Returns `none` on failure.
+
+```apex
+import os
+import network
+
+result = network.ping("8.8.8.8", 4)
+if result != none
+    os.output("Avg latency: {result['avg_ms']} ms")
+```
+
+### network.local_ip()
+Returns the primary local IPv4 address of the machine as a string. Useful for binding local servers or logging. Returns `none` if the network interface cannot be detected.
+
+```apex
+import os
+import network
+
+ip = network.local_ip()
+os.output("Running on IP: {ip}")
+```
+
+### network.url_encode(str)
+Percent-encodes a string so it is safe to use in URL query parameters (e.g., spaces become `%20`). Returns the encoded string, or `none` on error.
+
+```apex
+import os
+import network
+
+safe = network.url_encode("hello world & friends")
+os.output(safe)  // hello%20world%20%26%20friends
+```
+
+### network.url_decode(str)
+Decodes a percent-encoded URL string back to its original format. Returns the decoded string, or `none` on error.
+
+```apex
+import os
+import network
+
+original = network.url_decode("hello%20world%20%26%20friends")
+os.output(original)  // hello world & friends
 ```

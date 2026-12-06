@@ -373,6 +373,12 @@ static const BuiltinSig BUILTINS[] = {
     {"datetime.format",         2, 2, TYPE_TABLE}, {"datetime.add",            3, 3, TYPE_TABLE},
     {"datetime.diff",           3, 3, TYPE_TABLE},
 
+    {"network.http_get",         1, 2, TYPE_ANY}, {"network.http_post",       2, 3, TYPE_ANY},
+    {"network.http",             2, 3, TYPE_ANY}, {"network.download",        2, 2, TYPE_ANY},
+    {"network.upload",           2, 3, TYPE_ANY}, {"network.resolve",          1, 1, TYPE_STRING},
+    {"network.ping",             1, 2, TYPE_ANY}, {"network.local_ip",         0, 0, TYPE_ANY},
+    {"network.url_encode",       1, 1, TYPE_STRING}, {"network.url_decode",     1, 1, TYPE_STRING},
+
 // lifecycle / window management
     {"ui.init",             0, 1, TYPE_ANY},      {"ui.shutdown",         0, 0, TYPE_ANY},
     {"ui.set_title",        1, 1, TYPE_STRING},   {"ui.window_size",      0, 0, TYPE_ANY},
@@ -718,6 +724,8 @@ static bool is_known_builtin_module(const char* name) {
             return strcmp(name, "zip") == 0;       // zip module
         case 'd':
             return strcmp(name, "datetime") == 0;  // datetime module
+        case 'n':
+            return strcmp(name, "network") == 0;  // network module
         case 'u':
             return strcmp(name, "ui") == 0;        // ui module
         default:

@@ -23,7 +23,7 @@ Full syntax highlighting for:
 Smart suggestions for:
 
 - **Keywords**: Control flow and logical operators.
-- **15 Standard Libraries**: `os`, `sys`, `math`, `string`, `table`, `random`, `json`, `xml`, `csv`, `base`, `regex`, `crypto`, `zip`, `datetime`, `ui`.
+- **16 Standard Libraries**: `os`, `sys`, `math`, `string`, `table`, `random`, `json`, `xml`, `csv`, `base`, `regex`, `crypto`, `zip`, `datetime`, `network`, `ui`.
 - **Library Functions**: Auto-complete for hundreds of functions like `os.read()`, `sys.platform`, `random.integer()`, `json.encode()`, etc.
 
 ### Run Code

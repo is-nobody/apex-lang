@@ -35,6 +35,8 @@ bool is_known_builtin_module(const char* name) {
             return strcmp(name, "zip") == 0;       // zip module
         case 'd':
             return strcmp(name, "datetime") == 0;  // datetime module
+        case 'n':
+            return strcmp(name, "network") == 0;  // network module
         case 'u':
             return strcmp(name, "ui") == 0;        // ui module
         default:
@@ -49,7 +51,7 @@ bool is_known_builtin_function(const char* name) {                       // shar
         !strcmp(name, "type"))   return true;                             // type(x) builtin
     static const char* prefixes[] = {                                     // module prefixes
         "os.", "sys.", "math.", "string.", "table.", "random.", "json.",
-        "xml.", "csv.", "base.", "regex.", "crypto.", "zip.", "datetime.", "ui."
+        "xml.", "csv.", "base.", "regex.", "crypto.", "zip.", "datetime.", "network.", "ui."
     };
     for (size_t i = 0; i < sizeof(prefixes) / sizeof(*prefixes); i++) {   // scan prefix table
         size_t n = strlen(prefixes[i]);                                   // prefix length

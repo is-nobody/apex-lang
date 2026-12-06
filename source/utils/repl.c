@@ -255,7 +255,7 @@ static const char* KEYWORDS[] = {
 // standard library module names, completed at the start of a word
 static const char* MODULES[] = {
     "os", "sys", "math", "string", "table", "random", "json", "xml",
-    "csv", "base", "regex", "crypto", "zip", "datetime",
+    "csv", "base", "regex", "crypto", "zip", "datetime", "network",
 };
 
 // module members as "module.function" pairs from the library reference
@@ -283,6 +283,9 @@ static const char* MEMBERS[] = {
     "math.is_nan", "math.log", "math.pi", "math.power", "math.radians",
     "math.round", "math.round_down", "math.round_up", "math.sin", "math.sqrt",
     "math.tan",
+    "network.download", "network.http", "network.http_get", "network.http_post",
+    "network.local_ip", "network.ping", "network.resolve", "network.upload",
+    "network.url_decode", "network.url_encode",
     "os.access", "os.append", "os.args", "os.change_folder", "os.copy",
     "os.create_file", "os.create_folder", "os.current_folder", "os.delete",
     "os.execute", "os.exists", "os.exit", "os.input", "os.input_hidden",
