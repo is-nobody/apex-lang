@@ -5,6 +5,27 @@
 
 #include "x86_64_emit_internal.h"
 
+// basic tier: raw copy for OP_MOVE when both the old destination value and the source value are proven non-refcounted
+void x86_func_emit_move_plain(X86FuncEmitState* st) {
+    CodeBuf* cb = st->cb;                                            // destination code buffer
+    XmmCache* cache = st->cache;                                     // live register cache
+    if (st->d == st->a) return;                                      // self-move is a no-op
+
+    int xa = cache->slot_reg[st->a];                                 // source cached?
+    if (xa >= 0 && cache->slot_dirty[st->a]) {                       // publish a dirty source first
+        x86_emit_movsd_store(cb, xa, x86_slot_disp(st->a));
+        cache->slot_dirty[st->a] = false;
+    }
+    int xd = cache->slot_reg[st->d];                                 // dest cached: mapping goes stale
+    if (xd >= 0) {
+        cache->reg_slot[xd] = -1;
+        cache->slot_reg[st->d] = -1;
+        cache->slot_dirty[st->d] = false;
+    }
+    x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(st->a));        // rax = frame[a]
+    x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(st->d));       // frame[d] = rax
+}
+
 // emits OP_MOVE / OP_LOAD_* for a function body instruction
 void x86_func_emit_move(X86FuncEmitState* st) {
     CodeBuf* cb = st->cb;                                            // destination code buffer

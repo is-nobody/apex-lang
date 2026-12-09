@@ -31,14 +31,14 @@ static void emit_arg_incref(CodeBuf* cb, int src) {
     memcpy(cb->buf + skip_patch, &skip_rel, 4);                    // patch skip jump
 }
 
-// spills every live dirty slot before an impending call
-static void spill_dirty_for_call(X86FuncEmitState* st, int live_a, int live_b) {
+// spills every dirty slot before an impending call; nothing may be dropped;
+// raw readers (later gates, args, the cleanup walk) reload slots from memory
+static void spill_dirty_for_call(X86FuncEmitState* st) {
     CodeBuf* cb = st->cb;                                            // destination code buffer
     XmmCache* cache = st->cache;                                     // live register cache
     for (int i = 0; i < XMM_CACHE_REGS; i++) {
         int s = cache->reg_slot[i];                                  // slot held in xmm<i>
         if (s < 0) continue;                                         // empty, skip
-        if (s == live_a || s == live_b) continue;                    // dead arg, memory stays stale
         if (!cache->slot_dirty[s]) continue;                         // clean slot, nothing to spill
         int g = (s < JIT_MAX_SLOTS) ? st->slot_pocket_gpr[s] : -1;   // pocket gpr index, or -1
         if (g >= 0) x86_emit_movq_gpr_xmm(cb, x86_gpr_pocket_regs[g], i);  // pocket store
@@ -117,9 +117,8 @@ static void emit_checked_dispatch(CodeBuf* cb, JITContext* ctx,
 static void func_emit_call_1(X86FuncEmitState* st) {
     CodeBuf* cb = st->cb;                                            // destination code buffer
     XmmCache* cache = st->cache;                                     // live register cache
-    int arg_live = slot_read_before_write(st->chunk, st->pc + 1, st->end, st->b);  // arg used after?
     int arg_xmm = cache->slot_reg[st->b];                            // where arg lives now
-    spill_dirty_for_call(st, st->b, arg_live ? -2 : -1);             // spill everything except live arg
+    spill_dirty_for_call(st);                                        // publish every dirty slot
 
     if (arg_xmm >= 0 && arg_xmm != 0) {                              // arg cached, not xmm0
         x86_emit_sse66_rr(cb, 0x28, 0, arg_xmm);                     // movapd xmm0, arg_xmm
@@ -166,11 +165,9 @@ static void func_emit_call_1(X86FuncEmitState* st) {
 static void func_emit_call_2(X86FuncEmitState* st) {
     CodeBuf* cb = st->cb;                                            // destination code buffer
     XmmCache* cache = st->cache;                                     // live register cache
-    int arg0_live = slot_read_before_write(st->chunk, st->pc + 1, st->end, st->b);      // arg0 used after?
-    int arg1_live = slot_read_before_write(st->chunk, st->pc + 1, st->end, st->b + 1);  // arg1 used after?
     int arg0_xmm = cache->slot_reg[st->b];                           // where arg0 lives
     int arg1_xmm = cache->slot_reg[st->b + 1];                       // where arg1 lives
-    spill_dirty_for_call(st, st->b, st->b + 1);                      // spill live dirty slots
+    spill_dirty_for_call(st);                                        // publish every dirty slot
 
     if (arg0_xmm >= 0) {                                             // arg0 in cache
         x86_emit_sse66_rr(cb, 0x28, XMM_SCRATCH, arg0_xmm);          // movapd scratch, arg0
@@ -218,9 +215,6 @@ static void func_emit_call_2(X86FuncEmitState* st) {
         emit_call_or_self(cb, st->ctx, st->a, st->func_idx, st->mark);   // direct self-call or via table
     }
     x86_cache_put(cache, 0, st->d);                                  // xmm0 = result
-
-    (void)arg0_live;                                                 // checked in spill helper
-    (void)arg1_live;                                                 // checked in spill helper
 
     for (int g = 0; g < st->n_pockets; g++) {                        // restore pockets live after call
         int s = st->slot_to_pocket[g];

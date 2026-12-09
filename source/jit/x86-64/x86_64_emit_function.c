@@ -66,6 +66,196 @@ static bool op_needs_pre_decref(Opcode op) {
     }
 }
 
+// true when the emitter will skip this instruction entirely as a dead store
+static bool is_dead_skipped_store(BytecodeChunk* chunk, int pc, int end, Opcode op,
+                                  int d, bool func_has_backward_jump) {
+    switch (op) {                                                    // skippable producer set
+        case OP_MOVE: case OP_LOAD_NUM_IMM: case OP_LOAD_NUM:
+        case OP_LOAD_BOOL: case OP_LOAD_NONE:
+        case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV:
+        case OP_ADD_IMM: case OP_SUB_IMM: case OP_MUL_IMM:
+        case OP_DIV_IMM: case OP_NEG: case OP_INC: case OP_DEC:
+        case OP_CMP_EQ: case OP_CMP_NEQ:
+        case OP_CMP_EQ_NUM: case OP_CMP_NEQ_NUM:
+        case OP_CMP_LT: case OP_CMP_GT:
+        case OP_CMP_LTE: case OP_CMP_GTE:
+            break;                                                   // candidate: check liveness
+        default:
+            return false;                                            // never skipped
+    }
+    return !func_has_backward_jump &&                                // straight-line code only
+           op_writes_dest(op) &&
+           d >= 0 && d < JIT_MAX_SLOTS &&
+           !slot_read_before_write(chunk, pc + 1, end, d);          // overwritten before any read
+}
+
+// forward dataflow over basic-tier frame slots
+static uint64_t nonref_transfer(BytecodeChunk* chunk, int pc, int end, uint64_t in,
+                                bool func_has_backward_jump) {
+    Instruction* inst = &chunk->code[pc];                            // current instruction
+    Opcode op = inst->opcode;
+    int d = inst->operands[0];                                       // destination slot
+    if (d < 0 || d >= 64) return in;                                 // untracked dest
+
+    if (is_dead_skipped_store(chunk, pc, end, op, d, func_has_backward_jump))
+        return in;                                                    // store never emitted: old value stays
+
+    switch (op) {
+        // results provably number/NaN/none or bool: decref-free for the slot
+        case OP_LOAD_NUM_IMM: case OP_LOAD_NUM: case OP_LOAD_BOOL: case OP_LOAD_NONE:
+        case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_MOD:
+        case OP_ADD_IMM: case OP_SUB_IMM: case OP_MUL_IMM: case OP_DIV_IMM: case OP_MOD_IMM:
+        case OP_NEG: case OP_INC: case OP_DEC:
+        case OP_CMP_EQ: case OP_CMP_NEQ: case OP_CMP_EQ_NUM: case OP_CMP_NEQ_NUM:
+        case OP_CMP_LT: case OP_CMP_GT: case OP_CMP_LTE: case OP_CMP_GTE:
+        case OP_AND: case OP_OR:
+            return in | (1ULL << d);
+        case OP_LOAD_CONST: {                                        // depends on the pooled constant
+            int idx = inst->operands[1];                             // constant pool index
+            if (idx < 0 || idx >= chunk->const_count)                // malformed index: unknown
+                return in & ~(1ULL << d);
+            ConstantType t = chunk->constants[idx].type;
+            if (t == CONST_NUMBER || t == CONST_BOOL || t == CONST_NONE)
+                return in | (1ULL << d);                             // scalar: decref-free
+            return in & ~(1ULL << d);                                // string/function: may be refcounted
+        }
+        case OP_MOVE: {                                              // dest inherits source's proof
+            int a = inst->operands[1];                               // source slot
+            if (a < 0 || a >= 64) return in & ~(1ULL << d);          // untracked source
+            uint64_t bit = (in >> a) & 1ULL;
+            return (in & ~(1ULL << d)) | (bit << d);
+        }
+        // unknown-result producers: the slot may hold a refcounted value
+        case OP_CALL_0: case OP_CALL_1: case OP_CALL_2:
+        case OP_CALL_BUILTIN: case OP_ASYNC_CALL_BUILTIN:
+        case OP_CALL: case OP_ASYNC_CALL:
+        case OP_CONCAT: case OP_NEW_TABLE: case OP_LOAD_TABLE:
+        case OP_TABLE_GET: case OP_TABLE_GET_INT: case OP_TABLE_GET_NUM:
+        case OP_TABLE_GET_CONST: case OP_TABLE_GET_KEY_STR:
+        case OP_LOAD_GLOBAL:
+        case OP_TABLE_ITER_NEXT:                                     // element unknown; exit keeps old
+            return in & ~(1ULL << d);
+        case OP_FOR_NEXT: case OP_FOR_NEXT_LOOP:
+            return in;                                               // number on entry, old value on zero-trip exit
+        default:
+            return in;                                               // reads only / branches / stores
+    }
+}
+
+// meets `out` into every successor of an OP_SWITCH_* / OP_JUMP_TABLE dispatch
+static void nonref_meet_dispatch(BytecodeChunk* chunk, Instruction* inst,
+                                 uint64_t* in, int start, int end, uint64_t out,
+                                 bool* changed) {
+    Opcode op = inst->opcode;
+    int idx = (op == OP_JUMP_TABLE) ? inst->operands[2] : inst->operands[1];
+    if (idx < 0 || idx >= chunk->const_count) {                     // bad index: poison all
+        for (int i = 0; i < end - start; i++)
+            if ((in[i] & out) != in[i]) { in[i] &= out; *changed = true; }
+        return;
+    }
+    Constant* c = &chunk->constants[idx];
+    int n = end - start;
+    if (op == OP_JUMP_TABLE) {                                       // dense int dispatch
+        if (c->type != CONST_JUMP_TABLE || !c->jump_table.addresses) {
+            for (int i = 0; i < n; i++)
+                if ((in[i] & out) != in[i]) { in[i] &= out; *changed = true; }
+            return;
+        }
+        for (int i = 0; i < c->jump_table.count; i++) {              // one successor per slot
+            int t = c->jump_table.addresses[i];
+            if (t < start || t >= end) continue;                     // emitter rejects it later
+            if ((in[t - start] & out) != in[t - start]) {
+                in[t - start] &= out; *changed = true;
+            }
+        }
+        return;
+    }
+    // OP_SWITCH_STR / OP_SWITCH_NUM: perfect-hash case targets plus default
+    bool bad = op == OP_SWITCH_STR ? c->type != CONST_STR_SWITCH
+                                   : c->type != CONST_NUM_SWITCH;
+    int mask = op == OP_SWITCH_STR ? c->str_switch.mask : c->num_switch.mask;
+    if (bad || mask < 0 ||
+        (op == OP_SWITCH_STR ? !c->str_switch.entries : !c->num_switch.entries)) {
+        for (int i = 0; i < n; i++)
+            if ((in[i] & out) != in[i]) { in[i] &= out; *changed = true; }
+        return;
+    }
+    for (int i = 0; i <= mask; i++) {                                // entries sized mask + 1
+        int t = op == OP_SWITCH_STR ? c->str_switch.entries[i].target
+                                    : c->num_switch.entries[i].target;
+        if (t < 0 || t < start || t >= end) continue;                // empty slot or rejected later
+        if ((in[t - start] & out) != in[t - start]) {
+            in[t - start] &= out; *changed = true;
+        }
+    }
+    int def = op == OP_SWITCH_STR ? c->str_switch.default_pc : c->num_switch.default_pc;
+    if (def >= start && def < end &&
+        (in[def - start] & out) != in[def - start]) {
+        in[def - start] &= out; *changed = true;
+    }
+}
+
+// computes the per-pc NONREF bitmask for a basic-tier function body, or NULL
+static uint64_t* compute_nonref_masks(BytecodeChunk* chunk, int start, int end,
+                                      int arity, int nregs,
+                                      bool func_has_backward_jump) {
+    int n = end - start;
+    uint64_t* in = (uint64_t*)malloc(sizeof(uint64_t) * (size_t)n);
+    if (!in) return NULL;                                            // oom: keep every gate
+
+    uint64_t entry = 0;                                              // state at function entry
+    for (int s = arity; s < nregs && s < 64; s++)                    // NONE-initialized slots
+        entry |= 1ULL << s;
+    in[0] = entry;
+    for (int i = 1; i < n; i++) in[i] = ~0ULL;                        // optimistic: all NONREF
+
+    bool changed = true;                                             // iterate to the fixpoint
+    while (changed) {
+        changed = false;
+        for (int i = 0; i < n; i++) {
+            int pc = start + i;
+            Instruction* inst = &chunk->code[pc];
+            Opcode op = inst->opcode;
+            uint64_t out = nonref_transfer(chunk, pc, end, in[i],
+                                           func_has_backward_jump);
+            if (pc + 1 < end && !op_is_terminator(op)) {             // fall-through edge
+                if ((in[i + 1] & out) != in[i + 1]) {
+                    in[i + 1] &= out; changed = true;
+                }
+            }
+            int t = branch_target_of(inst);                          // explicit branch edge
+            if (t >= start && t < end &&
+                (in[t - start] & out) != in[t - start]) {
+                in[t - start] &= out; changed = true;
+            }
+            if (op == OP_JUMP_TABLE || op == OP_SWITCH_STR || op == OP_SWITCH_NUM)
+                nonref_meet_dispatch(chunk, inst, in, start, end, out, &changed);
+        }
+    }
+    return in;
+}
+
+// true when the dataflow proved frame[slot] holds a non-refcounted value at st->pc
+static inline bool slot_proved_nonref(const X86FuncEmitState* st, int slot) {
+    return st->nonref_masks && slot >= 0 && slot < 64 &&
+           ((st->nonref_masks[st->pc - st->start] >> slot) & 1ULL) != 0;
+}
+
+// true when the body contains an opcode whose helper can change vm->iterator_depth or vm->table_iter_depth
+static bool body_has_loop_opcodes(BytecodeChunk* chunk, int start, int end) {
+    for (int pc = start; pc < end; pc++) {
+        switch (chunk->code[pc].opcode) {
+            case OP_FOR_INIT: case OP_FOR_NEXT: case OP_FOR_NEXT_LOOP:
+            case OP_POP_ITER:
+            case OP_TABLE_ITER_INIT: case OP_TABLE_ITER_NEXT: case OP_POP_TABLE_ITER:
+                return true;                                         // pushes / pops iterator frames
+            default:
+                break;                                               // callee-driven changes restore themselves
+        }
+    }
+    return false;                                                    // depths cannot move in this body
+}
+
 // emit one body instruction through the category dispatcher
 static void x86_func_dispatch(X86FuncEmitState* st) {
     switch (st->op) {
@@ -75,8 +265,11 @@ static void x86_func_dispatch(X86FuncEmitState* st) {
         case OP_LOAD_BOOL:                                           // boolean literal
         case OP_LOAD_NONE:                                           // none literal
         case OP_LOAD_CONST:                                          // scalar constant incl. string
-            if (st->op == OP_MOVE && st->basic_mode) {
-                x86_func_emit_basic(st);                             // refcount-aware move
+            if (st->op == OP_MOVE && st->basic_mode) {              // basic tier owns MOVE
+                if (slot_proved_nonref(st, st->d) && slot_proved_nonref(st, st->a))
+                    x86_func_emit_move_plain(st);                   // both ends non-ref: raw copy
+                else
+                    x86_func_emit_basic(st);                        // refcount-aware move
                 break;
             }
             x86_func_emit_move(st);
@@ -209,6 +402,7 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
     uint8_t*      needs_flush = NULL;                                // labels needing empty cache
     uint8_t*      use_snap    = NULL;                                // labels restoring from snapshot
     JitCacheSnap* jump_snap   = NULL;                                // per-label cache snapshots
+    uint64_t*     nonref_masks = NULL;                               // per-pc NONREF dataflow bits
 
     jmp_buf local_bail;                                              // local catch frame
     jmp_buf* prev_bail = jit_bail_jmp;                               // previous outer frame
@@ -219,6 +413,7 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
         free(needs_flush);
         free(use_snap);
         free(jump_snap);
+        free(nonref_masks);
         return false;
     }
 
@@ -351,6 +546,11 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
 
     size_t mark = cb->len;                                           // rollback point
 
+    // basic-tier NONREF slot dataflow
+    if (basic_mode && nregs <= 64)
+        nonref_masks = compute_nonref_masks(chunk, start, end, arity, nregs,
+                                           func_has_backward_jump);
+
     XmmCache cache_local;                                            // register cache state
     XmmCache* cache = &cache_local;
     x86_cache_clear(cache);                                          // start empty
@@ -363,8 +563,10 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
         ret_slot        = pocket_slot_base + n_pockets + extra_slots++;
         pair_slot       = pocket_slot_base + n_pockets + extra_slots++;  // pair[1] (val), higher addr
         extra_slots++;                                               // pair[0] (num) at pair_slot+1
-        iter_depth_slot = pocket_slot_base + n_pockets + extra_slots++;
-        titer_depth_slot = pocket_slot_base + n_pockets + extra_slots++;
+        if (body_has_loop_opcodes(chunk, start, end)) {              // only loop ops move the depths
+            iter_depth_slot = pocket_slot_base + n_pockets + extra_slots++;
+            titer_depth_slot = pocket_slot_base + n_pockets + extra_slots++;
+        }
     }
     int base_frame  = align16(8 * (nregs + n_pockets + extra_slots)); // incl. saves and scratch
     int frame_size  = base_frame + abi->frame_extra;                 // plus abi extras
@@ -385,14 +587,12 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
 
     if (iter_depth_slot >= 0) {                                      // snapshot iterator depths
         x86_emit_movabs_rax(cb, (uint64_t)(uintptr_t)&ctx->vm);      // rax = &ctx->vm
-        x86_emit_load_r64_base(cb, X86_RAX, X86_RAX, 0);             // rax = ctx->vm
-        emit_u8(cb, 0x8B); emit_u8(cb, 0x80);                        // mov eax, [rax+disp32]
-        emit_i32(cb, (int32_t)offsetof(VM, iterator_depth));         // load iterator_depth
+        x86_emit_load_r64_base(cb, X86_RCX, X86_RAX, 0);             // rcx = ctx->vm, loaded once
+        emit_u8(cb, 0x8B); emit_u8(cb, 0x81);                        // mov eax, [rcx+disp32]
+        emit_i32(cb, (int32_t)offsetof(VM, iterator_depth));          // load iterator_depth
         x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(iter_depth_slot));
-        x86_emit_movabs_rax(cb, (uint64_t)(uintptr_t)&ctx->vm);      // rax = &ctx->vm
-        x86_emit_load_r64_base(cb, X86_RAX, X86_RAX, 0);             // rax = ctx->vm
-        emit_u8(cb, 0x8B); emit_u8(cb, 0x80);                        // mov eax, [rax+disp32]
-        emit_i32(cb, (int32_t)offsetof(VM, table_iter_depth));       // load table_iter_depth
+        emit_u8(cb, 0x8B); emit_u8(cb, 0x81);                        // mov eax, [rcx+disp32]
+        emit_i32(cb, (int32_t)offsetof(VM, table_iter_depth));        // load table_iter_depth
         x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(titer_depth_slot));
     }
 
@@ -427,6 +627,7 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
     st.n_pockets = n_pockets;
     st.pocket_slot_base = pocket_slot_base;  st.base_frame = base_frame;
     st.func_has_backward_jump = func_has_backward_jump;
+    st.nonref_masks = nonref_masks;                                   // per-pc NONREF proofs
 
     for (int pc = start; pc < end; pc++) {                           // emit every bytecode
         label_off[pc - start] = (int32_t)cb->len;                    // record label address
@@ -444,19 +645,8 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
         st.did_flush = false;                                        // no flush yet this step
         st.prefer_xmm0 = false;                                      // default: no xmm0 hint
 
-        if (!func_has_backward_jump &&                               // dead-store elimination
-            op_writes_dest(st.op) &&
-            (st.op == OP_MOVE || st.op == OP_LOAD_NUM_IMM || st.op == OP_LOAD_NUM ||
-             st.op == OP_LOAD_BOOL || st.op == OP_LOAD_NONE ||
-             st.op == OP_ADD || st.op == OP_SUB || st.op == OP_MUL || st.op == OP_DIV ||
-             st.op == OP_ADD_IMM || st.op == OP_SUB_IMM || st.op == OP_MUL_IMM ||
-             st.op == OP_DIV_IMM || st.op == OP_NEG || st.op == OP_INC || st.op == OP_DEC ||
-             st.op == OP_CMP_EQ || st.op == OP_CMP_NEQ ||
-             st.op == OP_CMP_EQ_NUM || st.op == OP_CMP_NEQ_NUM ||
-             st.op == OP_CMP_LT || st.op == OP_CMP_GT ||
-             st.op == OP_CMP_LTE || st.op == OP_CMP_GTE) &&
-            st.d >= 0 && st.d < JIT_MAX_SLOTS &&
-            !slot_read_before_write(chunk, pc + 1, end, st.d)) {
+        if (is_dead_skipped_store(chunk, pc, end, st.op, st.d,        // dead-store elimination
+                                  func_has_backward_jump)) {
             int xi = cache->slot_reg[st.d];                          // cached register?
             if (xi >= 0) {                                           // invalidate without spill
                 cache->reg_slot[xi] = -1;
@@ -485,7 +675,8 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
             continue;
         }
 
-        if (st.basic_mode && op_needs_pre_decref(st.op))               // interpreter decrefs
+        if (st.basic_mode && op_needs_pre_decref(st.op) &&            // interpreter decrefs
+            !slot_proved_nonref(&st, st.d))                           // unless provably no-op
             x86_func_emit_pre_decref(&st);                           // old dest before storing
 
         x86_func_dispatch(&st);                                      // fan out to category handler
@@ -509,12 +700,10 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
 
         if (iter_depth_slot >= 0) {                                  // restore iterator depths
             x86_emit_movabs_rax(cb, (uint64_t)(uintptr_t)&ctx->vm);  // rax = &ctx->vm
-            x86_emit_load_r64_base(cb, X86_RAX, X86_RAX, 0);         // rax = ctx->vm
+            x86_emit_load_r64_base(cb, X86_RAX, X86_RAX, 0);         // rax = ctx->vm, loaded once
             x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(iter_depth_slot));   // saved depth
             emit_u8(cb, 0x89); emit_u8(cb, 0x88);                    // mov [rax+disp32], ecx
             emit_i32(cb, (int32_t)offsetof(VM, iterator_depth));     // store iterator_depth
-            x86_emit_movabs_rax(cb, (uint64_t)(uintptr_t)&ctx->vm);  // rax = &ctx->vm
-            x86_emit_load_r64_base(cb, X86_RAX, X86_RAX, 0);         // rax = ctx->vm
             x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(titer_depth_slot));  // saved depth
             emit_u8(cb, 0x89); emit_u8(cb, 0x88);                    // mov [rax+disp32], ecx
             emit_i32(cb, (int32_t)offsetof(VM, table_iter_depth));   // store table_iter_depth
@@ -613,6 +802,7 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
     }
 
     free(pred_count); free(needs_flush); free(use_snap); free(jump_snap);
+    free(nonref_masks);
 
     // many-arg entry stub: rdi (sysv) / rcx (win64) points at an array of raw
     // value bits whose references transfer to the callee

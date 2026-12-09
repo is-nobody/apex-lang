@@ -144,6 +144,8 @@ typedef struct X86FuncEmitState {
 
     bool             func_has_backward_jump;                         // any jump present (disables dead-store elim)
 
+    const uint64_t*  nonref_masks;                                  // per-pc NONREF bitmask, NULL when untracked
+
     int              pc;                                             // current bytecode pc
     Instruction*     inst;                                           // current instruction
     int              d, a, b;                                        // operands[0], operands[1], operands[2]
@@ -197,6 +199,7 @@ static inline void x86_func_tab_fixup(X86FuncEmitState* st, size_t at, int targe
 
 // function body category entry points
 void x86_func_emit_move (X86FuncEmitState* st);                      // OP_MOVE, OP_LOAD_*
+void x86_func_emit_move_plain(X86FuncEmitState* st);                 // basic tier: raw copy for proven non-ref move
 void x86_func_emit_arith(X86FuncEmitState* st);                      // OP_ADD..OP_DEC
 void x86_func_emit_cmp  (X86FuncEmitState* st);                      // OP_CMP_*
 void x86_func_emit_jump (X86FuncEmitState* st);                      // OP_JUMP*, OP_JUMP_IF_*
