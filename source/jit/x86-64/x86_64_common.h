@@ -424,13 +424,10 @@ static inline void x86_emit_cmp_rdx_r12d(CodeBuf* b) {
     emit_u8(b, 0x4C); emit_u8(b, 0x39); emit_u8(b, 0xE2);
 }
 
-// finishes a comparison: setcc al; movzbl eax, al; or rax, BOOL_BITS; movq xmm_dst, rax
-// leaves xmm_dst holding a nan-boxed MAKE_BOOL matching the interpreter's encoding
+// finishes a comparison: movabs rax, BOOL_BITS
 static inline void x86_emit_cmp_box_result(CodeBuf* b, int xmm_dst, uint8_t setcc_op) {
-    emit_u8(b, 0x0F); emit_u8(b, setcc_op); emit_u8(b, 0xC0);      // setcc al
-    emit_u8(b, 0x0F); emit_u8(b, 0xB6); emit_u8(b, 0xC0);          // movzbl eax, al
-    x86_emit_movabs_r11(b, X86_BOOL_BITS);                         // r11 = QNAN|TAG_BOOL
-    emit_u8(b, 0x4C); emit_u8(b, 0x09); emit_u8(b, 0xD8);          // or rax, r11
+    x86_emit_movabs_rax(b, X86_BOOL_BITS);                         // rax = QNAN|TAG_BOOL (al = 0)
+    emit_u8(b, 0x0F); emit_u8(b, setcc_op); emit_u8(b, 0xC0);      // setcc al: 0/1 into bit 0
     x86_emit_movq_xmm_rax(b, xmm_dst);                             // xmm_dst = nan-boxed bool
 }
 

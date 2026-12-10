@@ -106,9 +106,119 @@ static void func_emit_table_set(X86FuncEmitState* st, uint64_t fn,
     if (check_running) func_emit_running_check(st);                // error path stops the vm
 }
 
+// basic tier: inline the numeric FOR_NEXT / FOR_NEXT_LOOP test instead of a helper call
+static void func_emit_for_next_inline(X86FuncEmitState* st, int var_slot,
+                                      int target_pc, bool jump_on_true) {
+    CodeBuf* cb = st->cb;
+    _Static_assert(sizeof(ForIter) == 24, "stride below matches ForIter");
+    x86_cache_flush(st->cache, cb);                                // xmm0-2 clobbered below
+    emit_load_vm(st, X86_RAX);                                     // rax = vm
+    emit_u8(cb, 0x48); emit_u8(cb, 0x63); emit_u8(cb, 0x88);       // movsxd rcx, [rax+disp32]
+    emit_i32(cb, (int32_t)offsetof(VM, iterator_depth));           // rcx = depth
+    x86_emit_load_r64_base(cb, X86_RDX, X86_RAX,
+                           (int32_t)offsetof(VM, iterator_stack)); // rdx = stack base
+    emit_u8(cb, 0x48); emit_u8(cb, 0x6B); emit_u8(cb, 0xC9);       // imul rcx, rcx, 24
+    emit_u8(cb, 24);                                               // sizeof(ForIter)
+    emit_u8(cb, 0x48); emit_u8(cb, 0x01); emit_u8(cb, 0xCA);       // add rdx, rcx -> frame
+    x86_emit_movsd_load_base(cb, X86_RDX, 0, (int32_t)offsetof(ForIter, index));  // xmm0 = c
+    x86_emit_movsd_load_base(cb, X86_RDX, 1, (int32_t)offsetof(ForIter, end));    // xmm1 = e
+    x86_emit_movsd_load_base(cb, X86_RDX, 2, (int32_t)offsetof(ForIter, step));   // xmm2 = s
+    x86_emit_sse66_rr(cb, 0x57, 3, 3);                             // xorpd xmm3, xmm3 (0.0)
+
+    // pending internal rel32 patch sites
+    size_t jp_step_nan, ja_pos, jb_neg, jmp_zero;
+    size_t jp_pos_nan, jbe_body, jmp_pos_miss;
+    size_t jp_neg_nan, jae_body, jmp_neg_miss;
+    size_t jmp_done = 0;                                           // 0: no .done jump emitted
+
+    x86_emit_ucomisd_rr(cb, 2, 3);                                 // compare s against 0.0
+    emit_u8(cb, 0x0F); emit_u8(cb, 0x8A);                          // jp .exit (NaN step)
+    jp_step_nan = cb->len; emit_i32(cb, 0);
+    emit_u8(cb, 0x0F); emit_u8(cb, 0x87);                          // ja .pos (s > 0)
+    ja_pos = cb->len; emit_i32(cb, 0);
+    emit_u8(cb, 0x0F); emit_u8(cb, 0x82);                          // jb .neg (s < 0)
+    jb_neg = cb->len; emit_i32(cb, 0);
+    emit_u8(cb, 0xE9);                                             // s == 0: jmp .exit
+    jmp_zero = cb->len; emit_i32(cb, 0);
+
+    size_t at_pos = cb->len;                                       // .pos: continue iff c <= e
+    x86_emit_ucomisd_rr(cb, 0, 1);
+    emit_u8(cb, 0x0F); emit_u8(cb, 0x8A);                          // jp .exit (NaN bound)
+    jp_pos_nan = cb->len; emit_i32(cb, 0);
+    emit_u8(cb, 0x0F); emit_u8(cb, 0x86);                          // jbe .body
+    jbe_body = cb->len; emit_i32(cb, 0);
+    emit_u8(cb, 0xE9);                                             // else jmp .exit
+    jmp_pos_miss = cb->len; emit_i32(cb, 0);
+
+    size_t at_neg = cb->len;                                       // .neg: continue iff c >= e
+    x86_emit_ucomisd_rr(cb, 0, 1);
+    emit_u8(cb, 0x0F); emit_u8(cb, 0x8A);                          // jp .exit (NaN bound)
+    jp_neg_nan = cb->len; emit_i32(cb, 0);
+    emit_u8(cb, 0x0F); emit_u8(cb, 0x83);                          // jae .body
+    jae_body = cb->len; emit_i32(cb, 0);
+    emit_u8(cb, 0xE9);                                             // else jmp .exit
+    jmp_neg_miss = cb->len; emit_i32(cb, 0);
+
+    size_t at_body = cb->len;                                      // .body: run one iteration
+    x86_emit_movsd_store(cb, 0, x86_slot_disp(var_slot));          // frame[var] = c
+    x86_emit_sse_arith_rr(cb, 0x58, 0, 2);                        // addsd xmm0, xmm2 (c + s)
+    x86_emit_movsd_store_base(cb, X86_RDX, 0,
+                              (int32_t)offsetof(ForIter, index));  // iter->index = c + s
+    if (jump_on_true) {                                            // FOR_NEXT_LOOP: back to body
+        emit_u8(cb, 0xE9);                                         // jmp target
+        x86_func_jump_fixup(st, cb->len, target_pc);
+        emit_i32(cb, 0);
+    } else {                                                       // FOR_NEXT: fall into body;
+        emit_u8(cb, 0xE9);                                         // skip the exit block
+        jmp_done = cb->len; emit_i32(cb, 0);                       // jmp .done
+    }
+
+    size_t at_exit = cb->len;                                      // .exit: pop the frame
+    emit_u8(cb, 0xFF); emit_u8(cb, 0x88);                           // dec dword [rax+disp32]
+    emit_i32(cb, (int32_t)offsetof(VM, iterator_depth));
+    if (!jump_on_true) {                                           // FOR_NEXT: leave the loop
+        emit_u8(cb, 0xE9);                                          // jmp target
+        x86_func_jump_fixup(st, cb->len, target_pc);
+        emit_i32(cb, 0);
+    }
+
+    // patch every internal rel32 against its label
+    int32_t rel;
+    rel = (int32_t)at_exit - (int32_t)(jp_step_nan + 4);
+    memcpy(cb->buf + jp_step_nan, &rel, 4);                        // jp -> .exit (NaN step)
+    rel = (int32_t)at_pos - (int32_t)(ja_pos + 4);
+    memcpy(cb->buf + ja_pos, &rel, 4);                             // ja -> .pos
+    rel = (int32_t)at_neg - (int32_t)(jb_neg + 4);
+    memcpy(cb->buf + jb_neg, &rel, 4);                             // jb -> .neg
+    rel = (int32_t)at_exit - (int32_t)(jmp_zero + 4);
+    memcpy(cb->buf + jmp_zero, &rel, 4);                           // s==0 -> .exit
+    rel = (int32_t)at_exit - (int32_t)(jp_pos_nan + 4);
+    memcpy(cb->buf + jp_pos_nan, &rel, 4);                         // jp -> .exit (pos NaN)
+    rel = (int32_t)at_body - (int32_t)(jbe_body + 4);
+    memcpy(cb->buf + jbe_body, &rel, 4);                           // jbe -> .body
+    rel = (int32_t)at_exit - (int32_t)(jmp_pos_miss + 4);
+    memcpy(cb->buf + jmp_pos_miss, &rel, 4);                       // pos miss -> .exit
+    rel = (int32_t)at_exit - (int32_t)(jp_neg_nan + 4);
+    memcpy(cb->buf + jp_neg_nan, &rel, 4);                         // jp -> .exit (neg NaN)
+    rel = (int32_t)at_body - (int32_t)(jae_body + 4);
+    memcpy(cb->buf + jae_body, &rel, 4);                           // jae -> .body
+    rel = (int32_t)at_exit - (int32_t)(jmp_neg_miss + 4);
+    memcpy(cb->buf + jmp_neg_miss, &rel, 4);                       // neg miss -> .exit
+    if (jmp_done != 0) {                                           // fall-through variant only
+        rel = (int32_t)cb->len - (int32_t)(jmp_done + 4);
+        memcpy(cb->buf + jmp_done, &rel, 4);                       // .done lands here
+    }
+    st->did_flush = true;                                          // cache was flushed
+}
+
 // function tier: emits FOR_NEXT / FOR_NEXT_LOOP / TABLE_ITER_NEXT as a helper call
 static void func_emit_iter_branch(X86FuncEmitState* st, uint64_t fn,
                                   int var_slot, int target_pc, bool jump_on_true) {
+    // numeric variants: inline the frame test, no helper call
+    if (st->op == OP_FOR_NEXT || st->op == OP_FOR_NEXT_LOOP) {
+        func_emit_for_next_inline(st, var_slot, target_pc, jump_on_true);
+        return;
+    }
     CodeBuf* cb = st->cb;
     x86_cache_flush(st->cache, cb);                                // spill before the call
     emit_load_vm(st, BARG0);                                       // arg0 = vm
@@ -128,15 +238,14 @@ void x86_func_emit_pre_decref(X86FuncEmitState* st) {
     if (st->d < 0 || st->d >= JIT_MAX_SLOTS) return;               // no dest slot
     x86_cache_flush(st->cache, cb);                                // spill dirty slots
     x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(st->d));      // rax = old value
-    x86_emit_mov_r64_r64(cb, X86_RCX, X86_RAX);                     // rcx = old value
     x86_pool_load_const(cb, st->ctx, X86_R11, X86_POOL_QNAN_MASK);  // r11 = tag mask [rip+pool]
-    emit_u8(cb, 0x4C); emit_u8(cb, 0x21); emit_u8(cb, 0xD9);       // and rcx, r11
-    x86_emit_cmp_r64(cb, X86_RCX, X86_R11);                        // (old & qnan) == qnan?
+    x86_emit_and_r64(cb, X86_RAX, X86_R11);                         // rax = old & mask
+    x86_emit_cmp_r64(cb, X86_RAX, X86_R11);                         // (old & qnan) == qnan?
     emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                          // jne skip (untagged)
     size_t skip_patch = cb->len;                                   // skip jump placeholder
     emit_i32(cb, 0);
-    x86_emit_mov_r64_r64(cb, X86_RDI, X86_RAX);                    // arg0 = old value
-    x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&value_decref);  // call [rip+pool]
+    x86_emit_load_r64_rbp(cb, X86_RDI, x86_slot_disp(st->d));      // arg0 = old value (rare path
+    x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&value_decref);  // reloads what the test
     x86_cache_clear(st->cache);                                    // xmm regs clobbered
     int32_t skip_rel = (int32_t)cb->len - (int32_t)(skip_patch + 4);
     memcpy(cb->buf + skip_patch, &skip_rel, 4);                    // patch skip jump

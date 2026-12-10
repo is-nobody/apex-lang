@@ -272,9 +272,20 @@ static void func_emit_return(X86FuncEmitState* st) {
             case OP_RETURN_BOOL: {                                   // return bool from register
                 x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(st->d)); // rax = frame[d]
                 if (st->op == OP_RETURN) {                           // any type may be tagged
-                    x86_emit_mov_r64_r64(cb, X86_RDI, X86_RAX);      // arg0 = value
-                    x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&jit_incref_value);  // call [rip+pool]
-                    x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(st->d)); // reload after call
+                    x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(st->ret_slot)); // stage first
+                    if (x86_slot_proved_nonref(st, st->d)) break;    // plain value: no incref
+                    // inline tag test: plain numbers skip the incref call
+                    x86_pool_load_const(cb, st->ctx, X86_R11, X86_POOL_QNAN_MASK);  // r11 = mask
+                    x86_emit_and_r64(cb, X86_RAX, X86_R11);           // rax = v & mask
+                    x86_emit_cmp_r64(cb, X86_RAX, X86_R11);           // (v & qnan) == qnan?
+                    emit_u8(cb, 0x0F); emit_u8(cb, 0x85);            // jne .done (untagged)
+                    size_t done_patch = cb->len;                      // rare incref path
+                    emit_i32(cb, 0);
+                    x86_emit_load_r64_rbp(cb, X86_RDI, x86_slot_disp(st->d)); // arg0 = value
+                    x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&jit_incref_value);  // incref
+                    int32_t done_rel = (int32_t)cb->len - (int32_t)(done_patch + 4);
+                    memcpy(cb->buf + done_patch, &done_rel, 4);       // patch done jump
+                    break;                                            // already staged above
                 }
                 x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(st->ret_slot)); // stage
                 break;

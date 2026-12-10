@@ -332,12 +332,15 @@ static void func_emit_arith_base(X86FuncEmitState* st) {
             x86_emit_movsd_store(cb, xd, x86_slot_disp(read_reg));  // preserve operand's value
             cache->slot_dirty[read_reg] = false;
         }
-        x86_emit_movq_rax_xmm(cb, xd);                               // rax = operand bits
         if (st->op == OP_NEG) {
+            x86_emit_movq_rax_xmm(cb, xd);                           // rax = operand bits
             x86_emit_sse66_rr(cb, 0x57, XMM_SCRATCH, XMM_SCRATCH);   // xorpd scratch, scratch
             x86_emit_sse_arith_rr(cb, 0x5C, XMM_SCRATCH, xd);       // subsd scratch, xd (0 - a)
             x86_emit_sse66_rr(cb, 0x28, xd, XMM_SCRATCH);            // xd = -a
         } else {
+            // INC/DEC: the guard's operand test would read a plain 1.0 from rax,
+            // which matches the semantics (a plain operand can never produce
+            // NaN here), so the operand-bits move is simply not needed
             x86_emit_movabs_rax(cb, 0x3FF0000000000000ULL);          // rax = 1.0 bits
             x86_emit_movq_xmm_rax(cb, XMM_SCRATCH);                  // scratch = 1.0
             uint8_t aop = (st->op == OP_INC) ? 0x58 : 0x5C;          // addsd / subsd

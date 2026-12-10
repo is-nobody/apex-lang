@@ -578,6 +578,19 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
         nonref_masks = compute_nonref_masks(chunk, start, end, arity, nregs,
                                            func_has_backward_jump);
 
+    // slots that may still hold a refcounted value at any return site
+    uint64_t exit_ref_mask = 0;                                      // 0 without dataflow
+    if (nonref_masks) {
+        for (int pc = start; pc < end; pc++) {
+            Opcode op = chunk->code[pc].opcode;
+            if (op != OP_RETURN && op != OP_RETURN_NUM && op != OP_RETURN_BOOL &&
+                op != OP_RETURN_NUM_IMM && op != OP_RETURN_NONE)
+                continue;                                             // not an exit site
+            exit_ref_mask |= ~nonref_masks[pc - start];               // union of maybe-ref slots
+        }
+        exit_ref_mask &= (nregs >= 64) ? ~0ULL : ((1ULL << nregs) - 1ULL);  // walk range
+    }
+
     XmmCache cache_local;                                            // register cache state
     XmmCache* cache = &cache_local;
     x86_cache_clear(cache);                                          // start empty
@@ -726,27 +739,39 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
     label_off[range_size] = (int32_t)cb->len;                        // pc==end target (fall through)
 
     if (needs_cleanup) {                                             // shared cleanup epilogue
-        // bail / fallthrough stub: stage 0.0, then jump to the cleanup walk
+        // bail / fallthrough stub: stage 0.0, then run the full walk
         size_t bail_stub = cb->len;                                  // bail-outs land here
-        x86_emit_movabs_rax(cb, 0x0ULL);                             // rax = 0.0 bits
+        emit_u8(cb, 0x31); emit_u8(cb, 0xC0);                        // xor eax, eax (0.0 bits)
         x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(ret_slot)); // ret_slot = 0.0
-        emit_u8(cb, 0xE9);                                           // jmp cleanup_entry
+        emit_u8(cb, 0xE9);                                           // jmp full_cleanup
         size_t bail_jmp_patch = cb->len;                             // forward jump placeholder
         emit_i32(cb, 0);
+        size_t ret_jmp_patch = 0;                                    // ret-path jump, 0 = none
 
-        size_t cleanup_entry = cb->len;                              // all exits converge here
-
-        if (iter_depth_slot >= 0) {                                  // restore iterator depths
-            x86_emit_movabs_rax(cb, (uint64_t)(uintptr_t)&ctx->vm);  // rax = &ctx->vm
-            x86_emit_load_r64_base(cb, X86_RAX, X86_RAX, 0);         // rax = ctx->vm, loaded once
-            x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(iter_depth_slot));   // saved depth
-            emit_u8(cb, 0x89); emit_u8(cb, 0x88);                    // mov [rax+disp32], ecx
-            emit_i32(cb, (int32_t)offsetof(VM, iterator_depth));     // store iterator_depth
-            x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(titer_depth_slot));  // saved depth
-            emit_u8(cb, 0x89); emit_u8(cb, 0x88);                    // mov [rax+disp32], ecx
-            emit_i32(cb, (int32_t)offsetof(VM, table_iter_depth));   // store table_iter_depth
+        // return path: release only the slots the dataflow could not prove plain at a return site
+        size_t ret_cleanup = cb->len;                                // returns may land here
+        if (exit_ref_mask != 0) {
+            x86_pool_load_const(cb, ctx, X86_R11, X86_POOL_QNAN_MASK);  // r11 = tag mask once
+            for (int s = 0; s < nregs && s < 64; s++) {
+                if (!((exit_ref_mask >> s) & 1ULL)) continue;         // provably non-ref
+                x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(s));  // rax = frame[s]
+                x86_emit_and_r64(cb, X86_RAX, X86_R11);                // rax = v & mask
+                x86_emit_cmp_r64(cb, X86_RAX, X86_R11);                // (v & qnan) == qnan?
+                emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                 // jne .skip (untagged)
+                size_t skip_patch = cb->len;                           // rare release path
+                emit_i32(cb, 0);
+                x86_emit_load_r64_rbp(cb, X86_RDI, x86_slot_disp(s));  // arg0 = value (reload:
+                x86_pool_call_fn(cb, ctx, (uint64_t)(uintptr_t)&value_decref);  // test clobbered it)
+                int32_t skip_rel = (int32_t)cb->len - (int32_t)(skip_patch + 4);
+                memcpy(cb->buf + skip_patch, &skip_rel, 4);            // patch skip jump
+            }
+            emit_u8(cb, 0xE9);                                       // jmp common_tail
+            ret_jmp_patch = cb->len;
+            emit_i32(cb, 0);
         }
 
+        // full walk: every frame slot; bail-outs and fall-through only
+        size_t full_cleanup = cb->len;                               // bail-outs reach here
         // walk every frame slot and release mortal references
         x86_emit_store_r64_rbp(cb, X86_R12, x86_slot_disp(pair_slot));  // save r12
         emit_u8(cb, 0x49); emit_u8(cb, 0x83); emit_u8(cb, 0xCC);     // or r12, -1 (rex.w:
@@ -763,16 +788,15 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
         emit_u8(cb, 0x0F); emit_u8(cb, 0x84);                        // je walk_done
         size_t walk_done_patch = cb->len;
         emit_i32(cb, 0);
-        emit_u8(cb, 0x4A); emit_u8(cb, 0x8D); emit_u8(cb, 0x54);     // lea rdx, [rbp + r12*8 + 0]
+        emit_u8(cb, 0x4A); emit_u8(cb, 0x8B); emit_u8(cb, 0x74);     // mov rsi, [rbp + r12*8 + 0]
         emit_u8(cb, 0xE5); emit_u8(cb, 0x00);                       // sib: scale 8, index r12, base rbp
-        emit_u8(cb, 0x48); emit_u8(cb, 0x8B); emit_u8(cb, 0x32);     // mov rsi, [rdx]
-        emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xF7);     // mov rdi, rsi
-        emit_u8(cb, 0x4C); emit_u8(cb, 0x21); emit_u8(cb, 0xDF);     // and rdi, r11
-        x86_emit_cmp_r64(cb, X86_RDI, X86_R11);                      // (v & qnan) == qnan?
+        x86_emit_and_r64(cb, X86_RSI, X86_R11);                      // rsi = v & mask
+        x86_emit_cmp_r64(cb, X86_RSI, X86_R11);                      // (v & qnan) == qnan?
         emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                        // jne skip (untagged)
         size_t walk_skip_patch = cb->len;
         emit_i32(cb, 0);
-        x86_emit_mov_r64_r64(cb, X86_RDI, X86_RSI);                  // arg0 = slot value
+        emit_u8(cb, 0x4A); emit_u8(cb, 0x8B); emit_u8(cb, 0x7C);     // mov rdi, [rbp + r12*8 + 0]
+        emit_u8(cb, 0xE5); emit_u8(cb, 0x00);                       // reload: the test clobbered it
         x86_pool_call_fn(cb, ctx, (uint64_t)(uintptr_t)&value_decref);  // call [rip+pool]
         int32_t skip_rel = (int32_t)cb->len - (int32_t)(walk_skip_patch + 4);
         memcpy(cb->buf + walk_skip_patch, &skip_rel, 4);             // patch skip jump
@@ -782,21 +806,42 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
         int32_t done_rel = (int32_t)cb->len - (int32_t)(walk_done_patch + 4);
         memcpy(cb->buf + walk_done_patch, &done_rel, 4);             // patch done jump
         x86_emit_load_r64_rbp(cb, X86_R12, x86_slot_disp(pair_slot));  // restore r12
+
+        // common tail: iterator depth restore, return staging, epilogue
+        size_t common_tail = cb->len;                                // both paths converge here
+        if (iter_depth_slot >= 0) {                                  // restore iterator depths
+            x86_emit_movabs_rax(cb, (uint64_t)(uintptr_t)&ctx->vm);  // rax = &ctx->vm
+            x86_emit_load_r64_base(cb, X86_RAX, X86_RAX, 0);         // rax = ctx->vm, loaded once
+            x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(iter_depth_slot));   // saved depth
+            emit_u8(cb, 0x89); emit_u8(cb, 0x88);                    // mov [rax+disp32], ecx
+            emit_i32(cb, (int32_t)offsetof(VM, iterator_depth));     // store iterator_depth
+            x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(titer_depth_slot));  // saved depth
+            emit_u8(cb, 0x89); emit_u8(cb, 0x88);                    // mov [rax+disp32], ecx
+            emit_i32(cb, (int32_t)offsetof(VM, table_iter_depth));   // store table_iter_depth
+        }
         x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(ret_slot)); // rax = staged return value
         x86_emit_movq_xmm_rax(cb, 0);                                // xmm0 = return value
         emit_gpr_pocket_restores(cb, pocket_slot_base, n_pockets);   // restore pockets before leaving
         emit_leave_ret(cb, abi, base_frame);                         // leave; ret
 
         // patch the stub's forward jump and every recorded bail-out / return
-        int32_t stub_rel = (int32_t)cleanup_entry - (int32_t)(bail_jmp_patch + 4);
+        int32_t stub_rel = (int32_t)full_cleanup - (int32_t)(bail_jmp_patch + 4);
         memcpy(cb->buf + bail_jmp_patch, &stub_rel, 4);              // stub jumps into the walk
+        if (exit_ref_mask != 0) {                                    // unrolled path joins the tail
+            int32_t ret_tail_rel = (int32_t)common_tail -
+                                   (int32_t)(ret_jmp_patch + 4);
+            memcpy(cb->buf + ret_jmp_patch, &ret_tail_rel, 4);       // patch ret-path jump
+        }
+        size_t ret_target =                                           // where returns land
+            (nonref_masks && exit_ref_mask != 0) ? ret_cleanup :     // unrolled release checks
+            (nonref_masks ? common_tail : full_cleanup);              // none: skip the walk
         for (int i = 0; i < st.n_bail_fixups; i++) {                 // point every bail-out at the stub
             int32_t rel = (int32_t)bail_stub - (int32_t)(st.bail_fixup_at[i] + 4);
             memcpy(cb->buf + st.bail_fixup_at[i], &rel, 4);          // je -> zero-return stub
         }
-        for (int i = 0; i < st.n_ret_fixups; i++) {                  // returns jump to the walk
-            int32_t rel = (int32_t)cleanup_entry - (int32_t)(st.ret_fixup_at[i] + 4);
-            memcpy(cb->buf + st.ret_fixup_at[i], &rel, 4);           // jmp -> cleanup entry
+        for (int i = 0; i < st.n_ret_fixups; i++) {                  // returns jump to their cleanup
+            int32_t rel = (int32_t)ret_target - (int32_t)(st.ret_fixup_at[i] + 4);
+            memcpy(cb->buf + st.ret_fixup_at[i], &rel, 4);           // jmp -> cleanup target
         }
     } else {
         emit_gpr_pocket_restores(cb, pocket_slot_base, n_pockets);   // restore pockets before leaving
