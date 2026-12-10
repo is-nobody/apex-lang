@@ -80,8 +80,7 @@ static void func_emit_cmp_base(X86FuncEmitState* st) {
 #endif
 
     x86_cache_flush(cache, cb);                                      // flush dirty slots before the call
-    x86_emit_movabs_rax(cb, helper);                                 // rax = helper address
-    emit_u8(cb, 0xFF); emit_u8(cb, 0xD0);                            // call rax (result in rax)
+    x86_pool_call_fn(cb, st->ctx, helper);                           // call [rip+pool] (result in rax)
 
     int xd = x86_cache_dest_reg(cache, cb, st->d, -1, -1);           // pick a destination xmm
     if (xd < 0) JIT_FATAL("cache full: base cmp dest=%d (func=%d pc=%d)",
@@ -140,8 +139,7 @@ static void loop_emit_cmp_base(X86LoopBodyState* st) {
     x86_emit_load_r64_rbp(cb, X86_RDI, x86_slot_disp(st->a));
     x86_emit_load_r64_rbp(cb, X86_RSI, x86_slot_disp(st->b));
 #endif
-    x86_emit_movabs_rax(cb, helper);
-    emit_u8(cb, 0xFF); emit_u8(cb, 0xD0);                            // call rax
+    x86_pool_call_fn(cb, st->ctx, helper);                          // call [rip+pool]
     x86_emit_load_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));
     x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(st->d));       // frame[d] = boxed bool
 }

@@ -259,18 +259,16 @@ static void match_switch_str(X86FuncEmitState* st) {
 #else
     x86_emit_mov_r64_r64(cb, X86_RDI, X86_RAX);                      // sysv: arg0 = rdi
 #endif
-    x86_emit_movabs_rax(cb, (uint64_t)(uintptr_t)chunk);             // rax = chunk pointer
 #if defined(_WIN32) || defined(_WIN64)
-    x86_emit_mov_r64_r64(cb, X86_RDX, X86_RAX);                      // win64: arg1 = rdx
+    x86_emit_movabs_r64(cb, X86_RDX, (uint64_t)(uintptr_t)chunk);    // win64: arg1 = chunk
     emit_u8(cb, 0x41); emit_u8(cb, 0xB8);                            // mov r8d, imm32
     emit_u32(cb, (uint32_t)table_idx);                               // win64: arg2 = r8d
 #else
-    x86_emit_mov_r64_r64(cb, X86_RSI, X86_RAX);                      // sysv: arg1 = rsi
+    x86_emit_movabs_r64(cb, X86_RSI, (uint64_t)(uintptr_t)chunk);    // sysv: arg1 = chunk
     emit_u8(cb, 0xBA);                                               // mov edx, imm32
     emit_u32(cb, (uint32_t)table_idx);                               // sysv: arg2 = edx
 #endif
-    x86_emit_movabs_rax(cb, (uint64_t)(uintptr_t)&jit_switch_str);   // rax = helper
-    emit_u8(cb, 0xFF); emit_u8(cb, 0xD0);                            // call rax
+    x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&jit_switch_str);  // call [rip+pool]
     x86_cache_clear(cache);                                          // callee clobbered all xmm
 
     int seen[256];                                                   // already-emitted target pcs
@@ -329,18 +327,14 @@ static void match_switch_num(X86FuncEmitState* st) {
 #else
     x86_emit_mov_r64_r64(cb, X86_RDI, X86_RAX);                      // sysv: arg0 = rdi
 #endif
-    x86_emit_movabs_rax(cb, (uint64_t)(uintptr_t)chunk);             // rax = chunk pointer
 #if defined(_WIN32) || defined(_WIN64)
-    x86_emit_mov_r64_r64(cb, X86_RDX, X86_RAX);                      // win64: arg1 = rdx
-    emit_u8(cb, 0x41); emit_u8(cb, 0xB8);                            // mov r8d, imm32
-    emit_u32(cb, (uint32_t)table_idx);                               // win64: arg2 = r8d
+    x86_emit_movabs_r64(cb, X86_RDX, (uint64_t)(uintptr_t)chunk);    // win64: arg1 = chunk
+    emit_u8(cb, 0x41); emit_u8(cb, 0xB8); emit_u32(cb, (uint32_t)table_idx);  // r8d = table idx
 #else
-    x86_emit_mov_r64_r64(cb, X86_RSI, X86_RAX);                      // sysv: arg1 = rsi
-    emit_u8(cb, 0xBA);                                               // mov edx, imm32
-    emit_u32(cb, (uint32_t)table_idx);                               // sysv: arg2 = edx
+    x86_emit_movabs_r64(cb, X86_RSI, (uint64_t)(uintptr_t)chunk);    // sysv: arg1 = chunk
+    emit_u8(cb, 0xBA); emit_u32(cb, (uint32_t)table_idx);            // edx = table idx
 #endif
-    x86_emit_movabs_rax(cb, (uint64_t)(uintptr_t)&jit_switch_num);   // rax = helper
-    emit_u8(cb, 0xFF); emit_u8(cb, 0xD0);                            // call rax
+    x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&jit_switch_num);  // call [rip+pool]
     x86_cache_clear(cache);                                          // callee clobbered all xmm
 
     int seen[256];                                                   // already-emitted target pcs

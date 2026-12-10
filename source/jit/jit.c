@@ -202,7 +202,9 @@ JITContext* jit_create(BytecodeChunk* chunk) {
                      chunk->functions[i].max_registers,
                      ctx->strict_pure[i] ? "strict" :
                      ctx->pure[i]      ? "pure" : "basic");
-            jit_disasm_dump(lbl, ctx->code + before, cb.len - before);
+            // the shared pool precedes the first body: dump starts at the entry
+            size_t body_off = (size_t)((uint8_t*)ctx->func_table[i] - ctx->code);
+            jit_disasm_dump(lbl, ctx->code + body_off, cb.len - body_off);
         }
 #endif
         ctx->has_native[i] = true;                               // mark as compiled

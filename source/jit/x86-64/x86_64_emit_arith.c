@@ -249,8 +249,7 @@ static void func_emit_arith_base(X86FuncEmitState* st) {
         }
 
         x86_cache_flush(cache, cb);                                  // flush dirty slots before the call
-        x86_emit_movabs_rax(cb, helper);                             // rax = helper address
-        emit_u8(cb, 0xFF); emit_u8(cb, 0xD0);                        // call rax (result in rax)
+        x86_pool_call_fn(cb, st->ctx, helper);                       // call [rip+pool] (result in rax)
 
         int xd = x86_cache_dest_reg(cache, cb, st->d, -1, -1);        // pick a destination xmm
         if (xd < 0) JIT_FATAL("cache full: base arith dest=%d (func=%d pc=%d)",
@@ -274,12 +273,12 @@ static void func_emit_arith_base(X86FuncEmitState* st) {
         size_t _done = cb->len; emit_i32(cb, 0);                                               \
         x86_emit_movq_gpr_xmm(cb, X86_RDX, xb);                      /* rdx = b bits */         \
         emit_u8(cb, 0x48); emit_u8(cb, 0x09); emit_u8(cb, 0xD0);     /* or rax, rdx */          \
-        x86_emit_movabs_r11(cb, X86_QNAN_MASK);                      /* r11 = tag mask */       \
+        x86_pool_load_const(cb, st->ctx, X86_R11, X86_POOL_QNAN_MASK); /* r11 = tag mask [rip+pool] */ \
         x86_emit_and_r64(cb, X86_RAX, X86_R11);                      /* rax &= mask */          \
         x86_emit_cmp_r64(cb, X86_RAX, X86_R11);                      /* all operands plain? */  \
         emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                        /* jne .real_nan */        \
         size_t _rn = cb->len; emit_i32(cb, 0);                                                 \
-        x86_emit_movabs_rax(cb, X86_NONE_BITS);                      /* rax = NONE bits */     \
+        x86_pool_load_const(cb, st->ctx, X86_RAX, X86_POOL_NONE_BITS); /* rax = NONE bits [rip+pool] */ \
         x86_emit_movq_xmm_rax(cb, xd);                               /* xd = NONE */            \
         emit_u8(cb, 0xE9);                                           /* jmp .done */            \
         size_t _jmp = cb->len; emit_i32(cb, 0);                                                 \
@@ -288,7 +287,7 @@ static void func_emit_arith_base(X86FuncEmitState* st) {
         x86_emit_movq_gpr_xmm(cb, X86_RDX, xd);                      /* rdx = raw NaN */        \
         emit_u8(cb, 0x48); emit_u8(cb, 0xC1); emit_u8(cb, 0xEA);     /* shr rdx, 63 */          \
         emit_u8(cb, 0x3F);                                                                      \
-        x86_emit_movabs_rax(cb, X86_NAN_BITS);                       /* rax = TAG_NAN bits */   \
+        x86_pool_load_const(cb, st->ctx, X86_RAX, X86_POOL_NAN_BITS);  /* rax = TAG_NAN bits [rip+pool] */ \
         emit_u8(cb, 0x48); emit_u8(cb, 0x09); emit_u8(cb, 0xD0);     /* or rax, rdx */          \
         x86_emit_movq_xmm_rax(cb, xd);                               /* xd = boxed NaN */       \
         int32_t _jmp_rel = (int32_t)cb->len - (int32_t)(_jmp + 4);                              \
@@ -301,12 +300,12 @@ static void func_emit_arith_base(X86FuncEmitState* st) {
         x86_emit_ucomisd_rr(cb, xd, xd);                             /* ucomisd xd, xd */      \
         emit_u8(cb, 0x0F); emit_u8(cb, 0x8B);                        /* jnp .done */           \
         size_t _done = cb->len; emit_i32(cb, 0);                                               \
-        x86_emit_movabs_r11(cb, X86_QNAN_MASK);                      /* r11 = tag mask */       \
+        x86_pool_load_const(cb, st->ctx, X86_R11, X86_POOL_QNAN_MASK); /* r11 = tag mask [rip+pool] */ \
         x86_emit_and_r64(cb, X86_RAX, X86_R11);                      /* rax &= mask */          \
         x86_emit_cmp_r64(cb, X86_RAX, X86_R11);                      /* operand plain? */      \
         emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                        /* jne .real_nan */        \
         size_t _rn = cb->len; emit_i32(cb, 0);                                                 \
-        x86_emit_movabs_rax(cb, X86_NONE_BITS);                      /* rax = NONE bits */     \
+        x86_pool_load_const(cb, st->ctx, X86_RAX, X86_POOL_NONE_BITS); /* rax = NONE bits [rip+pool] */ \
         x86_emit_movq_xmm_rax(cb, xd);                               /* xd = NONE */            \
         emit_u8(cb, 0xE9);                                           /* jmp .done */            \
         size_t _jmp = cb->len; emit_i32(cb, 0);                                                 \
@@ -315,7 +314,7 @@ static void func_emit_arith_base(X86FuncEmitState* st) {
         x86_emit_movq_gpr_xmm(cb, X86_RDX, xd);                      /* rdx = raw NaN */        \
         emit_u8(cb, 0x48); emit_u8(cb, 0xC1); emit_u8(cb, 0xEA);     /* shr rdx, 63 */          \
         emit_u8(cb, 0x3F);                                                                      \
-        x86_emit_movabs_rax(cb, X86_NAN_BITS);                       /* rax = TAG_NAN bits */   \
+        x86_pool_load_const(cb, st->ctx, X86_RAX, X86_POOL_NAN_BITS);  /* rax = TAG_NAN bits [rip+pool] */ \
         emit_u8(cb, 0x48); emit_u8(cb, 0x09); emit_u8(cb, 0xD0);     /* or rax, rdx */          \
         x86_emit_movq_xmm_rax(cb, xd);                               /* xd = boxed NaN */       \
         int32_t _jmp_rel = (int32_t)cb->len - (int32_t)(_jmp + 4);                              \

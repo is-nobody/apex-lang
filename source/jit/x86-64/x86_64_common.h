@@ -233,6 +233,28 @@ static inline void x86_emit_movabs_rax(CodeBuf* b, uint64_t v) {
     emit_u64(b, v);                                        // 64-bit immediate
 }
 
+// emits movabs r64, imm64 — load 64-bit immediate into any gpr
+static inline void x86_emit_movabs_r64(CodeBuf* b, int reg, uint64_t v) {
+    emit_u8(b, reg >= 8 ? 0x49 : 0x48);                    // rex.w + rex.b for r8-r15
+    emit_u8(b, (uint8_t)(0xB8 | (reg & 7)));                // movabs opcode + register
+    emit_u64(b, v);                                        // 64-bit immediate
+}
+
+// emits call qword [rip+disp32] — indirect call through a nearby pool slot
+static inline void x86_emit_call_rip(CodeBuf* b, int32_t disp) {
+    emit_u8(b, 0xFF);                                      // group: inc/dec/call/jmp/push
+    emit_u8(b, 0x15);                                      // modrm: /2 (call), [rip+disp32]
+    emit_i32(b, disp);                                     // displacement from the next instr
+}
+
+// emits mov r64, qword [rip+disp32] — load a pool qword into any gpr
+static inline void x86_emit_mov_r64_rip(CodeBuf* b, int dst, int32_t disp) {
+    emit_u8(b, 0x48 | ((dst >= 8) ? 0x04 : 0));            // rex.w + rex.r (dst is the reg field)
+    emit_u8(b, 0x8B);                                      // mov r64, r/m64
+    emit_u8(b, 0x05 | ((dst & 7) << 3));                   // modrm: mod=00, rm=101 (rip-relative)
+    emit_i32(b, disp);                                     // displacement from the next instr
+}
+
 // emits movabs r8, imm64 — load 64-bit immediate into r8
 static inline void x86_emit_movabs_r8(CodeBuf* b, uint64_t v) {
     emit_u8(b, 0x49); emit_u8(b, 0xB8);                    // rex.wb + movabs r8

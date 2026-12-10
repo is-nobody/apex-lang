@@ -27,6 +27,67 @@
 
 extern const int x86_gpr_pocket_regs[X86_N_GPR_POCKETS];             // pocket gpr indices (rbx, r12-r15)
 
+// shared pool slot layout: one qword per entry, appended once per jit context before the first emitted function
+enum {
+    X86_POOL_VALUE_DECREF = 0,  // &value_decref (cleanup walk, pre-decref)
+    X86_POOL_JIT_INCREF,        // &jit_incref_value (arg staging, return staging)
+    X86_POOL_PUSH_ARG_BASE,     // &jit_push_arg_base
+    X86_POOL_JIT_OP_CALL,       // &jit_op_call (checked dispatch)
+    X86_POOL_CALL_BUILTIN,      // &jit_call_builtin_store
+    X86_POOL_ASYNC_CALL_BUILTIN,// &jit_async_call_builtin_store
+    X86_POOL_SWITCH_STR,        // &jit_switch_str
+    X86_POOL_SWITCH_NUM,        // &jit_switch_num
+    X86_POOL_MOD_BASE,          // &jit_mod_base
+    X86_POOL_MOD_IMM_BASE,      // &jit_mod_imm_base
+    X86_POOL_CMP_EQ_BASE,       // &jit_cmp_eq_base
+    X86_POOL_CMP_NE_BASE,       // &jit_cmp_ne_base
+    X86_POOL_CMP_LT_BASE,       // &jit_cmp_lt_base
+    X86_POOL_CMP_GT_BASE,       // &jit_cmp_gt_base
+    X86_POOL_CMP_LTE_BASE,      // &jit_cmp_lte_base
+    X86_POOL_CMP_GTE_BASE,      // &jit_cmp_gte_base
+    X86_POOL_OP_MOVE,           // &jit_op_move
+    X86_POOL_OP_CONCAT,         // &jit_op_concat
+    X86_POOL_OP_NEW_TABLE,      // &jit_op_new_table
+    X86_POOL_OP_LOAD_TABLE,     // &jit_op_load_table
+    X86_POOL_OP_TABLE_GET,      // &jit_op_table_get
+    X86_POOL_OP_TABLE_GET_INT,  // &jit_op_table_get_int
+    X86_POOL_OP_TABLE_GET_NUM,  // &jit_op_table_get_num
+    X86_POOL_OP_TABLE_GET_CONST,// &jit_op_table_get_const
+    X86_POOL_OP_TABLE_GET_KEY_STR,  // &jit_op_table_get_key_str
+    X86_POOL_OP_TABLE_SET,      // &jit_op_table_set
+    X86_POOL_OP_TABLE_SET_INT,  // &jit_op_table_set_int
+    X86_POOL_OP_TABLE_SET_NUM,  // &jit_op_table_set_num
+    X86_POOL_OP_TABLE_SET_CONST,// &jit_op_table_set_const
+    X86_POOL_OP_TABLE_SET_KEY_STR,  // &jit_op_table_set_key_str
+    X86_POOL_OP_TABLE_APPEND,   // &jit_op_table_append
+    X86_POOL_OP_LOAD_GLOBAL,    // &jit_op_load_global
+    X86_POOL_OP_STORE_GLOBAL,   // &jit_op_store_global
+    X86_POOL_OP_FOR_INIT,       // &jit_op_for_init
+    X86_POOL_OP_FOR_NEXT,       // &jit_op_for_next
+    X86_POOL_OP_FOR_NEXT_LOOP,  // &jit_op_for_next_loop
+    X86_POOL_OP_POP_ITER,       // &jit_op_pop_iter
+    X86_POOL_OP_TABLE_ITER_INIT,// &jit_op_table_iter_init
+    X86_POOL_OP_TABLE_ITER_NEXT,// &jit_op_table_iter_next
+    X86_POOL_OP_POP_TABLE_ITER, // &jit_op_pop_table_iter
+    X86_POOL_OP_CALL,           // &jit_op_call (basic-tier many-arg call)
+    X86_POOL_OP_ASYNC_CALL,     // &jit_op_async_call
+    X86_POOL_QNAN_MASK,         // X86_QNAN_MASK bits
+    X86_POOL_NONE_BITS,         // X86_NONE_BITS bits
+    X86_POOL_BOOL_BITS,         // X86_BOOL_BITS bits
+    X86_POOL_NAN_BITS,          // X86_NAN_BITS bits
+    X86_POOL_VM_ADDR,           // &ctx->vm (per-context)
+    X86_POOL__COUNT
+};
+
+// emits the shared pool at the current buffer position; recorded in the context
+void x86_pool_emit(JITContext* ctx, CodeBuf* cb);
+// emits call [rip+disp32] through the pool; falls back to movabs rax + call rax
+void x86_pool_call_fn(CodeBuf* cb, JITContext* ctx, uint64_t fn);
+// emits mov dst, [rip+pool] for a pooled constant (qnan mask, none/bool/nan bits)
+void x86_pool_load_const(CodeBuf* cb, JITContext* ctx, int dst, int pool_const);
+// emits mov dst, [&ctx->vm]; mov dst, [dst] — two-instruction vm load without a hoisted slot
+void x86_pool_load_vm(CodeBuf* cb, JITContext* ctx, int dst);
+
 int  align16(int n);                                                 // rounds n up to the next multiple of 16
 bool op_is_terminator(Opcode op);                                    // true if op ends a basic block
 bool has_backward_jump(BytecodeChunk* chunk, int start, int end, int target);  // any backward jump to target?
@@ -106,6 +167,7 @@ typedef struct X86FuncEmitState {
     bool             needs_cleanup;                                  // slots can hold mortal refs at exits
     int              ret_slot;                                       // frame slot staging the return value
     int              pair_slot;                                      // frame slot pair for fused set args
+    int              vm_slot;                                        // hoisted ctx->vm frame slot, or -1
     int              iter_depth_slot;                                // saved vm->iterator_depth
     int              titer_depth_slot;                               // saved vm->table_iter_depth
 
@@ -207,6 +269,7 @@ void x86_func_emit_match(X86FuncEmitState* st);                      // OP_JUMP_
 void x86_func_emit_call (X86FuncEmitState* st);                      // OP_CALL_*, OP_RETURN*
 void x86_func_emit_basic(X86FuncEmitState* st);                      // standard-opcode tier helpers
 void x86_func_emit_pre_decref(X86FuncEmitState* st);                 // release dest before a raw store
+bool x86_slot_proved_nonref(const X86FuncEmitState* st, int slot);   // nonref dataflow gate for calls
 bool x86_func_call_needs_check(X86FuncEmitState* st);                // strict/interpreted callee?
 void x86_func_emit_call_checked(X86FuncEmitState* st, int argc);     // checked args-stack call
 

@@ -1,0 +1,137 @@
+// source/jit/x86-64/x86_64_pool.c
+// Shared helper/constant pool for the x86-64 JIT backend
+// https://github.com/is-nobody/apex-lang
+// MIT license
+
+#include "x86_64_emit_internal.h"
+#include "jit_ops.h"
+#include <stddef.h>
+
+// static slot contents; X86_POOL_VM_ADDR is patched per context
+static uint64_t x86_pool_slot_value(int slot) {
+    switch (slot) {
+        case X86_POOL_VALUE_DECREF:       return (uint64_t)(uintptr_t)&value_decref;
+        case X86_POOL_JIT_INCREF:         return (uint64_t)(uintptr_t)&jit_incref_value;
+        case X86_POOL_PUSH_ARG_BASE:       return (uint64_t)(uintptr_t)&jit_push_arg_base;
+        case X86_POOL_JIT_OP_CALL:        return (uint64_t)(uintptr_t)&jit_op_call;
+        case X86_POOL_CALL_BUILTIN:       return (uint64_t)(uintptr_t)&jit_call_builtin_store;
+        case X86_POOL_ASYNC_CALL_BUILTIN: return (uint64_t)(uintptr_t)&jit_async_call_builtin_store;
+        case X86_POOL_SWITCH_STR:         return (uint64_t)(uintptr_t)&jit_switch_str;
+        case X86_POOL_SWITCH_NUM:         return (uint64_t)(uintptr_t)&jit_switch_num;
+        case X86_POOL_MOD_BASE:           return (uint64_t)(uintptr_t)&jit_mod_base;
+        case X86_POOL_MOD_IMM_BASE:       return (uint64_t)(uintptr_t)&jit_mod_imm_base;
+        case X86_POOL_CMP_EQ_BASE:        return (uint64_t)(uintptr_t)&jit_cmp_eq_base;
+        case X86_POOL_CMP_NE_BASE:        return (uint64_t)(uintptr_t)&jit_cmp_ne_base;
+        case X86_POOL_CMP_LT_BASE:        return (uint64_t)(uintptr_t)&jit_cmp_lt_base;
+        case X86_POOL_CMP_GT_BASE:        return (uint64_t)(uintptr_t)&jit_cmp_gt_base;
+        case X86_POOL_CMP_LTE_BASE:       return (uint64_t)(uintptr_t)&jit_cmp_lte_base;
+        case X86_POOL_CMP_GTE_BASE:       return (uint64_t)(uintptr_t)&jit_cmp_gte_base;
+        case X86_POOL_OP_MOVE:            return (uint64_t)(uintptr_t)&jit_op_move;
+        case X86_POOL_OP_CONCAT:          return (uint64_t)(uintptr_t)&jit_op_concat;
+        case X86_POOL_OP_NEW_TABLE:       return (uint64_t)(uintptr_t)&jit_op_new_table;
+        case X86_POOL_OP_LOAD_TABLE:      return (uint64_t)(uintptr_t)&jit_op_load_table;
+        case X86_POOL_OP_TABLE_GET:       return (uint64_t)(uintptr_t)&jit_op_table_get;
+        case X86_POOL_OP_TABLE_GET_INT:    return (uint64_t)(uintptr_t)&jit_op_table_get_int;
+        case X86_POOL_OP_TABLE_GET_NUM:    return (uint64_t)(uintptr_t)&jit_op_table_get_num;
+        case X86_POOL_OP_TABLE_GET_CONST:  return (uint64_t)(uintptr_t)&jit_op_table_get_const;
+        case X86_POOL_OP_TABLE_GET_KEY_STR: return (uint64_t)(uintptr_t)&jit_op_table_get_key_str;
+        case X86_POOL_OP_TABLE_SET:       return (uint64_t)(uintptr_t)&jit_op_table_set;
+        case X86_POOL_OP_TABLE_SET_INT:    return (uint64_t)(uintptr_t)&jit_op_table_set_int;
+        case X86_POOL_OP_TABLE_SET_NUM:    return (uint64_t)(uintptr_t)&jit_op_table_set_num;
+        case X86_POOL_OP_TABLE_SET_CONST:  return (uint64_t)(uintptr_t)&jit_op_table_set_const;
+        case X86_POOL_OP_TABLE_SET_KEY_STR: return (uint64_t)(uintptr_t)&jit_op_table_set_key_str;
+        case X86_POOL_OP_TABLE_APPEND:     return (uint64_t)(uintptr_t)&jit_op_table_append;
+        case X86_POOL_OP_LOAD_GLOBAL:     return (uint64_t)(uintptr_t)&jit_op_load_global;
+        case X86_POOL_OP_STORE_GLOBAL:    return (uint64_t)(uintptr_t)&jit_op_store_global;
+        case X86_POOL_OP_FOR_INIT:         return (uint64_t)(uintptr_t)&jit_op_for_init;
+        case X86_POOL_OP_FOR_NEXT:         return (uint64_t)(uintptr_t)&jit_op_for_next;
+        case X86_POOL_OP_FOR_NEXT_LOOP:    return (uint64_t)(uintptr_t)&jit_op_for_next_loop;
+        case X86_POOL_OP_POP_ITER:         return (uint64_t)(uintptr_t)&jit_op_pop_iter;
+        case X86_POOL_OP_TABLE_ITER_INIT:  return (uint64_t)(uintptr_t)&jit_op_table_iter_init;
+        case X86_POOL_OP_TABLE_ITER_NEXT:  return (uint64_t)(uintptr_t)&jit_op_table_iter_next;
+        case X86_POOL_OP_POP_TABLE_ITER:   return (uint64_t)(uintptr_t)&jit_op_pop_table_iter;
+        case X86_POOL_OP_CALL:             return (uint64_t)(uintptr_t)&jit_op_call;
+        case X86_POOL_OP_ASYNC_CALL:       return (uint64_t)(uintptr_t)&jit_op_async_call;
+        case X86_POOL_QNAN_MASK:           return X86_QNAN_MASK;
+        case X86_POOL_NONE_BITS:           return X86_NONE_BITS;
+        case X86_POOL_BOOL_BITS:           return X86_BOOL_BITS;
+        case X86_POOL_NAN_BITS:            return X86_NAN_BITS;
+        default:                           return 0;
+    }
+}
+
+// emits the shared pool at the current buffer position; recorded in the context
+void x86_pool_emit(JITContext* ctx, CodeBuf* cb) {
+    ctx->pool_off = cb->len;                                // where the pool starts
+    for (int slot = 0; slot < X86_POOL__COUNT; slot++) {    // one qword per entry
+        uint64_t v = (slot == X86_POOL_VM_ADDR)
+            ? (uint64_t)(uintptr_t)&ctx->vm                 // per-context vm field address
+            : x86_pool_slot_value(slot);
+        emit_u64(cb, v);                                     // append the qword
+    }
+    ctx->pool_nslots = (size_t)X86_POOL__COUNT;             // pool is live now
+}
+
+// true when rip-relative pool addressing is valid for this buffer
+static bool x86_pool_reachable(JITContext* ctx, CodeBuf* cb) {
+    return ctx->pool_nslots != 0 && cb->buf == ctx->code;
+}
+
+// maps a helper address to its pool slot, or -1 when not pooled
+static int x86_pool_slot_of(uint64_t fn) {
+    for (int slot = 0; slot < X86_POOL__COUNT; slot++)      // linear scan, emit-time only
+        if (slot != X86_POOL_VM_ADDR &&
+            x86_pool_slot_value(slot) == fn)
+            return slot;
+    return -1;                                              // not pooled
+}
+
+// emits a call to a helper through the pool: call [rip+disp32]
+void x86_pool_call_fn(CodeBuf* cb, JITContext* ctx, uint64_t fn) {
+    int slot = x86_pool_reachable(ctx, cb) ? x86_pool_slot_of(fn) : -1;
+    if (slot >= 0) {
+        uint64_t target = ctx->pool_off + (size_t)slot * 8; // pool qword offset
+        uint64_t next = cb->len + 6;                        // rip after the 6-byte call
+        int64_t disp = (int64_t)(ctx->code + target) - (int64_t)(cb->buf + next);
+        if (disp >= INT32_MIN && disp <= INT32_MAX) {       // same page: always fits
+            x86_emit_call_rip(cb, (int32_t)disp);           // call [rip+disp32]
+            return;
+        }
+    }
+    x86_emit_movabs_rax(cb, fn);                             // fallback: movabs rax, fn
+    emit_u8(cb, 0xFF); emit_u8(cb, 0xD0);                   // call rax
+}
+
+// emits mov r64, [pool slot] via rip-relative addressing when reachable
+static void x86_pool_load_slot(CodeBuf* cb, JITContext* ctx, int dst, int slot) {
+    uint64_t target = ctx->pool_off + (size_t)slot * 8;     // pool qword offset
+    uint64_t next = cb->len + 7;                            // rip after the 7-byte mov
+    int64_t disp = (int64_t)(ctx->code + target) - (int64_t)(cb->buf + next);
+    if (disp < INT32_MIN || disp > INT32_MAX)               // unreachable (cannot happen
+        JIT_FATAL("pool load out of range in x86-64 backend");  // on a single page); bail
+    x86_emit_mov_r64_rip(cb, dst, (int32_t)disp);           // mov dst, [rip+disp32]
+}
+
+// emits mov dst, [rip+pool] for a pooled constant (qnan mask, none/bool/nan bits)
+void x86_pool_load_const(CodeBuf* cb, JITContext* ctx, int dst, int pool_const) {
+    if (!x86_pool_reachable(ctx, cb)) {                     // scratch buffer: keep movabs
+        uint64_t v = (pool_const == X86_POOL_QNAN_MASK) ? X86_QNAN_MASK :
+                     (pool_const == X86_POOL_NONE_BITS) ? X86_NONE_BITS :
+                     (pool_const == X86_POOL_BOOL_BITS) ? X86_BOOL_BITS :
+                                                          X86_NAN_BITS;
+        x86_emit_movabs_r64(cb, dst, v);                    // dst = constant bits
+        return;
+    }
+    x86_pool_load_slot(cb, ctx, dst, pool_const);
+}
+
+// emits the two-instruction vm load without a hoisted slot
+void x86_pool_load_vm(CodeBuf* cb, JITContext* ctx, int dst) {
+    if (!x86_pool_reachable(ctx, cb)) {                     // scratch buffer: keep movabs
+        x86_emit_movabs_rax(cb, (uint64_t)(uintptr_t)&ctx->vm);  // rax = &ctx->vm
+        x86_emit_load_r64_base(cb, dst, X86_RAX, 0);        // dst = ctx->vm
+        return;
+    }
+    x86_pool_load_slot(cb, ctx, dst, X86_POOL_VM_ADDR);     // dst = &ctx->vm
+    x86_emit_load_r64_base(cb, dst, dst, 0);                // dst = ctx->vm
+}

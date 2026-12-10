@@ -220,6 +220,12 @@ static int disasm_one(const uint8_t* code, size_t len, size_t off,
 
         case 0x31: if (!decode_modrm(&d, gpr, rm, sizeof(rm), &regf)) return 0;  // xor r/m, r
             snprintf(out, outsz, "xor %s, %s", rm, gpr[regf]); return (int)(d.pos - off);
+        case 0x21: if (!decode_modrm(&d, gpr, rm, sizeof(rm), &regf)) return 0;  // and r/m, r
+            snprintf(out, outsz, "and %s, %s", rm, gpr[regf]); return (int)(d.pos - off);
+        case 0x29: if (!decode_modrm(&d, gpr, rm, sizeof(rm), &regf)) return 0;  // sub r/m, r
+            snprintf(out, outsz, "sub %s, %s", rm, gpr[regf]); return (int)(d.pos - off);
+        case 0x85: if (!decode_modrm(&d, gpr, rm, sizeof(rm), &regf)) return 0;  // test r/m, r
+            snprintf(out, outsz, "test %s, %s", rm, gpr[regf]); return (int)(d.pos - off);
         case 0x33: if (!decode_modrm(&d, gpr, rm, sizeof(rm), &regf)) return 0;  // xor r, r/m
             snprintf(out, outsz, "xor %s, %s", gpr[regf], rm); return (int)(d.pos - off);
         case 0x09: if (!decode_modrm(&d, gpr, rm, sizeof(rm), &regf)) return 0;  // or r/m, r
@@ -234,9 +240,15 @@ static int disasm_one(const uint8_t* code, size_t len, size_t off,
             snprintf(out, outsz, "mov %s, %s", rm, gpr[regf]); return (int)(d.pos - off);
         case 0x8B: if (!decode_modrm(&d, gpr, rm, sizeof(rm), &regf)) return 0;  // mov r, r/m
             snprintf(out, outsz, "mov %s, %s", gpr[regf], rm); return (int)(d.pos - off);
+        case 0x8D: if (!decode_modrm(&d, R64, rm, sizeof(rm), &regf)) return 0;  // lea r64, m
+            snprintf(out, outsz, "lea %s, %s", R64[regf], rm); return (int)(d.pos - off);
         case 0x81: if (!decode_modrm(&d, gpr, rm, sizeof(rm), &regf)) return 0;  // group1 r/m, imm32
             { int32_t v = fetch_i32(&d);
               snprintf(out, outsz, "%s %s, 0x%x", group1_name(regf), rm, (unsigned)v); }
+            return (int)(d.pos - off);
+        case 0x80: if (!decode_modrm(&d, R8, rm, sizeof(rm), &regf)) return 0;  // group1 r/m8, imm8
+            { int v = fetch_u8(&d);
+              snprintf(out, outsz, "%s byte %s, 0x%x", group1_name(regf), rm, v); }
             return (int)(d.pos - off);
         case 0x83: if (!decode_modrm(&d, gpr, rm, sizeof(rm), &regf)) return 0;  // group1 r/m, imm8
             { int8_t v = fetch_i8(&d);

@@ -163,6 +163,9 @@ struct JITContext {
     uint8_t* code;                    // executable code buffer
     size_t   code_size;               // size of that buffer
 
+    size_t   pool_off;                // byte offset of the shared helper/constant pool in code
+    size_t   pool_nslots;             // pool size in qwords, 0 until emitted
+
     int compiled_count;               // number of functions successfully emitted
 
     JitLoopInfo* loops;               // dynamic array of native loops
