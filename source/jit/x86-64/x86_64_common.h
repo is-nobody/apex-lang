@@ -39,6 +39,9 @@
 // nan-boxed MAKE_BOOL base pattern (QNAN | TAG_BOOL<<48); bit 0 carries the value
 #define X86_BOOL_BITS  0x7FFA000000000000ULL
 
+// nan-boxed TAG_NAN base pattern (QNAN | TAG_NAN<<48); bit 63 carries the sign
+#define X86_NAN_BITS   0x7FFE000000000000ULL
+
 // nan-box tag check for IS_TABLE: (v & X86_TAG_MASK) == X86_TABLE_BITS
 #define X86_TAG_MASK    0x7FFF000000000000ULL   // QNAN | (TAG_MASK << 48)
 #define X86_TABLE_BITS  0x7FFC000000000000ULL   // QNAN | (TAG_TABLE  << 48)

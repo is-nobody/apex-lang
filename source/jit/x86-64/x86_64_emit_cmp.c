@@ -35,6 +35,35 @@ static void func_emit_cmp_base(X86FuncEmitState* st) {
                       st->op, st->func_idx, st->pc);
     }
 
+    // ordering comparisons on raw bits: the interpreter's helper is literally
+    // MAKE_BOOL(raw_bits_to_double(a) <OP raw_bits_to_double(b)), which is
+    // exactly what ucomisd + setcc computes (with the operands swapped so that
+    // unordered comparisons yield false, as C's < and <= do); equality still
+    // needs the helper (its type dispatch covers strings/tables/none)
+    if (st->op == OP_CMP_LT || st->op == OP_CMP_GT ||
+        st->op == OP_CMP_LTE || st->op == OP_CMP_GTE) {
+        uint8_t setcc;                                               // swapped-operand setcc
+        switch (st->op) {
+            case OP_CMP_LT:  setcc = 0x97; break;                    // b >  a  (seta)
+            case OP_CMP_LTE: setcc = 0x93; break;                    // b >= a  (setae)
+            case OP_CMP_GT:  setcc = 0x92; break;                    // b <  a  (setb)
+            default:         setcc = 0x96; break;                    // b <= a  (setbe)
+        }
+        int xa = x86_cache_load(cache, cb, st->a);                   // load left operand
+        if (xa < 0) JIT_FATAL("cache full: base cmp a=%d (func=%d pc=%d)",
+                              st->a, st->func_idx, st->pc);
+        int xb = x86_cache_load_excl(cache, cb, st->b, xa, -1);      // load right, avoid xa
+        if (xb < 0) JIT_FATAL("cache full: base cmp b=%d (func=%d pc=%d)",
+                              st->b, st->func_idx, st->pc);
+        x86_emit_ucomisd_rr(cb, xb, xa);                             // ucomisd b, a
+        int xd = x86_cache_dest_reg(cache, cb, st->d, -1, -1);       // prefer d's home
+        if (xd < 0) JIT_FATAL("cache full: base cmp dest=%d (func=%d pc=%d)",
+                              st->d, st->func_idx, st->pc);
+        x86_emit_cmp_box_result(cb, xd, setcc);                      // boxed MAKE_BOOL into xd
+        x86_cache_put(cache, xd, st->d);                             // xd now holds the result
+        return;
+    }
+
     int xa = x86_cache_load(cache, cb, st->a);                       // load left operand
     if (xa < 0) JIT_FATAL("cache full: base cmp load a=%d (func=%d pc=%d)",
                           st->a, st->func_idx, st->pc);

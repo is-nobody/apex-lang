@@ -180,9 +180,10 @@ static void func_emit_incdec(X86FuncEmitState* st) {
     x86_cache_put(cache, xd, st->d);                                 // mark dest dirty
 }
 
-// base-path emit for arithmetic when !is_pure: calls a runtime helper that
-// checks IS_NUMBER on every operand and yields NONE for non-numbers, matching
-// the interpreter's non-numeric fallback path exactly
+// base-path emit for arithmetic when !is_pure: the interpreter computes these
+// inline on raw bits (plain doubles, NaN only from tagged operands); the JIT now
+// does the same instead of calling a helper, which also stops the whole xmm
+// cache being flushed around every arithmetic op
 static void func_emit_arith_base(X86FuncEmitState* st) {
     CodeBuf* cb = st->cb;                                            // destination code buffer
     XmmCache* cache = st->cache;                                     // live register cache
@@ -212,47 +213,210 @@ static void func_emit_arith_base(X86FuncEmitState* st) {
                       st->op, st->func_idx, st->pc);
     }
 
-    int xa = x86_cache_load(cache, cb, read_reg);                    // load first operand
-    if (xa < 0) JIT_FATAL("cache full: base arith load=%d (func=%d pc=%d op=%d)",
-                          read_reg, st->func_idx, st->pc, st->op);
+    // MOD/MOD_IMM still need fmod, which has no single-instruction lowering
+    if (st->op == OP_MOD || st->op == OP_MOD_IMM) {
+        int xa = x86_cache_load(cache, cb, read_reg);                // load first operand
+        if (xa < 0) JIT_FATAL("cache full: base arith load=%d (func=%d pc=%d op=%d)",
+                              read_reg, st->func_idx, st->pc, st->op);
 
-    if (is_one_arg) {                                                // NEG/INC/DEC: one arg
+        if (is_one_arg) {
 #if defined(_WIN32) || defined(_WIN64)
-        x86_emit_movq_gpr_xmm(cb, X86_RCX, xa);                      // win64 arg0 = rcx
+            x86_emit_movq_gpr_xmm(cb, X86_RCX, xa);                  // win64 arg0 = rcx
 #else
-        x86_emit_movq_gpr_xmm(cb, X86_RDI, xa);                      // sysv arg0 = rdi
+            x86_emit_movq_gpr_xmm(cb, X86_RDI, xa);                  // sysv arg0 = rdi
 #endif
-    } else if (is_imm) {                                             // arithmetic with immediate
+        } else if (is_imm) {
 #if defined(_WIN32) || defined(_WIN64)
-        x86_emit_movq_gpr_xmm(cb, X86_RCX, xa);                      // win64 arg0 = rcx
-        emit_u8(cb, 0x48); emit_u8(cb, 0xC7); emit_u8(cb, 0xC2);     // win64: mov rdx, imm32
-        emit_i32(cb, imm_val);                                       // sign-extended to 64-bit
+            x86_emit_movq_gpr_xmm(cb, X86_RCX, xa);                   // win64 arg0 = rcx
+            emit_u8(cb, 0x48); emit_u8(cb, 0xC7); emit_u8(cb, 0xC2); // win64: mov rdx, imm32
+            emit_i32(cb, imm_val);
 #else
-        x86_emit_movq_gpr_xmm(cb, X86_RDI, xa);                      // sysv arg0 = rdi
-        emit_u8(cb, 0x48); emit_u8(cb, 0xC7); emit_u8(cb, 0xC6);     // sysv: mov rsi, imm32
-        emit_i32(cb, imm_val);                                       // sign-extended to 64-bit
+            x86_emit_movq_gpr_xmm(cb, X86_RDI, xa);                  // sysv arg0 = rdi
+            emit_u8(cb, 0x48); emit_u8(cb, 0xC7); emit_u8(cb, 0xC6); // sysv: mov rsi, imm32
+            emit_i32(cb, imm_val);
 #endif
-    } else {                                                         // two-operand arithmetic
-        int xb = x86_cache_load_excl(cache, cb, st->b, xa, -1);      // load second operand
-        if (xb < 0) JIT_FATAL("cache full: base arith load b=%d (func=%d pc=%d)",
-                              st->b, st->func_idx, st->pc);
+        } else {
+            int xb = x86_cache_load_excl(cache, cb, st->b, xa, -1);   // load second operand
+            if (xb < 0) JIT_FATAL("cache full: base arith load b=%d (func=%d pc=%d)",
+                                  st->b, st->func_idx, st->pc);
 #if defined(_WIN32) || defined(_WIN64)
-        x86_emit_movq_gpr_xmm(cb, X86_RCX, xa);                      // win64 arg0 = rcx
-        x86_emit_movq_gpr_xmm(cb, X86_RDX, xb);                      // win64 arg1 = rdx
+            x86_emit_movq_gpr_xmm(cb, X86_RCX, xa);                  // win64 arg0 = rcx
+            x86_emit_movq_gpr_xmm(cb, X86_RDX, xb);                  // win64 arg1 = rdx
 #else
-        x86_emit_movq_gpr_xmm(cb, X86_RDI, xa);                      // sysv arg0 = rdi
-        x86_emit_movq_gpr_xmm(cb, X86_RSI, xb);                      // sysv arg1 = rsi
+            x86_emit_movq_gpr_xmm(cb, X86_RDI, xa);                  // sysv arg0 = rdi
+            x86_emit_movq_gpr_xmm(cb, X86_RSI, xb);                  // sysv arg1 = rsi
 #endif
+        }
+
+        x86_cache_flush(cache, cb);                                  // flush dirty slots before the call
+        x86_emit_movabs_rax(cb, helper);                             // rax = helper address
+        emit_u8(cb, 0xFF); emit_u8(cb, 0xD0);                        // call rax (result in rax)
+
+        int xd = x86_cache_dest_reg(cache, cb, st->d, -1, -1);        // pick a destination xmm
+        if (xd < 0) JIT_FATAL("cache full: base arith dest=%d (func=%d pc=%d)",
+                              st->d, st->func_idx, st->pc);
+        x86_emit_movq_xmm_rax(cb, xd);                               // xd = raw rax bits
+        x86_cache_put(cache, xd, st->d);                             // xd now holds the result
+        return;
     }
 
-    x86_cache_flush(cache, cb);                                      // flush dirty slots before the call
-    x86_emit_movabs_rax(cb, helper);                                 // rax = helper address
-    emit_u8(cb, 0xFF); emit_u8(cb, 0xD0);                            // call rax (result in rax)
+    // ---- inline path: ADD/SUB/MUL/DIV, *_IMM, NEG/INC/DEC ----
+    // result is a plain number unless the SSE op produced NaN; a NaN result
+    // rewrites to the TAG_NAN bits (sign kept) when every raw operand was a
+    // plain double, or to NONE when any operand was tagged — bit-identical to
+    // the interpreter's OP_ADD-style three-way outcome
 
-    int xd = x86_cache_dest_reg(cache, cb, st->d, -1, -1);           // pick a destination xmm
-    if (xd < 0) JIT_FATAL("cache full: base arith dest=%d (func=%d pc=%d)",
-                          st->d, st->func_idx, st->pc);
-    x86_emit_movq_xmm_rax(cb, xd);                                   // xd = raw rax bits
+    // emits the NaN-outcome rewrite for a result whose operand bits sit in rax
+    // (plus rdx for the two-operand form); falls through to `done`
+#define EMIT_NAN_GUARD_TWO(cb, xd, xb) do {                          \
+        x86_emit_ucomisd_rr(cb, xd, xd);                             /* ucomisd xd, xd */      \
+        emit_u8(cb, 0x0F); emit_u8(cb, 0x8B);                        /* jnp .done */           \
+        size_t _done = cb->len; emit_i32(cb, 0);                                               \
+        x86_emit_movq_gpr_xmm(cb, X86_RDX, xb);                      /* rdx = b bits */         \
+        emit_u8(cb, 0x48); emit_u8(cb, 0x09); emit_u8(cb, 0xD0);     /* or rax, rdx */          \
+        x86_emit_movabs_r11(cb, X86_QNAN_MASK);                      /* r11 = tag mask */       \
+        x86_emit_and_r64(cb, X86_RAX, X86_R11);                      /* rax &= mask */          \
+        x86_emit_cmp_r64(cb, X86_RAX, X86_R11);                      /* all operands plain? */  \
+        emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                        /* jne .real_nan */        \
+        size_t _rn = cb->len; emit_i32(cb, 0);                                                 \
+        x86_emit_movabs_rax(cb, X86_NONE_BITS);                      /* rax = NONE bits */     \
+        x86_emit_movq_xmm_rax(cb, xd);                               /* xd = NONE */            \
+        emit_u8(cb, 0xE9);                                           /* jmp .done */            \
+        size_t _jmp = cb->len; emit_i32(cb, 0);                                                 \
+        int32_t _rn_rel = (int32_t)cb->len - (int32_t)(_rn + 4);                                \
+        memcpy(cb->buf + _rn, &_rn_rel, 4);                          /* .real_nan: */           \
+        x86_emit_movq_gpr_xmm(cb, X86_RDX, xd);                      /* rdx = raw NaN */        \
+        emit_u8(cb, 0x48); emit_u8(cb, 0xC1); emit_u8(cb, 0xEA);     /* shr rdx, 63 */          \
+        emit_u8(cb, 0x3F);                                                                      \
+        x86_emit_movabs_rax(cb, X86_NAN_BITS);                       /* rax = TAG_NAN bits */   \
+        emit_u8(cb, 0x48); emit_u8(cb, 0x09); emit_u8(cb, 0xD0);     /* or rax, rdx */          \
+        x86_emit_movq_xmm_rax(cb, xd);                               /* xd = boxed NaN */       \
+        int32_t _jmp_rel = (int32_t)cb->len - (int32_t)(_jmp + 4);                              \
+        memcpy(cb->buf + _jmp, &_jmp_rel, 4);                                                  \
+        int32_t _done_rel = (int32_t)cb->len - (int32_t)(_done + 4);                            \
+        memcpy(cb->buf + _done, &_done_rel, 4);                       /* .done: */              \
+    } while (0)
+
+#define EMIT_NAN_GUARD_ONE(cb, xd) do {                              \
+        x86_emit_ucomisd_rr(cb, xd, xd);                             /* ucomisd xd, xd */      \
+        emit_u8(cb, 0x0F); emit_u8(cb, 0x8B);                        /* jnp .done */           \
+        size_t _done = cb->len; emit_i32(cb, 0);                                               \
+        x86_emit_movabs_r11(cb, X86_QNAN_MASK);                      /* r11 = tag mask */       \
+        x86_emit_and_r64(cb, X86_RAX, X86_R11);                      /* rax &= mask */          \
+        x86_emit_cmp_r64(cb, X86_RAX, X86_R11);                      /* operand plain? */      \
+        emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                        /* jne .real_nan */        \
+        size_t _rn = cb->len; emit_i32(cb, 0);                                                 \
+        x86_emit_movabs_rax(cb, X86_NONE_BITS);                      /* rax = NONE bits */     \
+        x86_emit_movq_xmm_rax(cb, xd);                               /* xd = NONE */            \
+        emit_u8(cb, 0xE9);                                           /* jmp .done */            \
+        size_t _jmp = cb->len; emit_i32(cb, 0);                                                 \
+        int32_t _rn_rel = (int32_t)cb->len - (int32_t)(_rn + 4);                                \
+        memcpy(cb->buf + _rn, &_rn_rel, 4);                          /* .real_nan: */           \
+        x86_emit_movq_gpr_xmm(cb, X86_RDX, xd);                      /* rdx = raw NaN */        \
+        emit_u8(cb, 0x48); emit_u8(cb, 0xC1); emit_u8(cb, 0xEA);     /* shr rdx, 63 */          \
+        emit_u8(cb, 0x3F);                                                                      \
+        x86_emit_movabs_rax(cb, X86_NAN_BITS);                       /* rax = TAG_NAN bits */   \
+        emit_u8(cb, 0x48); emit_u8(cb, 0x09); emit_u8(cb, 0xD0);     /* or rax, rdx */          \
+        x86_emit_movq_xmm_rax(cb, xd);                               /* xd = boxed NaN */       \
+        int32_t _jmp_rel = (int32_t)cb->len - (int32_t)(_jmp + 4);                              \
+        memcpy(cb->buf + _jmp, &_jmp_rel, 4);                                                  \
+        int32_t _done_rel = (int32_t)cb->len - (int32_t)(_done + 4);                            \
+        memcpy(cb->buf + _done, &_done_rel, 4);                       /* .done: */              \
+    } while (0)
+
+    if (st->op == OP_NEG || st->op == OP_INC || st->op == OP_DEC) {  // one-operand forms
+        int xd = x86_cache_load(cache, cb, read_reg);                // load (or reuse) operand
+        if (xd < 0) JIT_FATAL("cache full: base arith 1op=%d (func=%d pc=%d)",
+                              read_reg, st->func_idx, st->pc);
+        if (st->d != read_reg && cache->slot_dirty[read_reg] &&
+            slot_read_before_write(st->chunk, st->pc + 1, st->end, read_reg)) {
+            x86_emit_movsd_store(cb, xd, x86_slot_disp(read_reg));  // preserve operand's value
+            cache->slot_dirty[read_reg] = false;
+        }
+        x86_emit_movq_rax_xmm(cb, xd);                               // rax = operand bits
+        if (st->op == OP_NEG) {
+            x86_emit_sse66_rr(cb, 0x57, XMM_SCRATCH, XMM_SCRATCH);   // xorpd scratch, scratch
+            x86_emit_sse_arith_rr(cb, 0x5C, XMM_SCRATCH, xd);       // subsd scratch, xd (0 - a)
+            x86_emit_sse66_rr(cb, 0x28, xd, XMM_SCRATCH);            // xd = -a
+        } else {
+            x86_emit_movabs_rax(cb, 0x3FF0000000000000ULL);          // rax = 1.0 bits
+            x86_emit_movq_xmm_rax(cb, XMM_SCRATCH);                  // scratch = 1.0
+            uint8_t aop = (st->op == OP_INC) ? 0x58 : 0x5C;          // addsd / subsd
+            x86_emit_sse_arith_rr(cb, aop, xd, XMM_SCRATCH);         // xd += / -= 1.0
+        }
+        EMIT_NAN_GUARD_ONE(cb, xd);                                  // NaN -> NONE / TAG_NAN
+        x86_cache_put(cache, xd, st->d);                             // xd now holds the result
+        return;
+    }
+
+    uint8_t arith_op;                                                // sse opcode
+    switch (st->op) {
+        case OP_ADD: case OP_ADD_IMM: arith_op = 0x58; break;        // addsd
+        case OP_SUB: case OP_SUB_IMM: arith_op = 0x5C; break;        // subsd
+        case OP_MUL: case OP_MUL_IMM: arith_op = 0x59; break;        // mulsd
+        default:                      arith_op = 0x5E; break;        // divsd
+    }
+
+    int xa = x86_cache_load(cache, cb, read_reg);                    // load left operand
+    if (xa < 0) JIT_FATAL("cache full: base arith a=%d (func=%d pc=%d op=%d)",
+                          read_reg, st->func_idx, st->pc, st->op);
+
+    if (is_imm) {
+        x86_emit_movq_rax_xmm(cb, xa);                               // rax = original a bits
+        int imm_idx = -1;                                            // index into the rip pool
+        for (int i = 0; i < st->func_n_imms; i++)
+            if (st->func_imms[i] == st->b) { imm_idx = i; break; }
+        int xd = xa;                                                 // compute in place by default
+        if (st->d != st->a) {
+            bool preserve = slot_read_before_write(st->chunk, st->pc + 1, st->end, st->a);
+            if (preserve) {
+                xd = x86_cache_alloc_excl(cache, cb, xa, -1);        // separate dest register
+                if (xd >= 0) {
+                    x86_emit_sse66_rr(cb, 0x28, xd, xa);             // movapd xd, xa
+                } else {
+                    if (cache->slot_dirty[st->a]) {                  // no room: spill a
+                        x86_emit_movsd_store(cb, xa, x86_slot_disp(st->a));
+                        cache->slot_dirty[st->a] = false;
+                    }
+                    xd = xa;
+                }
+            }
+        }
+        if (imm_idx >= 0) {                                          // pooled: rip-relative op
+            size_t at = x86_emit_sse_arith_rip(cb, arith_op, xd);
+            x86_func_rip_fixup(st, at, imm_idx);
+        } else {
+            x86_emit_load_double_imm(cb, XMM_SCRATCH, st->b);        // not pooled: build imm
+            x86_emit_sse_arith_rr(cb, arith_op, xd, XMM_SCRATCH);
+        }
+        EMIT_NAN_GUARD_ONE(cb, xd);                                  // NaN -> NONE / TAG_NAN
+        x86_cache_put(cache, xd, st->d);
+        return;
+    }
+
+    // two-operand ADD/SUB/MUL/DIV
+    int xb = x86_cache_load_excl(cache, cb, st->b, xa, -1);          // load right, avoid xa
+    if (xb < 0) JIT_FATAL("cache full: base arith b=%d (func=%d pc=%d)",
+                          st->b, st->func_idx, st->pc);
+    x86_emit_movq_rax_xmm(cb, xa);                                   // rax = original a bits
+    int xd = xa;                                                     // compute in place by default
+    if (st->d != st->a) {
+        bool preserve = slot_read_before_write(st->chunk, st->pc + 1, st->end, st->a);
+        if (preserve) {
+            xd = x86_cache_alloc_excl(cache, cb, xa, xb);            // separate dest register
+            if (xd >= 0) {
+                x86_emit_sse66_rr(cb, 0x28, xd, xa);                 // movapd xd, xa
+            } else {
+                if (cache->slot_dirty[st->a]) {                      // no room: spill a
+                    x86_emit_movsd_store(cb, xa, x86_slot_disp(st->a));
+                    cache->slot_dirty[st->a] = false;
+                }
+                xd = xa;
+            }
+        }
+    }
+    x86_emit_sse_arith_rr(cb, arith_op, xd, xb);                     // xd = a op b
+    EMIT_NAN_GUARD_TWO(cb, xd, xb);                                  // NaN -> NONE / TAG_NAN
     x86_cache_put(cache, xd, st->d);                                 // xd now holds the result
 }
 
