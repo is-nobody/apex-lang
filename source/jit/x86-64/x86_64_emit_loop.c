@@ -390,6 +390,41 @@ bool loop_is_safe_to_emit(JITContext* ctx, JitLoopInfo* info) {
     return true;                                                     // only safe operations seen
 }
 
+// emits the vm writeback for one live-out slot
+static void emit_writeback_slot(CodeBuf* cb, const X86_64Abi* abi, JITContext* ctx,
+                                JitLoopInfo* info, int s, int save_slot, bool* saved) {
+    bool owned = (info->owned_writes & (1ULL << s)) != 0;              // frame owns this reference
+    if (owned && save_slot < 0)
+        JIT_FATAL("no save slot for owned writeback (slot=%d)", s);   // transfer needs the helper
+    if (save_slot < 0) {                                              // no helper calls: plain copy
+        x86_emit_movsd_load(cb, 0, x86_slot_disp(s));                  // plain store, no refcount
+        x86_emit_movsd_store_base(cb, abi->frame_reg, 0, s * 8);
+        return;
+    }
+    if (!*saved) {                                                    // first helper slot: rdi still
+        x86_emit_store_r64_rbp(cb, abi->frame_reg, x86_slot_disp(save_slot));  // holds frame_reg, save
+        *saved = true;                                                // it and skip the restore
+    } else {
+        x86_emit_load_r64_rbp(cb, abi->frame_reg, x86_slot_disp(save_slot));  // restore frame_reg
+    }
+    if (s != 0) {                                                     // arg0: &pool[s] = frame_reg + s*8
+        emit_u8(cb, 0x48); emit_u8(cb, 0x81);
+#if defined(_WIN32) || defined(_WIN64)
+        emit_u8(cb, 0xC1);                                            // win64: add rcx, imm32
+#else
+        emit_u8(cb, 0xC7);                                            // sysv: add rdi, imm32
+#endif
+        emit_i32(cb, s * 8);
+    }
+#if defined(_WIN32) || defined(_WIN64)
+    x86_emit_load_r64_rbp(cb, X86_RDX, x86_slot_disp(s));             // win64 arg1: rdx = value
+#else
+    x86_emit_load_r64_rbp(cb, X86_RSI, x86_slot_disp(s));             // sysv arg1: rsi = value
+#endif
+    x86_pool_call_fn(cb, ctx, owned ? (uint64_t)(uintptr_t)&jit_writeback_owned
+                                     : (uint64_t)(uintptr_t)&jit_store_slot);  // call [rip+pool]
+}
+
 // emits native code for a numeric loop (with optional table access)
 bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
                                JitLoopInfo* info, int step_sign, bool is_pure,
@@ -818,61 +853,13 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
     memcpy(cb->buf + entry_patch, &exit_rel, 4);                     // patch exit jump to its own flush stub
 
     m = info->live_out;                                              // copy written slots back to vm
+    bool wb_saved = false;                                           // frame_reg saved by first slot
     while (m) {
         int s = __builtin_ctzll(m);                                  // next written slot
         m &= m - 1;
         if (s >= 64) break;                                          // beyond tracked range
         if (info->ref_writes & (1ULL << s)) continue;                // refcounted value — keep vm's copy
-
-        if (info->owned_writes & (1ULL << s)) {                      // frame owns this reference
-            x86_emit_store_r64_rbp(cb, abi->frame_reg, x86_slot_disp(save_slot));  // save frame_reg
-            if (s != 0) {                                            // arg0: &pool[s]
-                emit_u8(cb, 0x48); emit_u8(cb, 0x81);
-#if defined(_WIN32) || defined(_WIN64)
-                emit_u8(cb, 0xC1);                                   // win64: add rcx, imm32
-#else
-                emit_u8(cb, 0xC7);                                   // sysv: add rdi, imm32
-#endif
-                emit_i32(cb, s * 8);
-            }
-            x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(s));    // arg1: frame[s]
-#if defined(_WIN32) || defined(_WIN64)
-            emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xC2); // win64: rdx = value
-#else
-            emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xC6); // sysv: rsi = value
-#endif
-            x86_emit_movabs_rax(cb, (uint64_t)(uintptr_t)&jit_writeback_owned);
-            emit_u8(cb, 0xFF); emit_u8(cb, 0xD0);                    // call rax: transfer ownership
-            x86_emit_load_r64_rbp(cb, abi->frame_reg, x86_slot_disp(save_slot));  // restore frame_reg
-            continue;                                                // next written slot
-        }
-
-        if (save_slot >= 0) {
-            x86_emit_store_r64_rbp(cb, abi->frame_reg, x86_slot_disp(save_slot));  // save frame_reg
-
-            if (s != 0) {                                            // arg0: &pool[s] = frame_reg + s*8
-                emit_u8(cb, 0x48); emit_u8(cb, 0x81);
-#if defined(_WIN32) || defined(_WIN64)
-                emit_u8(cb, 0xC1);                                   // win64: add rcx, imm32
-#else
-                emit_u8(cb, 0xC7);                                   // sysv: add rdi, imm32
-#endif
-                emit_i32(cb, s * 8);
-            }
-
-            x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(s));    // arg1: frame[s]
-#if defined(_WIN32) || defined(_WIN64)
-            emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xC2); // win64: rdx = value
-#else
-            emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xC6); // sysv: rsi = value
-#endif
-            x86_emit_movabs_rax(cb, (uint64_t)(uintptr_t)&jit_store_slot);
-            emit_u8(cb, 0xFF); emit_u8(cb, 0xD0);                    // call rax
-            x86_emit_load_r64_rbp(cb, abi->frame_reg, x86_slot_disp(save_slot));  // restore frame_reg
-        } else {
-            x86_emit_movsd_load(cb, 0, x86_slot_disp(s));            // plain store, no refcount
-            x86_emit_movsd_store_base(cb, abi->frame_reg, 0, s * 8);
-        }
+        emit_writeback_slot(cb, abi, ctx, info, s, save_slot, &wb_saved);  // point, load, call
     }
 
     for (int i = 0; i < info->n_cached_tables; i++) {                // restore cached table gprs
@@ -1015,55 +1002,14 @@ bool x86_64_emit_table_iter_loop(const X86_64Abi* abi, JITContext* ctx,
     }
 
     m = info->live_out;                                              // write back live_out slots
+    bool wb_saved = false;                                           // frame_reg saved by first slot
     while (m) {
         int s = __builtin_ctzll(m);
         m &= m - 1;
         if (s >= 64) break;
         if (s == var_reg) continue;                                  // loop var already written per-iter
         if (info->ref_writes & (1ULL << s)) continue;                // refcounted — keep vm's copy
-
-        if (info->owned_writes & (1ULL << s)) {                      // frame owns this reference
-            if (s != 0) {                                            // arg0: &pool[s]
-                emit_u8(cb, 0x48); emit_u8(cb, 0x81);
-#if defined(_WIN32) || defined(_WIN64)
-                emit_u8(cb, 0xC1);                                   // win64: add rcx, imm32
-#else
-                emit_u8(cb, 0xC7);                                   // sysv: add rdi, imm32
-#endif
-                emit_i32(cb, s * 8);
-            }
-            x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(s));    // arg1: frame[s]
-#if defined(_WIN32) || defined(_WIN64)
-            emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xC2); // win64: rdx = value
-#else
-            emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xC6); // sysv: rsi = value
-#endif
-            x86_emit_movabs_rax(cb, (uint64_t)(uintptr_t)&jit_writeback_owned);
-            emit_u8(cb, 0xFF); emit_u8(cb, 0xD0);                    // call rax: transfer ownership
-            continue;                                                // next written slot
-        }
-
-        x86_emit_store_r64_rbp(cb, abi->frame_reg, x86_slot_disp(save_slot));  // save frame_reg
-
-        if (s != 0) {                                                // arg0: &pool[s]
-            emit_u8(cb, 0x48); emit_u8(cb, 0x81);
-#if defined(_WIN32) || defined(_WIN64)
-            emit_u8(cb, 0xC1);
-#else
-            emit_u8(cb, 0xC7);
-#endif
-            emit_i32(cb, s * 8);
-        }
-
-        x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(s));        // arg1: frame[s]
-#if defined(_WIN32) || defined(_WIN64)
-        emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xC2);     // win64: rdx = value
-#else
-        emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xC6);     // sysv: rsi = value
-#endif
-        x86_emit_movabs_rax(cb, (uint64_t)(uintptr_t)&jit_store_slot);
-        emit_u8(cb, 0xFF); emit_u8(cb, 0xD0);                        // call jit_store_slot
-        x86_emit_load_r64_rbp(cb, abi->frame_reg, x86_slot_disp(save_slot));
+        emit_writeback_slot(cb, abi, ctx, info, s, save_slot, &wb_saved);  // point, load, call
     }
 
     x86_emit_load_r64_rbp(cb, X86_RBX, x86_slot_disp(slot_rbx));     // restore caller's rbx
@@ -1580,64 +1526,13 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
     }
 
     m = info->live_out;                                              // write back live_out slots
+    bool wb_saved = false;                                           // frame_reg saved by first slot
     while (m) {
         int s = __builtin_ctzll(m);
         m &= m - 1;
         if (s >= 64) break;
         if (info->ref_writes & (1ULL << s)) continue;                // refcounted value — keep vm's copy
-
-        if (info->owned_writes & (1ULL << s)) {                      // frame owns this reference
-            if (save_slot < 0)
-                JIT_FATAL("no save slot for owned writeback (pc=%d)", entry);
-            x86_emit_store_r64_rbp(cb, abi->frame_reg, x86_slot_disp(save_slot));  // save frame_reg
-            if (s != 0) {                                            // arg0: &pool[s]
-                emit_u8(cb, 0x48); emit_u8(cb, 0x81);
-#if defined(_WIN32) || defined(_WIN64)
-                emit_u8(cb, 0xC1);                                   // win64: add rcx, imm32
-#else
-                emit_u8(cb, 0xC7);                                   // sysv: add rdi, imm32
-#endif
-                emit_i32(cb, s * 8);
-            }
-            x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(s));    // arg1: frame[s]
-#if defined(_WIN32) || defined(_WIN64)
-            emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xC2); // win64: rdx = value
-#else
-            emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xC6); // sysv: rsi = value
-#endif
-            x86_emit_movabs_rax(cb, (uint64_t)(uintptr_t)&jit_writeback_owned);
-            emit_u8(cb, 0xFF); emit_u8(cb, 0xD0);                    // call rax: transfer ownership
-            x86_emit_load_r64_rbp(cb, abi->frame_reg, x86_slot_disp(save_slot));  // restore frame_reg
-            continue;                                                // next written slot
-        }
-
-        if (save_slot >= 0) {
-            x86_emit_store_r64_rbp(cb, abi->frame_reg, x86_slot_disp(save_slot));  // save frame_reg
-
-            if (s != 0) {                                            // arg0: &pool[s]
-                emit_u8(cb, 0x48); emit_u8(cb, 0x81);
-#if defined(_WIN32) || defined(_WIN64)
-                emit_u8(cb, 0xC1);
-#else
-                emit_u8(cb, 0xC7);
-#endif
-                emit_i32(cb, s * 8);
-            }
-
-            x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(s));    // arg1: frame[s]
-#if defined(_WIN32) || defined(_WIN64)
-            emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xC2); // win64: rdx = value
-#else
-            emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xC6); // sysv: rsi = value
-#endif
-            x86_emit_movabs_rax(cb, (uint64_t)(uintptr_t)&jit_store_slot);
-            emit_u8(cb, 0xFF); emit_u8(cb, 0xD0);
-
-            x86_emit_load_r64_rbp(cb, abi->frame_reg, x86_slot_disp(save_slot));
-        } else {
-            x86_emit_movsd_load(cb, 0, x86_slot_disp(s));            // plain store, no refcount
-            x86_emit_movsd_store_base(cb, abi->frame_reg, 0, s * 8);
-        }
+        emit_writeback_slot(cb, abi, ctx, info, s, save_slot, &wb_saved);  // point, load, call
     }
 
     for (int i = 0; i < info->n_cached_tables; i++) {                // restore cached table gprs

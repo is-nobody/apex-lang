@@ -762,8 +762,7 @@ static void loop_emit_arith_base(X86LoopBodyState* st) {
 #endif
     }
 
-    x86_emit_movabs_rax(cb, helper);                                 // rax = helper address
-    emit_u8(cb, 0xFF); emit_u8(cb, 0xD0);                            // call rax (result in rax)
+    x86_pool_call_fn(cb, st->ctx, helper);                           // call [rip+pool] (movabs in scratch)
     x86_emit_load_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));  // restore frame_reg
     x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(st->d));       // frame[d] = raw result
     st->touched_nan_check = false;                                   // base helpers already yield NONE for non-numerics

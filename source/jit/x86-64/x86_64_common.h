@@ -275,6 +275,15 @@ static inline void x86_emit_movq_xmm_rax(CodeBuf* b, int xmm) {
     emit_u8(b, 0xC0 | ((xmm & 7) << 3));                   // modrm, rm=rax
 }
 
+// emits movq xmm<N>, [rbp+disp32] — load slot bits into sse register, one instruction
+static inline void x86_emit_movq_xmem_rbp(CodeBuf* b, int xmm, int32_t disp) {
+    emit_u8(b, 0x66);                                      // operand-size prefix
+    emit_u8(b, xmm >= 8 ? 0x4C : 0x48);                    // rex.w (+rex.r for xmm8-xmm15)
+    emit_u8(b, 0x0F); emit_u8(b, 0x6E);                    // movq xmm, r/m64
+    emit_u8(b, 0x85 | ((xmm & 7) << 3));                   // modrm with rbp base
+    emit_i32(b, disp);                                     // displacement
+}
+
 // emits movq rax, xmm<N> — move sse register into rax (bit-exact)
 static inline void x86_emit_movq_rax_xmm(CodeBuf* b, int xmm) {
     emit_u8(b, 0x66);                                      // operand-size prefix
@@ -314,6 +323,14 @@ static inline void x86_emit_load_r64_rbp(CodeBuf* b, int reg, int32_t disp) {
     uint8_t rex = 0x48 | ((reg >= 8) ? 0x04 : 0);
     emit_u8(b, rex); emit_u8(b, 0x8B);                     // mov r64, r/m64
     emit_u8(b, 0x80 | ((reg & 7) << 3) | 5);
+    emit_i32(b, disp);
+}
+
+// emits mov [base+disp32], r64 — store gpr to arbitrary base
+static inline void x86_emit_store_r64_base(CodeBuf* b, int base, int reg, int32_t disp) {
+    uint8_t rex = 0x48 | ((reg >= 8) ? 0x04 : 0) | ((base >= 8) ? 0x01 : 0);
+    emit_u8(b, rex); emit_u8(b, 0x89);                          // mov r/m64, r64
+    emit_u8(b, 0x80 | ((reg & 7) << 3) | (base & 7));           // modrm: mod=10, base
     emit_i32(b, disp);
 }
 

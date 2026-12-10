@@ -819,8 +819,7 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
             emit_u8(cb, 0x89); emit_u8(cb, 0x88);                    // mov [rax+disp32], ecx
             emit_i32(cb, (int32_t)offsetof(VM, table_iter_depth));   // store table_iter_depth
         }
-        x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(ret_slot)); // rax = staged return value
-        x86_emit_movq_xmm_rax(cb, 0);                                // xmm0 = return value
+        x86_emit_movq_xmem_rbp(cb, 0, x86_slot_disp(ret_slot));     // xmm0 = staged return value
         emit_gpr_pocket_restores(cb, pocket_slot_base, n_pockets);   // restore pockets before leaving
         emit_leave_ret(cb, abi, base_frame);                         // leave; ret
 

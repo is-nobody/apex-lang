@@ -72,8 +72,7 @@ static void func_emit_jump_cmp_base(X86FuncEmitState* st) {
 #endif
 
     x86_cache_flush(cache, cb);                                      // flush dirty slots before the call
-    x86_emit_movabs_rax(cb, helper);                                 // rax = helper address
-    emit_u8(cb, 0xFF); emit_u8(cb, 0xD0);                            // call rax (result in rax)
+    x86_pool_call_fn(cb, st->ctx, helper);                           // call [rip+pool] (result in rax)
 
     // capture the current (empty) cache state at the branch point
     prepare_jump_target(st, st->d);

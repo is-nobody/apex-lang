@@ -333,6 +333,22 @@ void jit_push_arg_base(VM* vm, Value src) {
     vm->args_top++;                                                   // advance stack pointer
 }
 
+// jit helper: pushes count contiguous frame slots onto the vm args stack in one call
+void jit_push_args_base(VM* vm, Value* srcs, int count) {
+    if (!vm) return;
+    for (int i = 0; i < count; i++) {                                 // one overflow check per value,
+        Value v = *(Value*)((char*)srcs - (size_t)i * sizeof(Value)); // argument i's slot
+        if (vm->args_top >= VM_MAX_ARGS_STACK) {                      // exactly like the per-value
+            vm->had_error = true;                                     // form
+            vm->running   = false;
+            return;
+        }
+        vm->args_stack[vm->args_top] = v;                             // store argument
+        value_incref(v);                                              // args stack holds a reference
+        vm->args_top++;                                               // advance stack pointer
+    }
+}
+
 // jit helper for OP_CALL_BUILTIN
 void jit_call_builtin_store(VM* vm, int name_idx, int arg_count, Value* dst) {
     if (!vm || !vm->chunk || !dst) { if (dst) *dst = MAKE_NONE(); return; }

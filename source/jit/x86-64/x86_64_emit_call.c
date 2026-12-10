@@ -89,6 +89,28 @@ static void emit_push_raw_arg(X86FuncEmitState* st, int value_reg) {
     x86_pool_call_fn(cb, ctx, (uint64_t)(uintptr_t)&jit_push_arg_base);  // call [rip+pool]
 }
 
+// pushes count contiguous frame slot values onto the vm args stack in one helper call
+static void emit_push_args_from_frame(X86FuncEmitState* st, int first, int count) {
+    CodeBuf* cb = st->cb;
+    JITContext* ctx = st->ctx;
+#if defined(_WIN32) || defined(_WIN64)
+    int arg0 = X86_RCX;                                              // win64 arg0 = rcx
+    int arg1 = X86_RDX;                                              // win64 arg1 = rdx
+    int arg2 = X86_R8;                                               // win64 arg2 = r8
+#else
+    int arg0 = X86_RDI;                                              // sysv arg0 = rdi
+    int arg1 = X86_RSI;                                              // sysv arg1 = rsi
+    int arg2 = X86_RDX;                                              // sysv arg2 = rdx
+#endif
+    if (st->vm_slot >= 0)                                            // vm cached in the frame?
+        x86_emit_load_r64_rbp(cb, arg0, x86_slot_disp(st->vm_slot)); // arg0 = [rbp+slot]
+    else
+        x86_pool_load_vm(cb, ctx, arg0);                             // mov arg0,[rip+pool]; mov arg0,[arg0]
+    x86_emit_lea_r64_base(cb, arg1, X86_RBP, x86_slot_disp(first));  // arg1 = &frame[first]
+    x86_emit_mov_r64_imm32(cb, arg2, (uint64_t)(int64_t)count);      // arg2 = value count
+    x86_pool_call_fn(cb, ctx, (uint64_t)(uintptr_t)&jit_push_args_base);  // one call for all args
+}
+
 // drives the checked dispatch: jit_op_call(vm, &frame[d], func_idx, argc)
 // vm_slot >= 0: vm hoisted into that frame slot; -1: pooled double load
 static void emit_checked_dispatch(CodeBuf* cb, JITContext* ctx,
@@ -214,10 +236,7 @@ static void func_emit_call_2(X86FuncEmitState* st) {
         emit_i32(cb, 0);
         patch_jump_here(cb, slow_patch);                             // arg0-tagged path starts here
         patch_jump_here(cb, slow_patch2);                            // arg1-tagged path joins it
-        x86_emit_movq_rax_xmm(cb, 0);                                // rax = raw arg0 bits
-        emit_push_raw_arg(st, X86_RAX);                     // push arg0 (increfs when tagged)
-        x86_emit_movq_rax_xmm(cb, 1);                                // rax = raw arg1 bits
-        emit_push_raw_arg(st, X86_RAX);                     // push arg1 (increfs when tagged)
+        emit_push_args_from_frame(st, st->b, 2);                     // push both args in one call
         emit_checked_dispatch(cb, st->ctx, st->a, 2, st->d, st->vm_slot);         // checked call, result in frame[d]
         x86_emit_movsd_load(cb, 0, x86_slot_disp(st->d));            // xmm0 = boxed result bits
         func_emit_post_call_check_forced(st);                        // callee errors bail to cleanup
@@ -477,6 +496,24 @@ static void emit_push_frame_arg(X86LoopBodyState* st, int slot) {
     x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&jit_push_arg_base);  // call [rip+pool]
 }
 
+// pushes count contiguous loop-frame slot values onto the vm args stack in one helper call
+static void emit_push_frame_args(X86LoopBodyState* st, int first, int count) {
+    CodeBuf* cb = st->cb;
+#if defined(_WIN32) || defined(_WIN64)
+    int arg0 = X86_RCX;                                             // win64 arg0 = rcx
+    int arg1 = X86_RDX;                                             // win64 arg1 = rdx
+    int arg2 = X86_R8;                                              // win64 arg2 = r8
+#else
+    int arg0 = X86_RDI;                                             // sysv arg0 = rdi
+    int arg1 = X86_RSI;                                             // sysv arg1 = rsi
+    int arg2 = X86_RDX;                                             // sysv arg2 = rdx
+#endif
+    x86_pool_load_vm(cb, st->ctx, arg0);                            // arg0 = vm (pool double load)
+    x86_emit_lea_r64_base(cb, arg1, X86_RBP, x86_slot_disp(first)); // arg1 = &frame[first]
+    x86_emit_mov_r64_imm32(cb, arg2, (uint64_t)(int64_t)count);     // arg2 = value count
+    x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&jit_push_args_base);  // one call for all args
+}
+
 // records a vm->running bail-out to the loop's exit stub
 static void loop_call_running_check(X86LoopBodyState* st) {
     CodeBuf* cb = st->cb;
@@ -583,8 +620,7 @@ void x86_loop_emit_call(X86LoopBodyState* st) {
         emit_i32(cb, 0);
         patch_jump_here(cb, slow_patch);                             // arg0-tagged path starts here
         patch_jump_here(cb, slow_patch2);                            // arg1-tagged path joins it
-        emit_push_frame_arg(st, st->b);                              // push arg0 (increfs when tagged)
-        emit_push_frame_arg(st, st->b + 1);                          // push arg1 (increfs when tagged)
+        emit_push_frame_args(st, st->b, 2);                          // push both args in one call
         emit_checked_dispatch(cb, st->ctx, st->a, 2, st->d, -1);         // checked call, result in frame[d]
         x86_emit_load_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));
         loop_call_running_check(st);                                 // callee errors bail to the exit

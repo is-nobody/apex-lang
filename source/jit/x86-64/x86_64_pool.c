@@ -56,6 +56,20 @@ static uint64_t x86_pool_slot_value(int slot) {
         case X86_POOL_NONE_BITS:           return X86_NONE_BITS;
         case X86_POOL_BOOL_BITS:           return X86_BOOL_BITS;
         case X86_POOL_NAN_BITS:            return X86_NAN_BITS;
+        case X86_POOL_JIT_STORE_SLOT:      return (uint64_t)(uintptr_t)&jit_store_slot;
+        case X86_POOL_JIT_WRITEBACK_OWNED: return (uint64_t)(uintptr_t)&jit_writeback_owned;
+        case X86_POOL_JIT_PUSH_ARGS:       return (uint64_t)(uintptr_t)&jit_push_args_base;
+        case X86_POOL_ADD_BASE:            return (uint64_t)(uintptr_t)&jit_add_base;
+        case X86_POOL_SUB_BASE:            return (uint64_t)(uintptr_t)&jit_sub_base;
+        case X86_POOL_MUL_BASE:            return (uint64_t)(uintptr_t)&jit_mul_base;
+        case X86_POOL_DIV_BASE:            return (uint64_t)(uintptr_t)&jit_div_base;
+        case X86_POOL_ADD_IMM_BASE:        return (uint64_t)(uintptr_t)&jit_add_imm_base;
+        case X86_POOL_SUB_IMM_BASE:        return (uint64_t)(uintptr_t)&jit_sub_imm_base;
+        case X86_POOL_MUL_IMM_BASE:        return (uint64_t)(uintptr_t)&jit_mul_imm_base;
+        case X86_POOL_DIV_IMM_BASE:        return (uint64_t)(uintptr_t)&jit_div_imm_base;
+        case X86_POOL_NEG_BASE:            return (uint64_t)(uintptr_t)&jit_neg_base;
+        case X86_POOL_INC_BASE:            return (uint64_t)(uintptr_t)&jit_inc_base;
+        case X86_POOL_DEC_BASE:            return (uint64_t)(uintptr_t)&jit_dec_base;
         default:                           return 0;
     }
 }

@@ -76,6 +76,20 @@ enum {
     X86_POOL_BOOL_BITS,         // X86_BOOL_BITS bits
     X86_POOL_NAN_BITS,          // X86_NAN_BITS bits
     X86_POOL_VM_ADDR,           // &ctx->vm (per-context)
+    X86_POOL_JIT_STORE_SLOT,    // &jit_store_slot (loop writeback)
+    X86_POOL_JIT_WRITEBACK_OWNED, // &jit_writeback_owned (owned-ref writeback)
+    X86_POOL_JIT_PUSH_ARGS,     // &jit_push_args_base (batched arg pushes)
+    X86_POOL_ADD_BASE,          // &jit_add_base (loop base arith)
+    X86_POOL_SUB_BASE,          // &jit_sub_base
+    X86_POOL_MUL_BASE,          // &jit_mul_base
+    X86_POOL_DIV_BASE,          // &jit_div_base
+    X86_POOL_ADD_IMM_BASE,      // &jit_add_imm_base
+    X86_POOL_SUB_IMM_BASE,      // &jit_sub_imm_base
+    X86_POOL_MUL_IMM_BASE,      // &jit_mul_imm_base
+    X86_POOL_DIV_IMM_BASE,      // &jit_div_imm_base
+    X86_POOL_NEG_BASE,          // &jit_neg_base
+    X86_POOL_INC_BASE,          // &jit_inc_base
+    X86_POOL_DEC_BASE,          // &jit_dec_base
     X86_POOL__COUNT
 };
 
@@ -111,6 +125,7 @@ void  jit_table_set_const(Table* t, StringObject* key, Value val);   // tbl[cons
 Value jit_table_get_key_str(Table* t, StringObject* prefix, double num);     // tbl["prefix"..num]
 void  jit_table_set_key_str(Table* t, StringObject* prefix, double num, Value val);  // tbl["prefix"..num] = val
 void  jit_push_arg_base(VM* vm, Value src);                                  // push src onto vm args stack
+void  jit_push_args_base(VM* vm, Value* srcs, int count);                    // push count contiguous values at once
 void  jit_call_builtin_store(VM* vm, int name_idx, int arg_count, Value* dst);
 void  jit_async_call_builtin_store(VM* vm, int name_idx, int arg_count, Value* dst);
 
