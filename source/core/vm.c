@@ -1804,22 +1804,55 @@ bool vm_call_builtin(VM* vm, const char* name, int arg_count, Value* args, Value
             return true;
         }
     }
-    if (strncmp(name, "os.", 3) == 0) return os_call_builtin(vm, name, arg_count, args, result);
-    if (strncmp(name, "sys.", 4) == 0) return sys_call_builtin(vm, name, arg_count, args, result);
-    if (strncmp(name, "math.", 5) == 0) return math_call_builtin(vm, name, arg_count, args, result);
-    if (strncmp(name, "string.", 7) == 0) return string_call_builtin(vm, name, arg_count, args, result);
-    if (strncmp(name, "table.", 6) == 0) return table_call_builtin(vm, name, arg_count, args, result);
-    if (strncmp(name, "random.", 7) == 0) return random_call_builtin(vm, name, arg_count, args, result);
-    if (strncmp(name, "json.", 5) == 0) return json_call_builtin(vm, name, arg_count, args, result);
-    if (strncmp(name, "xml.", 4) == 0) return xml_call_builtin(vm, name, arg_count, args, result);
-    if (strncmp(name, "csv.", 4) == 0) return csv_call_builtin(vm, name, arg_count, args, result);
-    if (strncmp(name, "base.", 5) == 0) return base_call_builtin(vm, name, arg_count, args, result);
-    if (strncmp(name, "regex.", 6) == 0) return regex_call_builtin(vm, name, arg_count, args, result);
-    if (strncmp(name, "crypto.", 7) == 0) return crypto_call_builtin(vm, name, arg_count, args, result);
-    if (strncmp(name, "zip.", 4) == 0) return zip_call_builtin(vm, name, arg_count, args, result);
-    if (strncmp(name, "datetime.", 9) == 0) return datetime_call_builtin(vm, name, arg_count, args, result);
-    if (strncmp(name, "network.", 8) == 0) return network_call_builtin(vm, name, arg_count, args, result);
-    if (strncmp(name, "ui.", 3) == 0) return ui_call_builtin(vm, name, arg_count, args, result);
+    // module names are unique by their first letter (except the s/c/r pairs),
+    // so routing on name[0] skips an average of six strncmp calls per dispatch;
+    // any name that does not match falls through to the plain builtins below
+    switch (name[0]) {
+        case 'o':                                                            // os
+            if (strncmp(name, "os.", 3) == 0) return os_call_builtin(vm, name, arg_count, args, result);
+            break;
+        case 's':                                                            // sys, string
+            if (strncmp(name, "sys.", 4) == 0) return sys_call_builtin(vm, name, arg_count, args, result);
+            if (strncmp(name, "string.", 7) == 0) return string_call_builtin(vm, name, arg_count, args, result);
+            break;
+        case 'm':                                                            // math
+            if (strncmp(name, "math.", 5) == 0) return math_call_builtin(vm, name, arg_count, args, result);
+            break;
+        case 't':                                                            // table
+            if (strncmp(name, "table.", 6) == 0) return table_call_builtin(vm, name, arg_count, args, result);
+            break;
+        case 'r':                                                            // random, regex
+            if (strncmp(name, "random.", 7) == 0) return random_call_builtin(vm, name, arg_count, args, result);
+            if (strncmp(name, "regex.", 6) == 0) return regex_call_builtin(vm, name, arg_count, args, result);
+            break;
+        case 'j':                                                            // json
+            if (strncmp(name, "json.", 5) == 0) return json_call_builtin(vm, name, arg_count, args, result);
+            break;
+        case 'x':                                                            // xml
+            if (strncmp(name, "xml.", 4) == 0) return xml_call_builtin(vm, name, arg_count, args, result);
+            break;
+        case 'c':                                                            // csv, crypto
+            if (strncmp(name, "csv.", 4) == 0) return csv_call_builtin(vm, name, arg_count, args, result);
+            if (strncmp(name, "crypto.", 7) == 0) return crypto_call_builtin(vm, name, arg_count, args, result);
+            break;
+        case 'b':                                                            // base
+            if (strncmp(name, "base.", 5) == 0) return base_call_builtin(vm, name, arg_count, args, result);
+            break;
+        case 'z':                                                            // zip
+            if (strncmp(name, "zip.", 4) == 0) return zip_call_builtin(vm, name, arg_count, args, result);
+            break;
+        case 'd':                                                            // datetime
+            if (strncmp(name, "datetime.", 9) == 0) return datetime_call_builtin(vm, name, arg_count, args, result);
+            break;
+        case 'n':                                                            // network
+            if (strncmp(name, "network.", 8) == 0) return network_call_builtin(vm, name, arg_count, args, result);
+            break;
+        case 'u':                                                            // ui
+            if (strncmp(name, "ui.", 3) == 0) return ui_call_builtin(vm, name, arg_count, args, result);
+            break;
+        default:                                                             // no module starts with this letter
+            break;
+    }
 
     if (strcmp(name, "number") == 0) {           // builtin: number(value) -> number
         if (arg_count >= 1) {
@@ -3709,9 +3742,9 @@ bool vm_execute(VM* vm, BytecodeChunk* chunk) {
         int name_idx = ip->operands[1];              // constant pool index for builtin name
         int arg_count = ip->operands[2];             // number of arguments
         Value args[VM_MAX_ARGS_STACK];               // local args array
-        for (int i = 0; i < VM_MAX_ARGS_STACK; i++) {
-            args[i] = MAKE_NONE();                   // neutralize stale slots
-        }
+        // only args[0..arg_count-1] are ever read by builtins (every builtin guards
+        // its reads with arg_count), and the copy below defines exactly that live
+        // region, so pre-initializing the whole 64-slot buffer is dead work per call
         for (int i = 0; i < arg_count && i < VM_MAX_ARGS_STACK; i++) {
             args[i] = vm->args_stack[vm->args_top - arg_count + i];  // copy args from stack
         }
@@ -4105,9 +4138,8 @@ bool vm_execute(VM* vm, BytecodeChunk* chunk) {
         int name_idx = ip->operands[1];              // constant pool index for builtin name
         int arg_count = ip->operands[2];             // number of arguments
         Value args[VM_MAX_ARGS_STACK];               // local args array
-        for (int i = 0; i < VM_MAX_ARGS_STACK; i++) {
-            args[i] = MAKE_NONE();                   // neutralize stale slots
-        }
+        // same contract as OP_CALL_BUILTIN: the copy below defines the entire live
+        // region [0, arg_count), so the full-buffer NONE fill was dead work
         for (int i = 0; i < arg_count && i < VM_MAX_ARGS_STACK; i++) {
             args[i] = vm->args_stack[vm->args_top - arg_count + i];  // copy args from stack
         }

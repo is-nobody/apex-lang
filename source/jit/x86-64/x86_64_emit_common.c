@@ -354,7 +354,7 @@ void jit_call_builtin_store(VM* vm, int name_idx, int arg_count, Value* dst) {
     if (!vm || !vm->chunk || !dst) { if (dst) *dst = MAKE_NONE(); return; }
     BytecodeChunk* chunk = vm->chunk;                                 // current chunk
     Value args[VM_MAX_ARGS_STACK];                                    // local args buffer
-    for (int i = 0; i < VM_MAX_ARGS_STACK; i++) args[i] = MAKE_NONE();
+    // builtins only read args[0..arg_count-1]
     for (int i = 0; i < arg_count && i < VM_MAX_ARGS_STACK; i++) {
         args[i] = vm->args_stack[vm->args_top - arg_count + i];       // copy args from stack
     }
@@ -375,7 +375,6 @@ void jit_async_call_builtin_store(VM* vm, int name_idx, int arg_count, Value* ds
     if (!vm || !vm->chunk || !dst) { if (dst) *dst = MAKE_NONE(); return; }
     BytecodeChunk* chunk = vm->chunk;
     Value args[VM_MAX_ARGS_STACK];
-    for (int i = 0; i < VM_MAX_ARGS_STACK; i++) args[i] = MAKE_NONE();
     for (int i = 0; i < arg_count && i < VM_MAX_ARGS_STACK; i++) {
         args[i] = vm->args_stack[vm->args_top - arg_count + i];
     }
