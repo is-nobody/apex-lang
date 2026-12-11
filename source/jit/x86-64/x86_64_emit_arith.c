@@ -703,62 +703,119 @@ static void loop_emit_incdec(X86LoopBodyState* st) {
 // base-path emit for a loop body arithmetic instruction
 static void loop_emit_arith_base(X86LoopBodyState* st) {
     CodeBuf* cb = st->cb;                                            // destination code buffer
-    x86_cache_flush(st->cache, cb);                                  // spill dirty slots before the call
+    XmmCache* cache = st->cache;                                     // live register cache
 
-    uint64_t helper = 0;                                             // helper fn address
     bool is_imm = false;                                             // immediate variant?
     bool is_one_arg = false;                                         // NEG/INC/DEC
     int32_t imm_val = 0;                                             // immediate operand value
-    int read_reg = st->a;                                            // register holding first operand
+    int read_reg = st->a;                                            // register holding the operand
 
     switch (st->op) {
-        case OP_ADD:     helper = (uint64_t)(uintptr_t)&jit_add_base; break;
-        case OP_SUB:     helper = (uint64_t)(uintptr_t)&jit_sub_base; break;
-        case OP_MUL:     helper = (uint64_t)(uintptr_t)&jit_mul_base; break;
-        case OP_DIV:     helper = (uint64_t)(uintptr_t)&jit_div_base; break;
-        case OP_MOD:     helper = (uint64_t)(uintptr_t)&jit_mod_base; break;
-        case OP_ADD_IMM: helper = (uint64_t)(uintptr_t)&jit_add_imm_base; is_imm = true; imm_val = st->b; break;
-        case OP_SUB_IMM: helper = (uint64_t)(uintptr_t)&jit_sub_imm_base; is_imm = true; imm_val = st->b; break;
-        case OP_MUL_IMM: helper = (uint64_t)(uintptr_t)&jit_mul_imm_base; is_imm = true; imm_val = st->b; break;
-        case OP_DIV_IMM: helper = (uint64_t)(uintptr_t)&jit_div_imm_base; is_imm = true; imm_val = st->b; break;
-        case OP_MOD_IMM: helper = (uint64_t)(uintptr_t)&jit_mod_imm_base; is_imm = true; imm_val = st->b; break;
-        case OP_NEG:     helper = (uint64_t)(uintptr_t)&jit_neg_base; is_one_arg = true; break;
-        case OP_INC:     helper = (uint64_t)(uintptr_t)&jit_inc_base; is_one_arg = true; read_reg = st->d; break;
-        case OP_DEC:     helper = (uint64_t)(uintptr_t)&jit_dec_base; is_one_arg = true; read_reg = st->d; break;
+        case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV:
+            break;                                                   // two-operand: inline below
+        case OP_MOD:
+            break;                                                   // fmod has no lowering: helper
+        case OP_ADD_IMM: case OP_SUB_IMM: case OP_MUL_IMM:
+        case OP_DIV_IMM: case OP_MOD_IMM:
+            is_imm = true; imm_val = st->b; break;
+        case OP_NEG: case OP_INC: case OP_DEC:
+            is_one_arg = true; break;
         default:
             JIT_FATAL("loop base arith: unexpected opcode %d (pc=%d)", st->op, st->pc);
     }
+    if (st->op == OP_INC || st->op == OP_DEC) read_reg = st->d;      // in-place forms read dest
 
-    x86_emit_store_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));  // save frame_reg
+    // fmod keeps its helper call: no single-instruction lowering exists
+    if (st->op == OP_MOD || st->op == OP_MOD_IMM) {
+        uint64_t helper = (st->op == OP_MOD)
+            ? (uint64_t)(uintptr_t)&jit_mod_base
+            : (uint64_t)(uintptr_t)&jit_mod_imm_base;
+        int xa = x86_cache_load(cache, cb, read_reg);                // load first operand
+        if (xa < 0) JIT_FATAL("cache full: loop base arith load=%d (pc=%d)", read_reg, st->pc);
 
-    if (is_one_arg) {
+        if (st->op == OP_MOD_IMM) {
 #if defined(_WIN32) || defined(_WIN64)
-        x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(read_reg));
+            x86_emit_movq_gpr_xmm(cb, X86_RCX, xa);                  // win64 arg0 = rcx
+            emit_u8(cb, 0x48); emit_u8(cb, 0xC7); emit_u8(cb, 0xC2); // mov rdx, imm32
+            emit_i32(cb, imm_val);
 #else
-        x86_emit_load_r64_rbp(cb, X86_RDI, x86_slot_disp(read_reg));
+            x86_emit_movq_gpr_xmm(cb, X86_RDI, xa);                  // sysv arg0 = rdi
+            emit_u8(cb, 0x48); emit_u8(cb, 0xC7); emit_u8(cb, 0xC6); // mov rsi, imm32
+            emit_i32(cb, imm_val);
 #endif
-    } else if (is_imm) {
+        } else {
+            int xb = x86_cache_load_excl(cache, cb, st->b, xa, -1);
+            if (xb < 0) JIT_FATAL("cache full: loop base arith b=%d (pc=%d)", st->b, st->pc);
 #if defined(_WIN32) || defined(_WIN64)
-        x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(read_reg));
-        x86_emit_mov_r64_imm32(cb, X86_RDX, (uint64_t)(int64_t)imm_val);
+            x86_emit_movq_gpr_xmm(cb, X86_RCX, xa);                  // win64 arg0 = rcx
+            x86_emit_movq_gpr_xmm(cb, X86_RDX, xb);                  // win64 arg1 = rdx
 #else
-        x86_emit_load_r64_rbp(cb, X86_RDI, x86_slot_disp(read_reg));
-        x86_emit_mov_r64_imm32(cb, X86_RSI, (uint64_t)(int64_t)imm_val);
+            x86_emit_movq_gpr_xmm(cb, X86_RDI, xa);                  // sysv arg0 = rdi
+            x86_emit_movq_gpr_xmm(cb, X86_RSI, xb);                  // sysv arg1 = rsi
 #endif
-    } else {
-#if defined(_WIN32) || defined(_WIN64)
-        x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(st->a));
-        x86_emit_load_r64_rbp(cb, X86_RDX, x86_slot_disp(st->b));
-#else
-        x86_emit_load_r64_rbp(cb, X86_RDI, x86_slot_disp(st->a));
-        x86_emit_load_r64_rbp(cb, X86_RSI, x86_slot_disp(st->b));
-#endif
+        }
+
+        x86_cache_flush(cache, cb);                                  // flush dirty slots before the call
+        x86_emit_store_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));  // save frame_reg
+        x86_pool_call_fn(cb, st->ctx, helper);                       // call [rip+pool] (fmod in rax)
+        x86_emit_load_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));  // restore frame_reg
+
+        int xd = x86_cache_dest_reg(cache, cb, st->d, -1, -1);       // pick a destination xmm
+        if (xd < 0) JIT_FATAL("cache full: loop base arith dest=%d (pc=%d)", st->d, st->pc);
+        x86_emit_movq_xmm_rax(cb, xd);                               // xd = raw result bits
+        x86_cache_put(cache, xd, st->d);                             // xd now holds the result
+        st->touched_nan_check = false;                               // the helper already yields NONE
+        return;
     }
 
-    x86_pool_call_fn(cb, st->ctx, helper);                           // call [rip+pool] (movabs in scratch)
-    x86_emit_load_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));  // restore frame_reg
-    x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(st->d));       // frame[d] = raw result
-    st->touched_nan_check = false;                                   // base helpers already yield NONE for non-numerics
+    // inline path: ADD/SUB/MUL/DIV, *_IMM, NEG/INC/DEC
+    uint8_t arith_op;                                                // sse opcode
+    switch (st->op) {
+        case OP_ADD: case OP_ADD_IMM: arith_op = 0x58; break;        // addsd
+        case OP_SUB: case OP_SUB_IMM: arith_op = 0x5C; break;        // subsd
+        case OP_MUL: case OP_MUL_IMM: arith_op = 0x59; break;        // mulsd
+        default:                      arith_op = 0x5E; break;        // divsd
+    }
+
+    int xd = x86_cache_load(cache, cb, read_reg);                    // load (or reuse) operand
+    if (xd < 0) JIT_FATAL("cache full: loop base arith 1op=%d (pc=%d)", read_reg, st->pc);
+    if (st->d != read_reg && cache->slot_dirty[read_reg] &&
+        slot_read_before_write(st->chunk, st->pc + 1, st->info->back_edge_pc, read_reg)) {
+        x86_emit_movsd_store(cb, xd, x86_slot_disp(read_reg));       // preserve operand's value
+        cache->slot_dirty[read_reg] = false;
+    }
+
+    x86_emit_movq_rax_xmm(cb, xd);                                   // rax = operand bits (for the guard)
+
+    if (st->op == OP_NEG) {                                          // 0 - a via scratch
+        x86_emit_sse66_rr(cb, 0x57, XMM_SCRATCH, XMM_SCRATCH);       // xorpd scratch, scratch
+        x86_emit_sse_arith_rr(cb, 0x5C, XMM_SCRATCH, xd);            // subsd scratch, xd
+        x86_emit_sse66_rr(cb, 0x28, xd, XMM_SCRATCH);                // xd = -a
+    } else if (is_one_arg) {                                         // INC/DEC with the 1.0 slot
+        uint8_t aop = (st->op == OP_INC) ? 0x58 : 0x5C;              // addsd / subsd
+        x86_emit_sse_arith_mem(cb, aop, xd, x86_slot_disp(st->const_slot));  // xd op= 1.0
+    } else if (is_imm) {                                             // a op imm
+        int slot = -1;                                               // pooled immediate slot?
+        if (st->info->imm_opt_ok)
+            for (int i = 0; i < st->info->n_imms; i++)
+                if (st->info->imms[i].value == imm_val) { slot = st->info->imms[i].slot; break; }
+        if (slot >= 0) x86_emit_sse_arith_mem(cb, arith_op, xd, x86_slot_disp(slot));
+        else {
+            x86_emit_load_double_imm(cb, XMM_SCRATCH, imm_val);      // not pooled: build imm
+            x86_emit_sse_arith_rr(cb, arith_op, xd, XMM_SCRATCH);
+        }
+        EMIT_NAN_GUARD_ONE(cb, xd);                                  // imm is plain: test a only
+    } else {                                                         // two-operand ADD/SUB/MUL/DIV
+        int xb = x86_cache_load_excl(cache, cb, st->b, xd, -1);      // load right, avoid xd
+        if (xb < 0) JIT_FATAL("cache full: loop base arith b=%d (pc=%d)", st->b, st->pc);
+        x86_emit_sse_arith_rr(cb, arith_op, xd, xb);                 // xd = a op b
+        EMIT_NAN_GUARD_TWO(cb, xd, xb);                              // helper's tagging rule
+    }
+    if (is_one_arg || st->op == OP_NEG)
+        EMIT_NAN_GUARD_ONE(cb, xd);                                  // single-operand tagging rule
+
+    x86_cache_put(cache, xd, st->d);                                 // xd now holds the result
+    st->touched_nan_check = false;                                   // guard already handles NONE
 }
 
 // loop body dispatch for the arithmetic category

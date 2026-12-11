@@ -115,33 +115,60 @@ void x86_func_emit_cmp(X86FuncEmitState* st) {
 // base-path emit for a loop body comparison
 static void loop_emit_cmp_base(X86LoopBodyState* st) {
     CodeBuf* cb = st->cb;                                            // destination code buffer
-    x86_cache_flush(st->cache, cb);                                  // spill dirty slots before the call
+    XmmCache* cache = st->cache;                                     // live register cache
 
+    // ordering comparisons on raw bits: ucomisd + swapped-operand setcc
+    if (st->op == OP_CMP_LT || st->op == OP_CMP_GT ||
+        st->op == OP_CMP_LTE || st->op == OP_CMP_GTE) {
+        uint8_t setcc;                                               // swapped-operand setcc
+        switch (st->op) {
+            case OP_CMP_LT:  setcc = 0x97; break;                    // b >  a  (seta)
+            case OP_CMP_LTE: setcc = 0x93; break;                    // b >= a  (setae)
+            case OP_CMP_GT:  setcc = 0x92; break;                    // b <  a  (setb)
+            default:         setcc = 0x96; break;                    // b <= a  (setbe)
+        }
+        int xa = x86_cache_load(cache, cb, st->a);                   // load left operand
+        if (xa < 0) JIT_FATAL("cache full: loop base cmp a=%d (pc=%d)", st->a, st->pc);
+        int xb = x86_cache_load_excl(cache, cb, st->b, xa, -1);      // load right, avoid xa
+        if (xb < 0) JIT_FATAL("cache full: loop base cmp b=%d (pc=%d)", st->b, st->pc);
+        x86_emit_ucomisd_rr(cb, xb, xa);                             // ucomisd b, a
+        int xd = x86_cache_dest_reg(cache, cb, st->d, -1, -1);       // prefer d's home
+        if (xd < 0) JIT_FATAL("cache full: loop base cmp dst=%d (pc=%d)", st->d, st->pc);
+        x86_emit_cmp_box_result(cb, xd, setcc);                      // boxed MAKE_BOOL into xd
+        x86_cache_put(cache, xd, st->d);                             // xd now holds the result
+        return;
+    }
+
+    // EQ/NEQ (and the _NUM aliases): keep the type-dispatched helper call
     uint64_t helper = 0;                                             // helper fn address
     switch (st->op) {
-        case OP_CMP_EQ:  helper = (uint64_t)(uintptr_t)&jit_cmp_eq_base;  break;
-        case OP_CMP_NEQ: helper = (uint64_t)(uintptr_t)&jit_cmp_ne_base;  break;
-        case OP_CMP_LT:  helper = (uint64_t)(uintptr_t)&jit_cmp_lt_base;  break;
-        case OP_CMP_GT:  helper = (uint64_t)(uintptr_t)&jit_cmp_gt_base;  break;
-        case OP_CMP_LTE: helper = (uint64_t)(uintptr_t)&jit_cmp_lte_base; break;
-        case OP_CMP_GTE: helper = (uint64_t)(uintptr_t)&jit_cmp_gte_base; break;
-        case OP_CMP_EQ_NUM:  helper = (uint64_t)(uintptr_t)&jit_cmp_eq_base;  break;
-        case OP_CMP_NEQ_NUM: helper = (uint64_t)(uintptr_t)&jit_cmp_ne_base;  break;
+        case OP_CMP_EQ:  case OP_CMP_EQ_NUM:  helper = (uint64_t)(uintptr_t)&jit_cmp_eq_base; break;
+        case OP_CMP_NEQ: case OP_CMP_NEQ_NUM: helper = (uint64_t)(uintptr_t)&jit_cmp_ne_base; break;
         default:
             JIT_FATAL("loop base cmp: unexpected opcode %d (pc=%d)", st->op, st->pc);
     }
 
-    x86_emit_store_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));  // save frame_reg
+    int xa = x86_cache_load(cache, cb, st->a);                       // load left operand
+    if (xa < 0) JIT_FATAL("cache full: loop base cmp a=%d (pc=%d)", st->a, st->pc);
+    int xb = x86_cache_load_excl(cache, cb, st->b, xa, -1);          // load right, avoid xa
+    if (xb < 0) JIT_FATAL("cache full: loop base cmp b=%d (pc=%d)", st->b, st->pc);
 #if defined(_WIN32) || defined(_WIN64)
-    x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(st->a));
-    x86_emit_load_r64_rbp(cb, X86_RDX, x86_slot_disp(st->b));
+    x86_emit_movq_gpr_xmm(cb, X86_RCX, xa);                          // win64 arg0 = rcx
+    x86_emit_movq_gpr_xmm(cb, X86_RDX, xb);                          // win64 arg1 = rdx
 #else
-    x86_emit_load_r64_rbp(cb, X86_RDI, x86_slot_disp(st->a));
-    x86_emit_load_r64_rbp(cb, X86_RSI, x86_slot_disp(st->b));
+    x86_emit_movq_gpr_xmm(cb, X86_RDI, xa);                          // sysv arg0 = rdi
+    x86_emit_movq_gpr_xmm(cb, X86_RSI, xb);                          // sysv arg1 = rsi
 #endif
+
+    x86_cache_flush(cache, cb);                                      // flush dirty slots before the call
+    x86_emit_store_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));  // save frame_reg
     x86_pool_call_fn(cb, st->ctx, helper);                          // call [rip+pool]
-    x86_emit_load_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));
-    x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(st->d));       // frame[d] = boxed bool
+    x86_emit_load_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));  // restore frame_reg
+
+    int xd = x86_cache_dest_reg(cache, cb, st->d, -1, -1);           // pick a destination xmm
+    if (xd < 0) JIT_FATAL("cache full: loop base cmp dst=%d (pc=%d)", st->d, st->pc);
+    x86_emit_movq_xmm_rax(cb, xd);                                   // xd = raw result bits
+    x86_cache_put(cache, xd, st->d);                                 // xd now holds the result
 }
 
 // loop body dispatch for the compare category
