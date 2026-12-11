@@ -572,6 +572,36 @@ void jit_op_async_call(VM* vm, Value* dst, int func_idx, int arg_count) {
     if (fut->func_idx >= 0) future_start(vm, fut);                 // async body: schedule eagerly
 }
 
+// realloc-append body of the accumulator fast path
+StringObject* jit_str_append_uniq(StringObject* a, StringObject* b) {
+    int old_len = a->length;                                        // current length of a
+    int new_len = old_len + b->length;                              // combined new length
+    StringObject* out = (StringObject*)realloc(                      // grow in place, keeps header
+            a, sizeof(StringObject) + new_len + 1);
+    if (!out) return NULL;                                          // oom: caller falls back
+    memcpy(out->chars + old_len, b->chars, b->length);               // append right part
+    out->length = new_len;                                          // update length
+    out->chars[new_len] = '\0';                                     // null terminate
+    out->hash_computed = false;                                     // invalidate cached hash
+    return out;                                                     // refcount unchanged (still 1)
+}
+
+// fresh single-allocation concat body shared by every string+string path
+StringObject* jit_str_concat_new(StringObject* a, StringObject* b) {
+    int total = a->length + b->length;                               // combined length
+    StringObject* out = (StringObject*)malloc(sizeof(StringObject) + total + 1);
+    if (!out) return NULL;                                          // oom: caller yields none
+    out->header.ref_count = 1;                                      // fresh object refcount
+    out->header.type      = VAL_STRING;                              // mark type as string
+    out->length           = total;                                   // store length
+    out->hash_computed    = false;                                   // hash not yet computed
+    out->hash             = 0;                                       // clear hash field
+    memcpy(out->chars, a->chars, a->length);                        // copy left part
+    memcpy(out->chars + a->length, b->chars, b->length);            // copy right part
+    out->chars[total] = '\0';                                        // null terminate
+    return out;                                                      // caller owns the reference
+}
+
 // type-dispatched equality, identical to the interpreter's CMP_EQ core
 bool jit_op_values_equal(Value a, Value b) {
     if (IS_NONE(a) && IS_NONE(b)) return true;                     // both none are equal

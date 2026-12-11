@@ -58,6 +58,12 @@ static inline void x86_rex_rb(CodeBuf* b, int dst, int src) {
 }
 
 // emits a rex prefix byte with rex.b set when the sse rm field needs xmm8-xmm15
+// rex.r + rex.b where the rm field is a GPR base (disp32 modrm form)
+static inline void x86_rex_rb_gpr(CodeBuf* b, int reg, int base) {
+    if (reg >= 8 || base >= 8)
+        emit_u8(b, 0x40 | (reg >= 8 ? 0x04 : 0) | (base >= 8 ? 0x01 : 0));
+}
+
 static inline void x86_rex_b(CodeBuf* b, int xmm) {
     if (xmm >= 8) emit_u8(b, 0x41);
 }
@@ -110,7 +116,7 @@ static inline void x86_emit_movsd_store(CodeBuf* b, int xmm, int32_t disp) {
 // emits movsd xmm<N>, [base+disp32] — load from arbitrary base register (rdi/rcx/rbx)
 static inline void x86_emit_movsd_load_base(CodeBuf* b, int base, int xmm, int32_t disp) {
     emit_u8(b, 0xF2);                                      // movsd legacy prefix
-    x86_rex_r(b, xmm);                                     // rex.r for xmm8-xmm15
+    x86_rex_rb_gpr(b, xmm, base);                          // rex.r/rex.b
     emit_u8(b, 0x0F); emit_u8(b, 0x10);                    // movsd opcode
     emit_u8(b, 0x80 | ((xmm & 7) << 3) | (base & 7));      // modrm with base register
     emit_i32(b, disp);                                     // displacement
@@ -119,7 +125,7 @@ static inline void x86_emit_movsd_load_base(CodeBuf* b, int base, int xmm, int32
 // emits movsd [base+disp32], xmm<N> — store to arbitrary base register
 static inline void x86_emit_movsd_store_base(CodeBuf* b, int base, int xmm, int32_t disp) {
     emit_u8(b, 0xF2);                                      // movsd legacy prefix
-    x86_rex_r(b, xmm);                                     // rex.r for xmm8-xmm15
+    x86_rex_rb_gpr(b, xmm, base);                          // rex.r/rex.b
     emit_u8(b, 0x0F); emit_u8(b, 0x11);                    // movsd store opcode
     emit_u8(b, 0x80 | ((xmm & 7) << 3) | (base & 7));      // modrm with base register
     emit_i32(b, disp);                                     // displacement
@@ -134,8 +140,7 @@ static inline void x86_emit_movsd_store_idx8(CodeBuf* b, int base, int index, in
     emit_u8(b, (3 << 6) | ((index & 7) << 3) | (base & 7)); // sib: scale=8
 }
 
-// emits movsd [base + index*8], xmm — SIB scale=8 with full rex.b support;
-// base may be r12..r15, rbp/r13 fall back to a zero disp8
+// emits movsd [base + index*8], xmm — SIB scale=8 with full rex.b support
 static inline void x86_emit_movsd_store_idx8_bx(CodeBuf* b, int base, int index, int xmm) {
     uint8_t rex = 0x40;
     if (xmm   >= 8) rex |= 0x04;                          // rex.r for xmm8-xmm15
@@ -151,8 +156,7 @@ static inline void x86_emit_movsd_store_idx8_bx(CodeBuf* b, int base, int index,
     if (need_disp) emit_u8(b, 0);                         // disp8=0 for rbp/r13 base
 }
 
-// emits movsd xmm, [base + index*8] — SIB scale=8 with full rex.b support;
-// base may be r12..r15, rbp/r13 fall back to a zero disp8
+// emits movsd xmm, [base + index*8] — SIB scale=8 with full rex.b support
 static inline void x86_emit_movsd_load_idx8_bx(CodeBuf* b, int xmm, int base, int index) {
     uint8_t rex = 0x40;
     if (xmm   >= 8) rex |= 0x04;
@@ -413,7 +417,7 @@ static inline void x86_emit_clear_high16_rax(CodeBuf* b) {
 // emits movsd xmm, [base + index*8] — SIB addressing with scale=8
 static inline void x86_emit_movsd_load_idx8(CodeBuf* b, int xmm, int base, int index) {
     emit_u8(b, 0xF2);                                      // movsd legacy prefix
-    x86_rex_r(b, xmm);                                     // rex.r for xmm8-xmm15
+    x86_rex_rb_gpr(b, xmm, base);                          // rex.r/rex.b
     emit_u8(b, 0x0F); emit_u8(b, 0x10);                    // movsd opcode
     emit_u8(b, ((xmm & 7) << 3) | 0x04);                   // modrm: mod=00, rm=SIB
     emit_u8(b, (3 << 6) | ((index & 7) << 3) | (base & 7));// sib: scale=8
@@ -542,6 +546,16 @@ static inline void x86_emit_load_r64_idx8(CodeBuf* b, int dst, int base, int ind
     emit_u8(b, (3 << 6) | ((index & 7) << 3) | (base & 7));
 }
 
+// mov [base + index*8], r64 — SIB scale=8, full rex extensions
+static inline void x86_emit_store_r64_idx8(CodeBuf* b, int base, int index, int src_reg) {
+    uint8_t rex = 0x48 | ((src_reg >= 8) ? 0x04 : 0)
+                       | ((index >= 8) ? 0x02 : 0)
+                       | ((base  >= 8) ? 0x01 : 0);
+    emit_u8(b, rex);
+    emit_u8(b, 0x89);
+    emit_u8(b, ((src_reg & 7) << 3) | 0x04);
+    emit_u8(b, (3 << 6) | ((index & 7) << 3) | (base & 7));
+}
 // shl rsi, 16; shr rsi, 16 — clear high 16 bits (nan-box pointer unpack)
 static inline void x86_emit_clear_high16_rsi(CodeBuf* b) {
     emit_u8(b, 0x48); emit_u8(b, 0xC1); emit_u8(b, 0xE6); emit_u8(b, 16);

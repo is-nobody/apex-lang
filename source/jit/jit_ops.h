@@ -48,6 +48,10 @@ void jit_incref_value(Value v);                               // value_incref wr
 void jit_decref_value(Value v);                               // value_decref wrapper
 void jit_writeback_owned(Value* pool_slot, Value frame_val);  // transfer an owned ref to the pool
 
+// leaf string primitives for the inline CONCAT lowering
+StringObject* jit_str_append_uniq(StringObject* a, StringObject* b);  // a owns 1 ref: grow in place
+StringObject* jit_str_concat_new(StringObject* a, StringObject* b);  // fresh single-alloc string
+
 // re-tags a raw jit return value according to the callee's proven return kind
 Value jit_box_value(JITContext* jit, int func_idx, double r);
 
