@@ -637,7 +637,8 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
     int range_size = back_edge - entry + 1;                          // number of body pcs
     if (range_size <= 0) return false;                               // empty range, nothing to emit
 
-    if (cb->len + (size_t)range_size * 256 + 1024 > cb->cap)         // capacity check
+    if (cb->len + (size_t)range_size * 256 + 1024
+        + x86_builtin_site_budget(ctx->chunk, entry, back_edge + 1) > cb->cap)  // capacity check
         JIT_FATAL("code buffer too small for numeric loop at pc=%d", entry);
 
     if (!loop_is_safe_to_emit(ctx, info)) return false;              // needs runtime checks we lack
@@ -678,7 +679,8 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
 
     uint8_t* scratch_buf = ctx->scratch_code_buf;                    // shared scratch buffer
     size_t scratch_size  = ctx->scratch_code_buf_cap;
-    if (!scratch_buf || scratch_size < (size_t)range_size * 256 + 1024)
+    if (!scratch_buf || scratch_size < (size_t)range_size * 256 + 1024
+                                         + x86_builtin_site_budget(ctx->chunk, entry, back_edge + 1))
         JIT_FATAL("scratch buffer too small for numeric loop at pc=%d", entry);
     CodeBuf scratch = { scratch_buf, 0, scratch_size };              // scratch emitter state
 
@@ -906,7 +908,8 @@ bool x86_64_emit_table_iter_loop(const X86_64Abi* abi, JITContext* ctx,
 
     int range_size = back_edge - entry + 1;                          // number of body pcs
     if (range_size <= 0) return false;                               // empty range
-    if (cb->len + (size_t)range_size * 256 + 1024 > cb->cap)         // capacity check
+    if (cb->len + (size_t)range_size * 256 + 1024
+        + x86_builtin_site_budget(ctx->chunk, entry, back_edge + 1) > cb->cap)  // capacity check
         JIT_FATAL("code buffer too small for table-iter loop at pc=%d", entry);
 
     int const_slot = nregs;                                          // reserved 1.0 slot
@@ -1045,7 +1048,8 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
 
     if (back_edge <= entry) return false;                            // empty body
     int range_size = back_edge - entry + 1;                          // number of body pcs
-    if (cb->len + (size_t)range_size * 256 + 1024 > cb->cap)         // capacity check
+    if (cb->len + (size_t)range_size * 256 + 1024
+        + x86_builtin_site_budget(ctx->chunk, entry, back_edge + 1) > cb->cap)  // capacity check
         JIT_FATAL("code buffer too small for cond-enter loop at pc=%d", entry);
 
     if (!loop_is_safe_to_emit(ctx, info)) return false;              // needs checks the emitter lacks

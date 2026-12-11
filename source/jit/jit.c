@@ -161,7 +161,8 @@ JITContext* jit_create(BytecodeChunk* chunk) {
     }
 
     // allocate executable memory via the backend (mmap / virtualalloc)
-    size_t cap = (size_t)chunk->code_count * be->bytes_per_instruction + 16384;
+    size_t cap = (size_t)chunk->code_count * be->bytes_per_instruction + 16384
+               + x86_builtin_site_budget(chunk, 0, chunk->code_count);
     ctx->code = (uint8_t*)be->alloc_exec(cap);
     if (!ctx->code) {                                            // allocation failed
         return jit_fail(ctx, prev_bail);                         // cleanup
@@ -175,7 +176,8 @@ JITContext* jit_create(BytecodeChunk* chunk) {
     ctx->scratch_bail      = (size_t*)malloc(sizeof(size_t) * code_count);   // one bail-out per pc suffices
     ctx->scratch_ret       = (size_t*)malloc(sizeof(size_t) * code_count);   // one return jump per pc suffices
     ctx->scratch_fixups    = (JumpFixup*)malloc(sizeof(JumpFixup) * code_count);
-    ctx->scratch_code_buf_cap = (size_t)code_count * be->bytes_per_instruction + 1024;
+    ctx->scratch_code_buf_cap = (size_t)code_count * be->bytes_per_instruction + 1024
+                               + x86_builtin_site_budget(chunk, 0, code_count);
     ctx->scratch_code_buf  = (uint8_t*)malloc(ctx->scratch_code_buf_cap);
     if (!ctx->scratch_is_target || !ctx->scratch_label_off ||    // verify scratch allocations
         !ctx->scratch_bail || !ctx->scratch_ret ||

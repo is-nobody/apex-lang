@@ -4,6 +4,22 @@
 // MIT license
 
 #include "x86_64_emit_internal.h"
+#include "os_module.h"
+#include "sys_module.h"
+#include "math_module.h"
+#include "string_module.h"
+#include "table_module.h"
+#include "random_module.h"
+#include "json_module.h"
+#include "xml_module.h"
+#include "csv_module.h"
+#include "base_module.h"
+#include "regex_module.h"
+#include "crypto_module.h"
+#include "zip_module.h"
+#include "datetime_module.h"
+#include "network_module.h"
+#include "ui_module.h"
 #include <stddef.h>
 #include <string.h>
 #include <stdio.h>
@@ -11,6 +27,82 @@
 
 // rounds n up to the next multiple of 16
 int align16(int n) { return (n + 15) & ~15; }
+
+// the inline args_stack pushes and direct builtin calls emit far more bytes per site than the 256-per-pc baseline
+size_t x86_builtin_site_budget(BytecodeChunk* chunk, int start, int end) {
+    size_t extra = 0;                                                // bytes beyond the baseline
+    for (int pc = start; pc < end && pc < chunk->code_count; pc++) { // every instruction
+        switch (chunk->code[pc].opcode) {
+            case OP_PUSH_ARG:                                         // inline push + cold helper
+                extra += 384;                                        // + mapping spill/reload loops
+                break;
+            case OP_CALL_BUILTIN:                                    // fast + fail + wrapper paths
+            case OP_ASYNC_CALL_BUILTIN:
+                extra += 512;                                        // + per-arg tag tests
+                break;
+            default:
+                break;
+        }
+    }
+    return extra;
+}
+
+// emit-time router mirroring vm_call_builtin's module dispatch
+JitBuiltinEntryFn jit_builtin_module_entry(const char* name) {
+    switch (name[0]) {                                               // first letter, as in the vm router
+        case 'o':                                                    // os
+            if (strncmp(name, "os.", 3) == 0) return &os_call_builtin;
+            break;
+        case 's':                                                    // sys, string
+            if (strncmp(name, "sys.", 4) == 0) return &sys_call_builtin;
+            if (strncmp(name, "string.", 7) == 0) return &string_call_builtin;
+            break;
+        case 'm':                                                    // math
+            if (strncmp(name, "math.", 5) == 0) return &math_call_builtin;
+            break;
+        case 't':                                                    // table
+            if (strncmp(name, "table.", 6) == 0) return &table_call_builtin;
+            break;
+        case 'r':                                                    // random, regex
+            if (strncmp(name, "random.", 7) == 0) return &random_call_builtin;
+            if (strncmp(name, "regex.", 6) == 0) return &regex_call_builtin;
+            break;
+        case 'j':                                                    // json
+            if (strncmp(name, "json.", 5) == 0) return &json_call_builtin;
+            break;
+        case 'x':                                                    // xml
+            if (strncmp(name, "xml.", 4) == 0) return &xml_call_builtin;
+            break;
+        case 'c':                                                    // csv, crypto
+            if (strncmp(name, "csv.", 4) == 0) return &csv_call_builtin;
+            if (strncmp(name, "crypto.", 7) == 0) return &crypto_call_builtin;
+            break;
+        case 'b':                                                    // base
+            if (strncmp(name, "base.", 5) == 0) return &base_call_builtin;
+            break;
+        case 'z':                                                    // zip
+            if (strncmp(name, "zip.", 4) == 0) return &zip_call_builtin;
+            break;
+        case 'd':                                                    // datetime
+            if (strncmp(name, "datetime.", 9) == 0) return &datetime_call_builtin;
+            break;
+        case 'n':                                                    // network
+            if (strncmp(name, "network.", 8) == 0) return &network_call_builtin;
+            break;
+        case 'u':                                                    // ui
+            if (strncmp(name, "ui.", 3) == 0) return &ui_call_builtin;
+            break;
+        default:                                                      // no module starts with this letter
+            break;
+    }
+    return NULL;                                                     // plain builtin name
+}
+
+// win64 fast-path shim: sysv keeps the full five-register form
+bool jit_call_builtin_inplace(VM* vm, const char* name, int arg_count, Value* result) {
+    Value* args = &vm->args_stack[vm->args_top - arg_count];         // args stay in place
+    return vm_call_builtin(vm, name, arg_count, args, result);       // dispatch, hook honoured
+}
 
 // checks if an opcode ends a basic block (no fall-through to the next pc)
 bool op_is_terminator(Opcode op) {

@@ -115,6 +115,15 @@ typedef struct {
 void x86_cache_snap(JitCacheSnap* snap, const XmmCache* c);          // capture live cache into a snapshot
 void x86_cache_restore(XmmCache* c, const JitCacheSnap* snap);       // rebuild cache from a snapshot
 
+// builtin dispatcher shape shared by vm_call_builtin and every module entry
+typedef bool (*JitBuiltinEntryFn)(VM*, const char*, int, Value*, Value*);
+
+// emit-time router: builtin name -> module entry
+JitBuiltinEntryFn jit_builtin_module_entry(const char* name);
+
+// four-argument shim used by the win64 fast path
+bool jit_call_builtin_inplace(VM* vm, const char* name, int arg_count, Value* result);
+
 // runtime helpers called from emitted code (defined in x86_64_emit_common.c)
 int   jit_match_str(Value subj, StringObject* case_str);             // 1 on string match
 int   jit_switch_str(Value subj, BytecodeChunk* chunk, int table_idx);  // str-switch target pc or -1

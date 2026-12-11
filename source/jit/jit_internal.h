@@ -16,6 +16,9 @@
 // innermost active jit_fatal longjmp target
 extern __thread jmp_buf* jit_bail_jmp;
 
+// fast-path builtin sites emit far more than the 256-per-pc baseline
+size_t x86_builtin_site_budget(BytecodeChunk* chunk, int start, int end);
+
 // upper bound on slots any backend can track
 #define JIT_MAX_SLOTS 256
 

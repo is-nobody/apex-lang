@@ -480,7 +480,8 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
     // the walk releases every slot, so it must never observe stale stack data
     bool needs_init = !ctx->strict_pure[func_idx] || needs_cleanup;   // uninit slots must read as none
 
-    if (cb->len + (size_t)range_size * 256 + 512 + 256 > cb->cap)     // capacity incl. many-arg stub
+    if (cb->len + (size_t)range_size * 256 + 512 + 256
+        + x86_builtin_site_budget(chunk, start, end) > cb->cap)        // capacity incl. many-arg stub
         JIT_FATAL("code buffer too small for function %d", func_idx);
 
     int32_t func_imms[8];                                            // distinct immediates
