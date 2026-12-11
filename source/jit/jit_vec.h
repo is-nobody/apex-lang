@@ -1,0 +1,100 @@
+// source/jit/jit_vec.h
+// Implementation of auto-vectorization analysis types for Apex language
+// https://github.com/is-nobody/apex-lang
+// MIT license
+
+#ifndef APEX_JIT_VEC_H
+#define APEX_JIT_VEC_H
+
+#include "bytecode.h"
+
+// widening used for a vectorized loop
+typedef enum {
+    JIT_VEC_SSE2 = 0,   // 128-bit chunks, 2 lanes per instruction
+    JIT_VEC_AVX2 = 1,   // 256-bit chunks, 4 lanes per instruction
+} JitVecWidth;
+
+// recognized vector loop shapes; the emitter lowers each shape as a whole
+typedef enum {
+    JIT_VECSHAPE_MAP = 0,  // t[i] = f(t[i])        (in-place map or copy)
+    JIT_VECSHAPE_ZIP,      // t[i] = f(a[i], b[i])  (two-source elementwise)
+    JIT_VECSHAPE_FILL,     // t[i] = const          (constant fill)
+    JIT_VECSHAPE_REDUCE,   // s = s + term(i)       (exact integer sum)
+    JIT_VECSHAPE_COUNT,    // if cond { cnt += 1 }  (masked counter)
+    JIT_VECSHAPE_SELECT,   // if cond { t[i] = f(...) }
+    JIT_VECSHAPE_SEARCH,   // if cond { res = ...; break }
+} JitVecShape;
+
+// what a search hit stores into its result slot
+typedef enum {
+    JIT_VECHIT_COUNTER = 0,  // res = i, the loop counter itself
+    JIT_VECHIT_CONST,        // res = literal
+    JIT_VECHIT_LOAD,         // res = a[i] read from a source table
+} JitVecHitKind;
+
+// upper bound on dataflow temporaries
+#define JIT_VEC_MAX_NODES 12
+
+// one register-allocated slot of the vector body's dataflow graph
+typedef struct {
+    int    slot;         // frame slot this node computes (-1 for immediates)
+    Opcode op;           // producing opcode
+    int    lhs;          // left operand node, -1 when absent
+    int    rhs;          // right operand node, -1 when absent
+    int    imm;          // immediate value for *_IMM producers
+    int    src_tbl;      // table slot feeding a load, -1 otherwise
+    bool   has_imm;      // the producer carried an immediate operand
+    bool   is_load;      // node reads a[i] / b[i]
+    bool   is_livein;    // node reads a live-in scalar (param/outer var)
+    bool   constant;     // node is a compile-time constant double
+    double const_value;  // value when constant
+    bool   lhs_const;    // left operand is a folded pool constant
+    double lhs_const_v;  // its value
+    bool   rhs_const;    // right operand is a folded pool constant
+    double rhs_const_v;  // its value
+} JitVecNode;
+
+// per-loop vectorization plan, filled by vec_analyze_loop
+typedef struct {
+    bool        ok;                  // the whole shape was recognized and validated
+    JitVecShape shape;               // which lowering to emit
+
+    int   dst_tbl;                   // frame slot stored to, -1 for pure reads
+    int   src_tbls[2];               // frame slots of the loaded tables
+    int   n_srcs;                    // 0 (fill), 1 (map/copy), or 2 (zip)
+
+    int   n_nodes;                   // dataflow node count
+    JitVecNode nodes[JIT_VEC_MAX_NODES];
+    int   store_value_node;          // node whose value the store writes, -1 none
+    bool  store_bool;                // stored value is a bool produced by a cmp
+
+    // guard condition
+    bool  guard_present;             // a JUMP_IF inside the body
+    int   g_pred;                    // final cmppd predicate for the true-mask
+    int   g_lhs_node;                // left compare operand node
+    int   g_rhs_node;                // right operand node, -1 when immediate
+    double g_imm;                    // immediate when g_rhs_node < 0
+    bool  g_rhs_is_imm;              // compare against a literal
+
+    int   acc_slot;                  // accumulator frame slot (reduce/count/search)
+    int   red_term_node;             // reduce: node summed into the accumulator
+
+    int   hit_slot;                  // search: slot written on a hit
+    int   fill_slot;                 // live-in scalar written to every element
+    bool  fill_const;                // fill value is a folded pool constant
+    double fill_const_value;         // its value
+    JitVecHitKind hit_kind;          // what the hit stores
+    double hit_const;                // JIT_VECHIT_CONST payload
+    int   hit_tbl;                   // JIT_VECHIT_LOAD source table slot
+
+    int   scalar_cost;               // weighted cost of one scalar iteration
+    int   vector_cost;               // weighted cost of one vector chunk
+    int   n_min;                     // minimum trip count worth guarding for
+} JitVecPlan;
+
+// fills `plan` for one loop; plan->ok reports whether the shape is vectorizable
+void vec_analyze_loop(BytecodeChunk* chunk, int entry_pc, int back_edge_pc,
+                      int exit_pc, int for_var_reg, int for_step_value,
+                      JitVecPlan* plan);
+
+#endif // APEX_JIT_VEC_H

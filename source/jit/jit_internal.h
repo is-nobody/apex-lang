@@ -121,9 +121,14 @@ typedef struct {
 
     bool trace_entered;  // APEX_JIT_TRACE_BUILD: first-entry dump already printed?
 
-    void (*native_fn)(uint64_t*, uint64_t*);      // compiled entry for positive (or unknown) step
-    void (*native_fn_neg)(uint64_t*, uint64_t*);  // compiled entry for negative step, NULL if not emitted
-    void (*native_fn_slow)(uint64_t*, uint64_t*); // slow-path entry (base arith), NULL if not emitted
+    void (*native_fn)(uint64_t*, uint64_t*);          // compiled entry for positive (or unknown) step
+    void (*native_fn_neg)(uint64_t*, uint64_t*);      // compiled entry for negative step, NULL if not emitted
+    void (*native_fn_vec)(uint64_t*, uint64_t*);      // simd variant, NULL when the body is not vectorizable
+    int   vec_entries;                                // times the simd variant was offered
+    int   vec_bails;                                  // times the simd variant bailed out
+    int   vec_completes;                              // times it completed the loop natively
+    int   vec_dst_tbl;                                // simd store target slot, -1 otherwise
+    void (*native_fn_slow)(uint64_t*, uint64_t*);     // slow-path entry (base arith), NULL if not emitted
     void (*native_fn_slow_neg)(uint64_t*, uint64_t*); // slow-path entry for negative step
 } JitLoopInfo;
 
@@ -137,6 +142,8 @@ typedef struct JitBackend {
                       int step_sign, void** out_fn);                                    // emits native code for a numeric or table loop
     bool (*emit_loop_slow)(JITContext* ctx, CodeBuf* cb, JitLoopInfo* info,
                            int step_sign, void** out_fn);                               // optional slow-path loop emitter (NULL if unsupported)
+    bool (*emit_loop_vec)(JITContext* ctx, CodeBuf* cb, JitLoopInfo* info,
+                          void** out_fn);                                                // optional simd vectorization emitter (NULL if unsupported)
 
     void* (*alloc_exec)(size_t size);          // os executable-memory allocation (mmap / VirtualAlloc)
     void  (*free_exec)(void* p, size_t size);  // release a region returned by alloc_exec

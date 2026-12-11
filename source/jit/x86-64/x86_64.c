@@ -39,6 +39,12 @@ static bool backend_emit_loop_slow(JITContext* ctx, CodeBuf* cb, JitLoopInfo* in
     return x86_64_emit_loop_slow(APEX_X86_64_ABI, ctx, cb, info, step_sign, out_fn);
 }
 
+// adapter: forwards to the simd vectorization emitter
+static bool backend_emit_loop_vec(JITContext* ctx, CodeBuf* cb, JitLoopInfo* info,
+                                  void** out_fn) {
+    return x86_64_emit_vectorized_loop(APEX_X86_64_ABI, ctx, cb, info, out_fn);
+}
+
 // adapter: allocates executable memory through the active abi
 static void* backend_alloc_exec(size_t size) {
     return APEX_X86_64_ABI->os_alloc_exec(size);
@@ -61,6 +67,7 @@ const JitBackend jit_backend_x86_64 = {
     .emit_function = backend_emit_function,
     .emit_loop = backend_emit_loop,
     .emit_loop_slow = backend_emit_loop_slow,
+    .emit_loop_vec  = backend_emit_loop_vec,
     .alloc_exec = backend_alloc_exec,
     .free_exec = backend_free_exec,
     .make_exec = backend_make_exec,

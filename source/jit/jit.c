@@ -217,8 +217,21 @@ JITContext* jit_create(BytecodeChunk* chunk) {
         info->native_fn_neg      = NULL;                         // clear before attempting
         info->native_fn_slow     = NULL;                         // clear slow-path entries too
         info->native_fn_slow_neg = NULL;
+        info->native_fn_vec      = NULL;                         // simd variant, if any
+        info->vec_entries        = 0;                            // runtime selection counters
+        info->vec_bails          = 0;
+        info->vec_dst_tbl         = -1;
 
         bool any = false;                                        // did any variant succeed?
+
+        // simd variant: pure win when the body matches a vector pattern
+        if (be->emit_loop_vec &&
+            be->emit_loop_vec(ctx, &cb, info, (void**)&info->native_fn_vec)) {
+            any = true;
+            if (jit_trace_enabled())
+                fprintf(stderr, "[jit] loop #%d pc=%d simd variant compiled\n",
+                        i, info->entry_pc);
+        }
 
         if (info->kind == JIT_LOOP_NUMERIC_FOR) {
             bool want_pos = (info->step_sign >= 0);              // 0 or +1
@@ -578,6 +591,75 @@ JitLoopResult jit_try_native_loop(JITContext* ctx, int pc, uint64_t* regs,
     // resolve which native entry to call: numeric-for picks by runtime step sign
     void (*chosen_fn)(uint64_t*, uint64_t*) = info->native_fn;
     bool slow_selected = !fast_guard_ok;                            // fast guard failed → go slow
+
+    // simd variant gets first refusal
+    uint64_t* globals_early = ctx->vm ? (uint64_t*)((VM*)ctx->vm)->globals : NULL;
+    // the simd variant handles any resume point itself
+    const char* vec_env = getenv("APEX_VEC");
+    bool vec_on = !(vec_env && vec_env[0] == '0' && vec_env[1] == '\0');
+    bool vec_ok = info->native_fn_vec && fast_guard_ok &&
+                  info->vec_bails <= info->vec_completes + 4 && vec_on;
+    if (vec_ok && info->table.used && info->table.written &&
+        info->for_end_reg >= 0 && info->for_end_reg < frame_size &&
+        IS_NUMBER(regs[info->for_end_reg])) {
+        // destination must already have room for every element
+        int ts = info->table.slot;
+        if (ts >= 0 && ts < frame_size && IS_TABLE(regs[ts])) {
+            Table* t = AS_TABLE(regs[ts]);
+            if (t->array_capacity < (int)AS_NUMBER(regs[info->for_end_reg]))
+                vec_ok = false;               // would need growth: scalar jit grows
+        }
+    }
+    if (vec_ok && info->native_fn_vec && fast_guard_ok &&
+        info->vec_bails <= 2 * info->vec_entries + 4) {
+        info->vec_entries++;
+        double (*vec_fn)(uint64_t*, uint64_t*) = NULL;
+        memcpy(&vec_fn, &info->native_fn_vec, sizeof(vec_fn));  // avoid cast ub
+        double bail = vec_fn(regs, globals_early);
+        // the native loop wrote counter-keyed slots directly into array_part without touching array_count
+        if (info->for_var_reg >= 0 && info->for_var_reg < frame_size &&
+            info->for_end_reg >= 0 && info->for_end_reg < frame_size &&
+            IS_NUMBER(regs[info->for_var_reg]) && IS_NUMBER(regs[info->for_end_reg])) {
+            double vres = AS_NUMBER(regs[info->for_var_reg]);
+            double vend = AS_NUMBER(regs[info->for_end_reg]);
+            int last = (int)vres - 1;                       // highest element index written
+            // the simd variant publishes its own store target
+            int slots[2] = { info->vec_dst_tbl, info->table.slot };
+            for (int si = 0; si < 2; si++) {
+                int slot = slots[si];
+                if (slot >= 0 && slot < frame_size &&
+                    IS_TABLE(regs[slot]) && last > (int)0) {
+                    Table* t = AS_TABLE(regs[slot]);
+                    if (t->array_part && last > t->array_count) t->array_count = last;
+                }
+            }
+        }
+        if (bail == 0.0) {                                     // completed natively
+            info->vec_completes++;
+            *exit_pc = info->exit_pc;
+            switch (info->kind) {
+                case JIT_LOOP_NUMERIC_FOR: return JIT_LOOP_RAN_FOR_NEXT;
+                case JIT_LOOP_TABLE_ITER:  return JIT_LOOP_RAN_TABLE_ITER;
+                default:                    return JIT_LOOP_RAN_NORMAL;
+            }
+        }
+        info->vec_bails++;                                     // gate or guard failed
+        // the variant may have committed chunks and stored the resume point into regs[var]
+        if (ctx->vm && info->kind == JIT_LOOP_NUMERIC_FOR &&
+            info->for_var_reg >= 0 && info->for_var_reg < frame_size &&
+            IS_NUMBER(regs[info->for_var_reg])) {
+            VM* vm = (VM*)ctx->vm;
+            double rv = AS_NUMBER(regs[info->for_var_reg]);
+            if (vm->iterator_depth >= 0) {
+                vm->iterator_stack[vm->iterator_depth].index = rv;
+                vm->iterator_stack[vm->iterator_depth].end =
+                    AS_NUMBER(regs[info->for_end_reg]);
+                vm->iterator_stack[vm->iterator_depth].step =
+                    (double)info->for_step_value;
+            }
+        }
+        // fall through to the scalar entries below
+    }
 
     if (info->kind == JIT_LOOP_NUMERIC_FOR) {
         if (info->for_var_reg < 0 || info->for_end_reg < 0 || info->for_step_reg < 0 ||

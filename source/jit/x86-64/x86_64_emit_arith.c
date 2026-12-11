@@ -259,14 +259,7 @@ static void func_emit_arith_base(X86FuncEmitState* st) {
         return;
     }
 
-    // ---- inline path: ADD/SUB/MUL/DIV, *_IMM, NEG/INC/DEC ----
-    // result is a plain number unless the SSE op produced NaN; a NaN result
-    // rewrites to the TAG_NAN bits (sign kept) when every raw operand was a
-    // plain double, or to NONE when any operand was tagged — bit-identical to
-    // the interpreter's OP_ADD-style three-way outcome
-
-    // emits the NaN-outcome rewrite for a result whose operand bits sit in rax
-    // (plus rdx for the two-operand form); falls through to `done`
+    // inline path: ADD/SUB/MUL/DIV, *_IMM, NEG/INC/DEC
 #define EMIT_NAN_GUARD_TWO(cb, xd, xb) do {                          \
         x86_emit_ucomisd_rr(cb, xd, xd);                             /* ucomisd xd, xd */      \
         emit_u8(cb, 0x0F); emit_u8(cb, 0x8B);                        /* jnp .done */           \
