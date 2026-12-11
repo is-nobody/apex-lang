@@ -432,6 +432,16 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
     int entry = info->entry_pc;                                      // first body pc
     int back_edge = info->back_edge_pc;                              // jump back to entry
     int nregs = info->nregs;                                         // function frame size
+
+    // branch opcodes have no lowering in emit_loop_body_instr
+    for (int pc = entry + 1; pc < back_edge; pc++) {
+        Opcode op = ctx->chunk->code[pc].opcode;
+        if (op == OP_JUMP ||
+            op == OP_JUMP_IF_FALSE ||
+            (op >= OP_JUMP_IF_EQ && op <= OP_JUMP_IF_NOT_NONE))
+            return false;                                            // branchy body: decline
+    }
+
     int extra_slots = (info->kind == JIT_LOOP_NUMERIC_FOR) ? 1 : 0;  // iterator temp slot
     int const_slot = nregs + extra_slots;                            // reserved slot for constant 1.0
 

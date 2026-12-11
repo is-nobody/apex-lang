@@ -4,6 +4,7 @@
 // MIT license
 
 #include "jit_internal.h"
+#include "jit_vec.h"
 #include "vm.h"
 #include <string.h>
 #include <stdlib.h>
@@ -1510,20 +1511,33 @@ static void detect_loops_in_function(JITContext* ctx, int func_idx) {
         }
 
         bool ok = true;
+        bool guarded_body = false;               // body contains an internal branch
         for (int i = entry + 1; i < pc && ok; i++) {             // internal branch scan
             Opcode op = chunk->code[i].opcode;
             if (op == OP_JUMP_IF_FALSE ||
                 (op >= OP_JUMP_IF_EQ && op <= OP_JUMP_IF_NOT_NONE)) {
-                if (kind != JIT_LOOP_COND_ENTER) { ok = false; break; }
+                // condition-entry and numeric-for bodies tolerate internal forward skips
+                if (kind != JIT_LOOP_COND_ENTER &&
+                    kind != JIT_LOOP_NUMERIC_FOR) { ok = false; break; }
                 int tgt = chunk->code[i].operands[0];
-                if (tgt >= entry && tgt <= pc) continue;         // internal forward skip
-                if (tgt == exit_pc) continue;                    // loop exit
+                if (tgt >= entry && tgt <= pc) {                 // internal forward skip
+                    guarded_body = true;
+                    continue;
+                }
+                if (tgt == exit_pc) {                            // loop exit
+                    guarded_body = true;
+                    continue;
+                }
                 ok = false; break;
             }
             if (op == OP_JUMP) {                                 // unconditional internal branch
-                if (kind == JIT_LOOP_COND_ENTER) {               // if/else join, ternary skip
+                if (kind == JIT_LOOP_COND_ENTER ||               // if/else join, ternary skip
+                    kind == JIT_LOOP_NUMERIC_FOR) {
                     int jt = chunk->code[i].operands[0];
-                    if (jt >= entry && jt <= pc) continue;       // forward join inside the body
+                    if (jt >= entry && jt <= pc) {               // forward join inside the body
+                        guarded_body = true;
+                        continue;
+                    }
                     if (jt == exit_pc) continue;                 // direct exit (break-style)
                 }
                 ok = false;                                      // backward: nested loop
@@ -1572,6 +1586,14 @@ static void detect_loops_in_function(JITContext* ctx, int func_idx) {
             init_table_reg = chunk->code[fi].operands[0];        // iterated table's frame slot
         }
 
+        // a numeric-for with internal branches only registers
+        if (kind == JIT_LOOP_NUMERIC_FOR && guarded_body) {
+            JitVecPlan vec_plan;                                 // speculative shape check
+            vec_analyze_loop(chunk, entry, pc, exit_pc,
+                             for_var_reg, step_value, &vec_plan);
+            if (!vec_plan.ok) continue;                          // no simd shape: keep old behavior
+        }
+
         add_loop(ctx, start, end, entry, pc, exit_pc, kind,      // register the loop
                  for_var_reg, for_end_reg, for_step_reg, step_sign, step_value, nregs,
                  init_table_reg);
@@ -1580,9 +1602,7 @@ static void detect_loops_in_function(JITContext* ctx, int func_idx) {
     }
 }
 
-// true when at least one detected native loop starts inside the function's range;
-// a specialized native loop always beats the helper-per-opcode body, so such
-// functions stay with the interpreter, which enters those loops directly
+// true when at least one detected native loop starts inside the function's range
 static bool function_has_native_loop(JITContext* ctx, int func_idx) {
     int start = ctx->range_start[func_idx];                          // first pc of this fn
     int end   = ctx->range_end[func_idx];                            // one past last pc
@@ -1603,8 +1623,7 @@ bool jit_analyze(JITContext* ctx) {
     for (int i = 1; i < n; i++)                                  // fast tier, unchanged shape
         ctx->pure[i] = function_is_initially_pure(ctx, i);       // numeric op set (optimized tier)
 
-    // purity fixpoint: a pure caller can only call pure callees, because the
-    // fast tier emits direct native calls without runtime checks
+    // purity fixpoint
     bool changed = true;                                         // purity fixpoint
     while (changed) {
         changed = false;

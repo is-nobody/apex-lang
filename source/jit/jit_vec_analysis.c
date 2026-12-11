@@ -167,6 +167,42 @@ static int ensure_operand(JitVecPlan* p, int slot) {
     return n;
 }
 
+// opcodes that can define a register slot inside an accepted body; the walk
+// rejects every other writer before a store can be classified, so this set
+// is exhaustive for the store-value resolution below
+static bool vec_slot_defines(Opcode op) {
+    switch (op) {
+        case OP_MOVE: case OP_NEG: case OP_INC: case OP_DEC:
+        case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV:
+        case OP_ADD_IMM: case OP_SUB_IMM: case OP_MUL_IMM: case OP_DIV_IMM:
+        case OP_CMP_LT: case OP_CMP_LTE: case OP_CMP_GT: case OP_CMP_GTE:
+        case OP_CMP_EQ: case OP_CMP_NEQ: case OP_CMP_EQ_NUM: case OP_CMP_NEQ_NUM:
+        case OP_TABLE_GET: case OP_TABLE_GET_NUM:
+        case OP_LOAD_NUM_IMM: case OP_LOAD_NUM: case OP_LOAD_CONST:
+            return true;                                   // writes operands[0]
+        default:
+            return false;                                  // not a slot writer
+    }
+}
+
+// value a literal-producing load writes, when it stores a plain number
+static bool vec_literal_value(BytecodeChunk* chunk, Instruction* inst,
+                              double* out) {
+    if (inst->opcode == OP_LOAD_NUM_IMM) {                 // inline immediate
+        *out = (double)(int32_t)inst->operands[1];
+        return true;
+    }
+    if (inst->opcode == OP_LOAD_NUM || inst->opcode == OP_LOAD_CONST) {
+        int cidx = inst->operands[1];                      // constant pool index
+        if (cidx < 0 || cidx >= chunk->const_count) return false;
+        Constant* c = &chunk->constants[cidx];
+        if (c->type != CONST_NUMBER) return false;         // bools/none stay scalar
+        *out = c->number_value;
+        return true;
+    }
+    return false;                                          // not a literal load
+}
+
 // rejects a comparison the emitter cannot lower; called after the operand nodes
 // exist so immediates can be folded in as constants
 static int add_cmp_node(JitVecPlan* p, Instruction* inst) {
@@ -352,16 +388,30 @@ void vec_analyze_loop(BytecodeChunk* chunk, int entry_pc, int back_edge_pc,
                 if (store_pc >= 0 || acc_pc >= 0) { broken = true; break; }
                 if (a != for_var_reg) { broken = true; break; }  // counter-keyed stores only
                 store_pc = pc;
-                // the stored value may be a live-in scalar or a folded pool
-                // constant; never broadcast a body temp as if it were live-in
-                double cv;
-                if (find_node(plan, b) < 0 &&
-                    pool_const_for_slot(chunk, entry_pc, back_edge_pc, b, &cv)) {
-                    plan->store_value_node = -1;              // no node: fold
-                    plan->fill_const = true;
-                    plan->fill_const_value = cv;
-                } else {
-                    plan->store_value_node = ensure_operand(plan, b);
+                // resolve the stored value from the LAST definition of the value slot before the store
+                {
+                    int def_pc = -1;                        // last in-body writer of b
+                    for (int q = entry_pc + 1; q < pc; q++) {
+                        Instruction* qi = &chunk->code[q];
+                        if (!vec_slot_defines(qi->opcode)) continue;
+                        if (qi->operands[0] == b) def_pc = q;
+                    }
+                    if (def_pc >= 0) {                      // slot defined in the body
+                        double cv;
+                        if (vec_literal_value(chunk, &chunk->code[def_pc], &cv)) {
+                            plan->store_value_node = -1;    // literal: fold inline
+                            plan->fill_const = true;
+                            plan->fill_const_value = cv;
+                        } else if (find_node(plan, b) >= 0) {
+                            plan->store_value_node = find_node(plan, b);  // computed temp
+                        } else {
+                            broken = true; break;           // writer the graph cannot model
+                        }
+                    } else if (find_node(plan, b) >= 0) {
+                        plan->store_value_node = find_node(plan, b);      // pre-store producer
+                    } else {
+                        plan->store_value_node = ensure_operand(plan, b); // live-in scalar
+                    }
                 }
                 store_bool = cmp_pc >= 0 && cmp_dest == b;   // t[i] = a[i] > b[i]
                 if (plan->store_value_node < 0 && !plan->fill_const) broken = true;
@@ -445,8 +495,9 @@ void vec_analyze_loop(BytecodeChunk* chunk, int entry_pc, int back_edge_pc,
         JitVecNode* n = &plan->nodes[i];
         if (n->is_livein) continue;                 // broadcast, no pool entry
         if (n->op == OP_LOAD_NUM_IMM) {
-            // immediate literal: the value is operands[1] of the producing
-            // instruction, located by this node's destination slot
+            // synthesized fused-guard immediates carry their value already
+            if (n->slot < 0) continue;
+            // immediate literal: the value is operands[1] of the producing instruction
             n->const_value = 0.0;
             for (int pc = entry_pc + 1; pc < back_edge_pc; pc++) {
                 Instruction* inst = &chunk->code[pc];
@@ -528,15 +579,14 @@ void vec_analyze_loop(BytecodeChunk* chunk, int entry_pc, int back_edge_pc,
         }
     } else {
         if (store_pc >= 0) {
-            if (plan->n_nodes == 0) {
-                plan->shape = JIT_VECSHAPE_FILL;             // t[i] = live-in constant
-                if (plan->store_value_node >= 0) return;
+            if (plan->n_nodes == 0 || plan->fill_const) {
+                plan->shape = JIT_VECSHAPE_FILL;             // t[i] = constant fill
+                if (plan->store_value_node >= 0) return;     // live-in needs the node path
             } else {
                 plan->shape = plan->n_srcs == 2 ? JIT_VECSHAPE_ZIP
                              : plan->n_srcs == 1 ? JIT_VECSHAPE_MAP
                                                  : JIT_VECSHAPE_FILL;
-                // the stored value may be any non-cmp node (live-ins can sit
-                // after it in the graph); cmp results are guarded shapes only
+                // the stored value may be any non-cmp node
                 int vn = plan->store_value_node;
                 if (vn < 0) return;
                 if (vn < plan->n_nodes && op_is_cmp(plan->nodes[vn].op)) return;
@@ -563,9 +613,7 @@ void vec_analyze_loop(BytecodeChunk* chunk, int entry_pc, int back_edge_pc,
         for (int k = 0; k < n_srcs; k++)
             if (plan->src_tbls[k] == plan->dst_tbl) dst_is_src = true;
         (void)dst_is_src;
-        // only the truly ambiguous all-same zip needs lane-order reasoning;
-        // dst distinct from srcs or a single overlapping src is safe because
-        // every chunk loads before storing
+        // only the truly ambiguous all-same zip needs lane-order reasoning
     } else {
         plan->dst_tbl = -1;
     }
@@ -619,8 +667,7 @@ void vec_analyze_loop(BytecodeChunk* chunk, int entry_pc, int back_edge_pc,
         plan->acc_slot = acc_slot;
     }
 
-    // profitability: vector chunks pay fused tag checks + loads + arith;
-    // keep the model conservative so no site regresses below the scalar jit
+    // profitability: vector chunks pay fused tag checks + loads + arith
     int n_loads = 0, n_arith = 0;
     for (int i = 0; i < plan->n_nodes; i++) {
         if (plan->nodes[i].is_load) n_loads++;
@@ -634,12 +681,10 @@ void vec_analyze_loop(BytecodeChunk* chunk, int entry_pc, int back_edge_pc,
     if (plan->shape == JIT_VECSHAPE_SEARCH)
         plan->vector_cost += 3;                              // mask + movmsk + branch
 
-    // the back edge itself costs a compare and a jump per iteration; the
-    // walk only accumulates body pcs, so add the loop bookkeeping here
+    // the back edge itself costs a compare and a jump per iteration
     plan->scalar_cost += 2;
 
-    // require the 4-wide model to be strictly cheaper per element before
-    // committing; small trip counts stay on the plain scalar jit loop
+    // require the 4-wide model to be strictly cheaper per element before committing
     int gain4 = plan->scalar_cost * 4 - plan->vector_cost;
     if (gain4 <= 0) return;
     plan->n_min = 32;

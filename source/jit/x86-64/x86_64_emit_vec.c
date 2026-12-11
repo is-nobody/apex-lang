@@ -179,7 +179,9 @@ static void vex_blendvpd(CodeBuf* b, int dst, int s1, int s2, int sel) {
     emit_u8(b, (uint8_t)(((~s1 & 0xF) << 3) | (1 << 2) | 0x01));
     emit_u8(b, 0x4B);
     emit_u8(b, 0xC0 | ((dst & 7) << 3) | (s2 & 7));
-    emit_u8(b, (uint8_t)((((sel >> 3) ^ 1) << 7) | (sel & 7)));  // selector nibble
+    // selector register rides in imm8[7:4] as its plain 4-bit number
+    // (validated against gas: ymm6 -> 0x60, ymm8 -> 0x80, ymm13 -> 0xd0)
+    emit_u8(b, (uint8_t)((sel & 0xF) << 4));
 }
 
 // emits vzeroupper — required before returning to sse/interpreter code
@@ -847,16 +849,18 @@ bool x86_64_emit_vectorized_loop(const X86_64Abi* abi, JITContext* ctx,
         if (descending) reverse_lanes(cb, w, VX_MASK), reverse_lanes(cb, w, v);
         if (avx) {
             vec_load(cb, w, VX_DST_OLD, VG_DST, 0);           // old bits
-            vex_blendvpd(cb, v, v, VX_DST_OLD, VX_MASK);      // masked select
-            vec_store(cb, w, v, VG_DST, 0);
+            // sign(mask)=1 (guard true) must keep the NEW value
+            vex_blendvpd(cb, VX_ACC, VX_DST_OLD, v, VX_MASK); // masked select
+            vec_store(cb, w, VX_ACC, VG_DST, 0);
         } else {
             vec_load(cb, w, VX_DST_OLD, VG_DST, 0);           // old bits
-            // tmp = (mask & new) | (~mask & old)
-            vec_mov(cb, w, VX_TMP, v);                        // tmp = new
-            vec_op(cb, w, 0x54, VX_TMP, VX_MASK);             // tmp &= mask
-            vec_op(cb, w, 0x55, VX_DST_OLD, VX_MASK);         // old = ~mask & old
-            vec_op(cb, w, 0x56, VX_TMP, VX_DST_OLD);          // tmp |= old
-            vec_store(cb, w, VX_TMP, VG_DST, 0);
+            // acc = (new & mask) | (~mask & old)
+            vec_mov(cb, w, VX_ACC, v);                        // acc = new
+            vec_op(cb, w, 0x54, VX_ACC, VX_MASK);             // acc &= mask
+            vec_mov(cb, w, VX_ACC_SCALAR, VX_MASK);           // acc2 = mask
+            vec_op(cb, w, 0x55, VX_ACC_SCALAR, VX_DST_OLD);   // acc2 = ~mask & old
+            vec_op(cb, w, 0x56, VX_ACC, VX_ACC_SCALAR);       // acc |= acc2
+            vec_store(cb, w, VX_ACC, VG_DST, 0);              // store blended
         }
     } else if (plan.shape == JIT_VECSHAPE_COUNT) {
         vec_cmp(cb, w, VX_MASK,
@@ -869,15 +873,15 @@ bool x86_64_emit_vectorized_loop(const X86_64Abi* abi, JITContext* ctx,
         for (int lane = 0; lane < 4; lane++) {
             emit_u8(cb, 0xA9);                                 // test eax, 1<<lane
             emit_u32(cb, 1u << lane);
-            emit_u8(cb, 0x74); emit_u8(cb, 0x03);              // jz +3
+            emit_u8(cb, 0x74); emit_u8(cb, 0x02);              // jz +2 (inc edx is 2 bytes)
             emit_u8(cb, 0xFF); emit_u8(cb, 0xC2);              // inc edx
         }
         // fold edx into the double accumulator: tmp = (double)edx; acc += tmp
         emit_u8(cb, 0x89); emit_u8(cb, 0xD0);                  // mov eax, edx
         emit_u8(cb, 0xF2);
-        x86_rex_r(cb, VX_TMP);
+        x86_rex_r(cb, VX_TMP);                                 // extends the xmm dest
         emit_u8(cb, 0x0F); emit_u8(cb, 0x2A);                  // cvtsi2sd tmp, eax
-        emit_u8(cb, 0xC0 | (VX_TMP & 7));
+        emit_u8(cb, 0xC0 | ((VX_TMP & 7) << 3) | (X86_RAX & 7));  // reg=dst, rm=eax
         vec_op_sd(cb, w, 0x58, VX_ACC, VX_TMP);                // addsd acc, hits
     } else if (plan.shape == JIT_VECSHAPE_REDUCE) {
         // exact integer sum: vector accumulator plus a per-chunk term check

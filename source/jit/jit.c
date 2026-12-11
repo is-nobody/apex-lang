@@ -332,7 +332,8 @@ JITContext* jit_create(BytecodeChunk* chunk) {
     if (jit_trace_enabled()) {
         int native_loops = 0;
         for (int i = 0; i < ctx->loop_count; i++)
-            if (ctx->loops[i].native_fn || ctx->loops[i].native_fn_neg) native_loops++;
+            if (ctx->loops[i].native_fn || ctx->loops[i].native_fn_neg ||
+                ctx->loops[i].native_fn_vec) native_loops++;
         fprintf(stderr, "[jit] ready: %d native function(s), %d native loop(s)\n",
                 ctx->compiled_count - native_loops, native_loops);
     }
@@ -343,7 +344,8 @@ JITContext* jit_create(BytecodeChunk* chunk) {
         if (ctx->pc_to_loop) {
             for (int i = 0; i < chunk->code_count; i++) ctx->pc_to_loop[i] = -1;  // default: not a loop
             for (int i = 0; i < ctx->loop_count; i++) {
-                if (!ctx->loops[i].native_fn && !ctx->loops[i].native_fn_neg) continue;  // skip failed emits
+                if (!ctx->loops[i].native_fn && !ctx->loops[i].native_fn_neg &&
+                    !ctx->loops[i].native_fn_vec) continue;       // skip failed emits
                 ctx->pc_to_loop[ctx->loops[i].entry_pc] = i;     // entry pc -> loop index
                 if (ctx->loops[i].kind == JIT_LOOP_COND_ENTER) {
                     ctx->pc_to_loop[ctx->loops[i].back_edge_pc] = i;
@@ -555,7 +557,8 @@ JitLoopResult jit_try_native_loop(JITContext* ctx, int pc, uint64_t* regs,
     if (li < 0) return JIT_LOOP_NOT_APPLICABLE;                     // pc is not a loop entry
     JitLoopInfo* info = &ctx->loops[li];
     if (!info->native_fn && !info->native_fn_neg &&
-        !info->native_fn_slow && !info->native_fn_slow_neg)
+        !info->native_fn_slow && !info->native_fn_slow_neg &&
+        !info->native_fn_vec)
         return JIT_LOOP_NOT_APPLICABLE;                              // emit failed entirely
     if (info->uses_globals && !ctx->vm) return JIT_LOOP_NOT_APPLICABLE;  // globals need the vm base pointer
 
@@ -785,5 +788,6 @@ bool jit_loop_at(JITContext* ctx, int pc) {
     int li = ctx->pc_to_loop[pc];
     if (li < 0) return false;                                     // pc is not a loop entry
     JitLoopInfo* info = &ctx->loops[li];
-    return info->native_fn != NULL || info->native_fn_neg != NULL; // has native code
+    return info->native_fn != NULL || info->native_fn_neg != NULL ||  // has native code
+           info->native_fn_vec != NULL;                              // simd-only loop counts
 }
