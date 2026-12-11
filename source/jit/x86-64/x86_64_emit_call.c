@@ -107,7 +107,7 @@ static void emit_push_args_from_frame(X86FuncEmitState* st, int first, int count
     else
         x86_pool_load_vm(cb, ctx, arg0);                             // mov arg0,[rip+pool]; mov arg0,[arg0]
     x86_emit_lea_r64_base(cb, arg1, X86_RBP, x86_slot_disp(first));  // arg1 = &frame[first]
-    x86_emit_mov_r64_imm32(cb, arg2, (uint64_t)(int64_t)count);      // arg2 = value count
+    x86_emit_mov_r64_imm_short(cb, arg2, (int64_t)count);      // arg2 = value count
     x86_pool_call_fn(cb, ctx, (uint64_t)(uintptr_t)&jit_push_args_base);  // one call for all args
 }
 
@@ -131,8 +131,8 @@ static void emit_checked_dispatch(CodeBuf* cb, JITContext* ctx,
     else
         x86_pool_load_vm(cb, ctx, arg0);                             // mov arg0,[rip+pool]; mov arg0,[arg0]
     x86_emit_lea_r64_base(cb, arg1, X86_RBP, x86_slot_disp(dest_slot));  // arg1 = &frame[d]
-    x86_emit_mov_r64_imm32(cb, arg2, (uint64_t)(int64_t)func_idx);   // arg2 = func idx
-    x86_emit_mov_r64_imm32(cb, arg3, (uint64_t)(int64_t)argc);       // arg3 = arg count
+    x86_emit_mov_r64_imm_short(cb, arg2, (int64_t)func_idx);   // arg2 = func idx
+    x86_emit_mov_r64_imm_short(cb, arg3, (int64_t)argc);       // arg3 = arg count
     x86_pool_call_fn(cb, ctx, (uint64_t)(uintptr_t)&jit_op_call);    // call [rip+pool]
 }
 
@@ -510,7 +510,7 @@ static void emit_push_frame_args(X86LoopBodyState* st, int first, int count) {
 #endif
     x86_pool_load_vm(cb, st->ctx, arg0);                            // arg0 = vm (pool double load)
     x86_emit_lea_r64_base(cb, arg1, X86_RBP, x86_slot_disp(first)); // arg1 = &frame[first]
-    x86_emit_mov_r64_imm32(cb, arg2, (uint64_t)(int64_t)count);     // arg2 = value count
+    x86_emit_mov_r64_imm_short(cb, arg2, (int64_t)count);     // arg2 = value count
     x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&jit_push_args_base);  // one call for all args
 }
 

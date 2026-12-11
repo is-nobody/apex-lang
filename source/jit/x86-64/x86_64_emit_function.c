@@ -623,8 +623,21 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
     }
 
     if (needs_init) {                                                // unassigned slots read as none
+        // fill frame[arity..nregs) with NONE using 16-byte stores
+        int lo = arity;                                              // first unassigned slot
+        int hi = nregs;                                              // one past the last
         x86_emit_movabs_rax(cb, X86_NONE_BITS);                      // rax = none bit pattern
-        for (int s = arity; s < nregs; s++)                          // args arrive in xmm regs
+        if (hi - lo >= 2) {                                          // pair the leading slots
+            x86_emit_movq_xmm_rax(cb, XMM_SCRATCH);                   // xmm15 = none bits
+            while (hi - lo >= 2) {                                   // two qwords per store
+                // movups [rbp+disp32], xmm15
+                emit_u8(cb, 0x44); emit_u8(cb, 0x0F); emit_u8(cb, 0x11);   // movups m128, xmm15
+                emit_u8(cb, 0x85 | ((XMM_SCRATCH & 7) << 3));       // modrm: xmm15, [rbp+disp32]
+                emit_i32(cb, x86_slot_disp(lo) - 8);                 // base of the pair
+                lo += 2;                                            // pair consumed
+            }
+        }
+        for (int s = lo; s < nregs; s++)                             // odd tail, if any
             x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(s));   // frame[s] = none
     }
 

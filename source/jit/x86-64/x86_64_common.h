@@ -379,6 +379,24 @@ static inline void x86_emit_mov_r64_imm32(CodeBuf* b, int dst, uint64_t v) {
     emit_u32(b, (uint32_t)v);
 }
 
+// mov r64, imm32: shortest form for the value
+static inline void x86_emit_mov_r64_imm_short(CodeBuf* b, int dst, int64_t v) {
+    if (v == 0) {                                             // zero: xor reg, reg (2-3 bytes)
+        uint8_t rex = ((dst >= 8) ? 0x41 : 0);                // rex.b for r8-r15
+        if (rex) emit_u8(b, rex);
+        emit_u8(b, 0x31);                                     // xor r32, r32
+        emit_u8(b, 0xC0 | ((dst & 7) << 3) | (dst & 7));
+        return;
+    }
+    if (v >= 0 && v <= 0x7FFFFFFFLL) {                        // zero-extends: 5-6 bytes
+        if (dst >= 8) emit_u8(b, 0x41);                        // rex.b for r8-r15
+        emit_u8(b, 0xB8 | (dst & 7));                         // mov r32, imm32
+        emit_u32(b, (uint32_t)v);
+        return;
+    }
+    x86_emit_mov_r64_imm32(b, dst, (uint64_t)v);              // negative / large: rex.w form
+}
+
 // emits the shortest sequence that loads (double)imm into xmm<N>
 static inline void x86_emit_load_double_imm(CodeBuf* b, int xmm, int32_t imm) {
     if (imm >= 0 && imm <= 255) {

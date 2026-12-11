@@ -287,7 +287,7 @@ static void func_emit_load_global_inline(X86FuncEmitState* st) {
         x86_cache_flush(st->cache, cb);                              // spill before the call
         emit_load_vm(st, BARG0);                                     // keep the helper, whose
         emit_lea_frame(cb, BARG1, st->d);                            // shape matches exactly
-        x86_emit_mov_r64_imm32(cb, BARG2, (uint64_t)(int64_t)st->a); // arg2 = global idx
+        x86_emit_mov_r64_imm_short(cb, BARG2, (int64_t)st->a); // arg2 = global idx
         emit_call_helper(st, (uint64_t)(uintptr_t)&jit_op_load_global);
         x86_cache_clear(st->cache);
         return;
@@ -309,7 +309,7 @@ static void func_emit_store_global_inline(X86FuncEmitState* st) {
     if (goff > INT32_MAX) {                                          // unreachable index size:
         emit_load_vm(st, BARG0);                                     // keep the helper
         x86_emit_load_r64_rbp(cb, BARG1, x86_slot_disp(st->d));      // arg1 = value
-        x86_emit_mov_r64_imm32(cb, BARG2, (uint64_t)(int64_t)st->a); // arg2 = global idx
+        x86_emit_mov_r64_imm_short(cb, BARG2, (int64_t)st->a); // arg2 = global idx
         x86_cache_flush(st->cache, cb);
         emit_call_helper(st, (uint64_t)(uintptr_t)&jit_op_store_global);
         x86_cache_clear(st->cache);
@@ -347,7 +347,7 @@ static void func_emit_store_global_inline(X86FuncEmitState* st) {
 static void func_emit_new_table_inline(X86FuncEmitState* st) {
     CodeBuf* cb = st->cb;
     x86_cache_flush(st->cache, cb);                                  // spill before the call
-    x86_emit_mov_r64_imm32(cb, BARG0, 8);                            // arg0 = default capacity
+    x86_emit_mov_r64_imm_short(cb, BARG0, 8);                            // arg0 = default capacity
     emit_call_helper(st, (uint64_t)(uintptr_t)&table_create);       // rax = fresh table (ref 1)
     x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(st->d));        // rcx = old dst value
     x86_emit_load_r64_rbp(cb, BARG0, x86_slot_disp(st->d));          // arg0 = old value
@@ -361,6 +361,30 @@ static void func_emit_new_table_inline(X86FuncEmitState* st) {
     int32_t rel = (int32_t)cb->len - (int32_t)(old_skip + 4);        // .skip:
     memcpy(cb->buf + old_skip, &rel, 4);                             // patch skip jump
     x86_cache_clear(st->cache);                                     // table_create clobbered xmm
+    st->did_flush = true;                                           // emit loop must not flush
+}
+
+// basic tier: OP_LOAD_TABLE lowered inline
+static void func_emit_load_table_inline(X86FuncEmitState* st) {
+    CodeBuf* cb = st->cb;
+    BytecodeChunk* chunk = st->ctx->chunk;                           // constant pool owner
+    x86_cache_flush(st->cache, cb);                                  // spill before the call
+    x86_emit_movabs_r64(cb, BARG0, (uint64_t)(uintptr_t)chunk);      // arg0 = chunk
+    x86_emit_movabs_r64(cb, BARG1, (uint64_t)(uintptr_t)             // arg1 = &constants[a]
+        &chunk->constants[st->a]);
+    emit_call_helper(st, (uint64_t)(uintptr_t)&vm_materialize_const_table);  // rax = Table*
+    x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(st->d));        // rcx = old dst value
+    x86_emit_load_r64_rbp(cb, BARG0, x86_slot_disp(st->d));          // arg0 = old (staged first)
+    x86_emit_clear_high16_rax(cb);                                   // rax = raw Table* bits
+    x86_emit_movabs_r64(cb, X86_R9, X86_TABLE_BITS);                 // r9 = table tag bits
+    emit_u8(cb, 0x4C); emit_u8(cb, 0x09); emit_u8(cb, 0xC8);        // or rax, r9 -> boxed table
+    x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(st->d));       // publish BEFORE branching
+    x86_pool_load_const(cb, st->ctx, X86_R11, X86_POOL_QNAN_MASK);   // r11 = tag mask
+    size_t old_skip = func_emit_tagged_branch(st, X86_RCX, 0x85);    // jne skip (old plain)
+    x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&value_decref);  // release old heap object
+    int32_t rel = (int32_t)cb->len - (int32_t)(old_skip + 4);        // .skip:
+    memcpy(cb->buf + old_skip, &rel, 4);                             // patch skip jump
+    x86_cache_clear(st->cache);                                     // materialize clobbered xmm
     st->did_flush = true;                                           // emit loop must not flush
 }
 
@@ -783,7 +807,7 @@ void x86_func_emit_call_checked(X86FuncEmitState* st, int argc) {
     if (argc >= 2) {                                               // batch: one call pushes every arg
         emit_load_vm(st, BARG0);                                   // arg0 = vm, loaded once
         x86_emit_lea_r64_base(cb, BARG1, X86_RBP, x86_slot_disp(st->b));  // arg1 = &frame[b]
-        x86_emit_mov_r64_imm32(cb, BARG2, (uint64_t)(int64_t)argc); // arg2 = arg count
+        x86_emit_mov_r64_imm_short(cb, BARG2, (int64_t)argc); // arg2 = arg count
         emit_call_helper(st, (uint64_t)(uintptr_t)&jit_push_args_base);
     } else if (argc == 1) {                                        // single arg: value push
         emit_load_vm(st, BARG0);                          // arg0 = vm
@@ -792,8 +816,8 @@ void x86_func_emit_call_checked(X86FuncEmitState* st, int argc) {
     }
     emit_load_vm(st, BARG0);                              // arg0 = vm
     emit_lea_frame(cb, BARG1, st->d);                              // arg1 = &frame[d]
-    x86_emit_mov_r64_imm32(cb, BARG2, (uint64_t)(int64_t)st->a);   // arg2 = func idx
-    x86_emit_mov_r64_imm32(cb, BARG3, (uint64_t)(int64_t)argc);    // arg3 = arg count
+    x86_emit_mov_r64_imm_short(cb, BARG2, (int64_t)st->a);   // arg2 = func idx
+    x86_emit_mov_r64_imm_short(cb, BARG3, (int64_t)argc);    // arg3 = arg count
     emit_call_helper(st, (uint64_t)(uintptr_t)&jit_op_call);       // checked dispatch + boxing
     x86_cache_clear(st->cache);                                    // callee clobbered all xmm
     func_emit_running_check(st);                                   // callee errors stop the vm
@@ -830,7 +854,13 @@ static void func_emit_table_get_int_inline(X86FuncEmitState* st) {
     x86_emit_clear_high16_rax(cb);                                   // rax = table pointer
     x86_emit_load_r32_base(cb, X86_RDX, X86_RAX,
                            (int32_t)offsetof(Table, array_count));  // edx = array_count
-    emit_u8(cb, 0x81); emit_u8(cb, 0xFA); emit_i32(cb, st->b - 1);   // cmp edx, idx-1
+    // bounds check: imm8 form when the fixed index fits (3 vs 6 bytes)
+    if (st->b - 1 >= -128 && st->b - 1 <= 127) {
+        emit_u8(cb, 0x83); emit_u8(cb, 0xFA);                        // cmp edx, idx-1 (imm8)
+        emit_u8(cb, (uint8_t)(st->b - 1));
+    } else {
+        emit_u8(cb, 0x81); emit_u8(cb, 0xFA); emit_i32(cb, st->b - 1);   // cmp edx, idx-1
+    }
     emit_u8(cb, 0x0F); emit_u8(cb, 0x86);                            // jbe cold (out of range)
     cold2 = cb->len; emit_i32(cb, 0);
     x86_emit_load_r64_base(cb, X86_RDX, X86_RAX,
@@ -847,7 +877,7 @@ static void func_emit_table_get_int_inline(X86FuncEmitState* st) {
     size_t cold = cb->len;                                           // cold: the full helper
     emit_lea_frame(cb, BARG0, st->d);                                // arg0 = &frame[d]
     x86_emit_load_r64_rbp(cb, BARG1, x86_slot_disp(st->a));          // arg1 = table
-    x86_emit_mov_r64_imm32(cb, BARG2, (uint64_t)(int64_t)st->b);     // arg2 = index
+    x86_emit_mov_r64_imm_short(cb, BARG2, (int64_t)st->b);     // arg2 = index
     emit_call_helper(st, (uint64_t)(uintptr_t)&jit_op_table_get_int);
 
     int32_t rel = (int32_t)cold - (int32_t)(cold1 + 4);              // patch every cold entry
@@ -880,8 +910,14 @@ static void func_emit_table_set_int_inline(X86FuncEmitState* st) {
     x86_emit_clear_high16_rax(cb);                                   // rax = table pointer
     x86_emit_load_r32_base(cb, X86_R8, X86_RAX,
                            (int32_t)offsetof(Table, array_capacity)); // r8d = array_capacity
-    emit_u8(cb, 0x41); emit_u8(cb, 0x81); emit_u8(cb, 0xF8);         // cmp r8d, idx-1
-    emit_i32(cb, st->a - 1);
+    // capacity/index compare: imm8 form when the fixed index fits (3 vs 6 bytes)
+    if (st->a - 1 >= -128 && st->a - 1 <= 127) {
+        emit_u8(cb, 0x41); emit_u8(cb, 0x83); emit_u8(cb, 0xF8);     // cmp r8d, idx-1 (imm8)
+        emit_u8(cb, (uint8_t)(st->a - 1));
+    } else {
+        emit_u8(cb, 0x41); emit_u8(cb, 0x81); emit_u8(cb, 0xF8);     // cmp r8d, idx-1
+        emit_i32(cb, st->a - 1);
+    }
     emit_u8(cb, 0x0F); emit_u8(cb, 0x86);                            // jbe cold (needs growth)
     cold2 = cb->len; emit_i32(cb, 0);
     x86_emit_load_r64_base(cb, X86_RDX, X86_RAX,
@@ -890,21 +926,26 @@ static void func_emit_table_set_int_inline(X86FuncEmitState* st) {
     x86_emit_load_r64_rbp(cb, X86_R10, x86_slot_disp(st->b));       // r10 = new value (volatile
                                                                      // on both abis, unlike rsi)
     x86_pool_load_const(cb, st->ctx, X86_R11, X86_POOL_QNAN_MASK);   // r11 = tag mask
-    emit_u8(cb, 0x49); emit_u8(cb, 0x89); emit_u8(cb, 0xC9);         // mov r9, rcx
-    emit_u8(cb, 0x4D); emit_u8(cb, 0x21); emit_u8(cb, 0xD9);         // and r9, r11
-    x86_emit_cmp_r64(cb, X86_R9, X86_R11);                            // old value tagged?
-    emit_u8(cb, 0x0F); emit_u8(cb, 0x84);                             // je cold (must decref)
+    // the old-value tag test runs in place on rcx
+    x86_emit_and_r64(cb, X86_RCX, X86_R11);                          // rcx &= mask
+    x86_emit_cmp_r64(cb, X86_RCX, X86_R11);                          // old value tagged?
+    emit_u8(cb, 0x0F); emit_u8(cb, 0x84);                            // je cold (must decref)
     cold3 = cb->len; emit_i32(cb, 0);
     emit_u8(cb, 0x4D); emit_u8(cb, 0x89); emit_u8(cb, 0xD1);         // mov r9, r10
     emit_u8(cb, 0x4D); emit_u8(cb, 0x21); emit_u8(cb, 0xD9);         // and r9, r11
     x86_emit_cmp_r64(cb, X86_R9, X86_R11);                            // new value tagged?
-    emit_u8(cb, 0x0F); emit_u8(cb, 0x84);                             // je cold (must incref)
+    emit_u8(cb, 0x0F); emit_u8(cb, 0x84);                            // je cold (must incref)
     cold4 = cb->len; emit_i32(cb, 0);
     x86_emit_store_r64_base(cb, X86_RDX, X86_R10, (int32_t)disp);    // t[idx] = new value
     x86_emit_load_r32_base(cb, X86_R9, X86_RAX,
                            (int32_t)offsetof(Table, array_count));  // r9d = array_count
-    emit_u8(cb, 0x41); emit_u8(cb, 0x81); emit_u8(cb, 0xF9);         // cmp r9d, idx
-    emit_i32(cb, st->a);
+    if (st->a >= -128 && st->a <= 127) {
+        emit_u8(cb, 0x41); emit_u8(cb, 0x83); emit_u8(cb, 0xF9);     // cmp r9d, idx (imm8)
+        emit_u8(cb, (uint8_t)st->a);
+    } else {
+        emit_u8(cb, 0x41); emit_u8(cb, 0x81); emit_u8(cb, 0xF9);     // cmp r9d, idx
+        emit_i32(cb, st->a);
+    }
     emit_u8(cb, 0x0F); emit_u8(cb, 0x8D);                            // jge skip_count
     size_t skip_count = cb->len; emit_i32(cb, 0);
     emit_u8(cb, 0xC7); emit_u8(cb, 0x88);                            // mov dword [rax+off], idx
@@ -918,7 +959,7 @@ static void func_emit_table_set_int_inline(X86FuncEmitState* st) {
     size_t cold = cb->len;                                           // cold: the full helper
     emit_load_vm(st, BARG0);                                         // arg0 = vm
     x86_emit_load_r64_rbp(cb, BARG1, x86_slot_disp(st->d));          // arg1 = table
-    x86_emit_mov_r64_imm32(cb, BARG2, (uint64_t)(int64_t)st->a);     // arg2 = index
+    x86_emit_mov_r64_imm_short(cb, BARG2, (int64_t)st->a);     // arg2 = index
     x86_emit_load_r64_rbp(cb, BARG3, x86_slot_disp(st->b));           // arg3 = value
     emit_call_helper(st, (uint64_t)(uintptr_t)&jit_op_table_set_int);
     func_emit_running_check(st);                                     // error path stops the vm
@@ -1192,12 +1233,7 @@ void x86_func_emit_basic(X86FuncEmitState* st) {
             break;
         }
         case OP_LOAD_TABLE: {                                       // table literal
-            x86_cache_flush(st->cache, cb);
-            emit_load_vm(st, BARG0);                      // arg0 = vm
-            emit_lea_frame(cb, BARG1, st->d);                      // arg1 = &frame[d]
-            x86_emit_mov_r64_imm32(cb, BARG2, (uint64_t)(int64_t)st->a);  // arg2 = const idx
-            emit_call_helper(st, (uint64_t)(uintptr_t)&jit_op_load_table);
-            x86_cache_clear(st->cache);
+            func_emit_load_table_inline(st);                     // native: materialize + release
             break;
         }
         case OP_TABLE_GET: {                                        // generic keyed read
@@ -1212,7 +1248,7 @@ void x86_func_emit_basic(X86FuncEmitState* st) {
             else {
                 emit_lea_frame(cb, BARG0, st->d);                   // arg0 = &frame[d]
                 x86_emit_load_r64_rbp(cb, BARG1, x86_slot_disp(st->a)); // arg1 = table
-                x86_emit_mov_r64_imm32(cb, BARG2, (uint64_t)(int64_t)st->b);  // arg2 = index
+                x86_emit_mov_r64_imm_short(cb, BARG2, (int64_t)st->b);  // arg2 = index
                 emit_call_helper(st, (uint64_t)(uintptr_t)&jit_op_table_get_int);
             }
             x86_cache_clear(st->cache);
@@ -1260,7 +1296,7 @@ void x86_func_emit_basic(X86FuncEmitState* st) {
             } else {
                 emit_load_vm(st, BARG0);                     // arg0 = vm
                 x86_emit_load_r64_rbp(cb2, BARG1, x86_slot_disp(st->d)); // arg1 = table
-                x86_emit_mov_r64_imm32(cb2, BARG2, (uint64_t)(int64_t)st->a);  // arg2 = index
+                x86_emit_mov_r64_imm_short(cb2, BARG2, (int64_t)st->a);  // arg2 = index
                 x86_emit_load_r64_rbp(cb2, BARG3, x86_slot_disp(st->b)); // arg3 = value
                 emit_call_helper(st, (uint64_t)(uintptr_t)&jit_op_table_set_int);
                 func_emit_running_check(st);                           // error path stops the vm
@@ -1359,7 +1395,7 @@ void x86_func_emit_basic(X86FuncEmitState* st) {
             x86_cache_flush(st->cache, cb);
             emit_load_vm(st, BARG0);                      // arg0 = vm
             emit_lea_frame(cb, BARG1, st->d);                      // arg1 = &frame[d]
-            x86_emit_mov_r64_imm32(cb, BARG2, (uint64_t)(int64_t)st->a);  // arg2 = func idx
+            x86_emit_mov_r64_imm_short(cb, BARG2, (int64_t)st->a);  // arg2 = func idx
             x86_emit_mov_r64_imm32(cb, BARG3, (uint64_t)(int64_t)st->b);  // arg3 = arg count
             emit_call_helper(st, (uint64_t)(uintptr_t)&jit_op_call);
             x86_cache_clear(st->cache);
@@ -1370,7 +1406,7 @@ void x86_func_emit_basic(X86FuncEmitState* st) {
             x86_cache_flush(st->cache, cb);
             emit_load_vm(st, BARG0);                      // arg0 = vm
             emit_lea_frame(cb, BARG1, st->d);                      // arg1 = &frame[d]
-            x86_emit_mov_r64_imm32(cb, BARG2, (uint64_t)(int64_t)st->a);  // arg2 = func idx
+            x86_emit_mov_r64_imm_short(cb, BARG2, (int64_t)st->a);  // arg2 = func idx
             x86_emit_mov_r64_imm32(cb, BARG3, (uint64_t)(int64_t)st->b);  // arg3 = arg count
             emit_call_helper(st, (uint64_t)(uintptr_t)&jit_op_async_call);
             x86_cache_clear(st->cache);
@@ -1440,7 +1476,7 @@ static void loop_emit_new_table_inline(X86LoopBodyState* st) {
     CodeBuf* cb = st->cb;
     x86_cache_flush(st->cache, cb);                                  // spill before the call
     x86_emit_store_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));  // save frame_reg
-    x86_emit_mov_r64_imm32(cb, BARG0, 8);                            // arg0 = default capacity
+    x86_emit_mov_r64_imm_short(cb, BARG0, 8);                            // arg0 = default capacity
     x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&table_create);  // rax = fresh table (ref 1)
     x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(st->d));         // rcx = old dst value
     x86_emit_load_r64_rbp(cb, BARG0, x86_slot_disp(st->d));          // arg0 = old (staged first)
@@ -1708,7 +1744,7 @@ void x86_loop_emit_basic(X86LoopBodyState* st) {
             loop_helper_prologue(st);
             x86_pool_load_vm(cb, st->ctx, BARG0);                      // arg0 = vm
             emit_lea_frame(cb, BARG1, st->d);                      // arg1 = &frame[d]
-            x86_emit_mov_r64_imm32(cb, BARG2, (uint64_t)(int64_t)st->a);  // arg2 = const idx
+            x86_emit_mov_r64_imm_short(cb, BARG2, (int64_t)st->a);  // arg2 = const idx
             x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&jit_op_load_table);
             loop_helper_epilogue(st, false);
             break;
@@ -1746,7 +1782,7 @@ void x86_loop_emit_basic(X86LoopBodyState* st) {
                 loop_helper_prologue(st);
                 x86_pool_load_vm(cb, st->ctx, BARG0);              // arg0 = vm
                 emit_lea_frame(cb, BARG1, st->d);                  // arg1 = &frame[d]
-                x86_emit_mov_r64_imm32(cb, BARG2, (uint64_t)(int64_t)st->a);  // arg2 = idx
+                x86_emit_mov_r64_imm_short(cb, BARG2, (int64_t)st->a);  // arg2 = idx
                 x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&jit_op_load_global);
                 loop_helper_epilogue(st, false);
             } else {
@@ -1759,7 +1795,7 @@ void x86_loop_emit_basic(X86LoopBodyState* st) {
                 loop_helper_prologue(st);
                 x86_pool_load_vm(cb, st->ctx, BARG0);              // arg0 = vm
                 x86_emit_load_r64_rbp(cb, BARG1, x86_slot_disp(st->d)); // arg1 = value
-                x86_emit_mov_r64_imm32(cb, BARG2, (uint64_t)(int64_t)st->a);  // arg2 = idx
+                x86_emit_mov_r64_imm_short(cb, BARG2, (int64_t)st->a);  // arg2 = idx
                 x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&jit_op_store_global);
                 loop_helper_epilogue(st, false);
             } else {
@@ -1771,7 +1807,7 @@ void x86_loop_emit_basic(X86LoopBodyState* st) {
             loop_helper_prologue(st);
             x86_pool_load_vm(cb, st->ctx, BARG0);                      // arg0 = vm
             emit_lea_frame(cb, BARG1, st->d);                      // arg1 = &frame[d]
-            x86_emit_mov_r64_imm32(cb, BARG2, (uint64_t)(int64_t)st->a);  // arg2 = func idx
+            x86_emit_mov_r64_imm_short(cb, BARG2, (int64_t)st->a);  // arg2 = func idx
             x86_emit_mov_r64_imm32(cb, BARG3, (uint64_t)(int64_t)st->b);  // arg3 = arg count
             x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&jit_op_call);
             loop_helper_epilogue(st, true);                        // callee errors bail out
@@ -1781,7 +1817,7 @@ void x86_loop_emit_basic(X86LoopBodyState* st) {
             loop_helper_prologue(st);
             x86_pool_load_vm(cb, st->ctx, BARG0);                      // arg0 = vm
             emit_lea_frame(cb, BARG1, st->d);                      // arg1 = &frame[d]
-            x86_emit_mov_r64_imm32(cb, BARG2, (uint64_t)(int64_t)st->a);  // arg2 = func idx
+            x86_emit_mov_r64_imm_short(cb, BARG2, (int64_t)st->a);  // arg2 = func idx
             x86_emit_mov_r64_imm32(cb, BARG3, (uint64_t)(int64_t)st->b);  // arg3 = arg count
             x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&jit_op_async_call);
             loop_helper_epilogue(st, false);
