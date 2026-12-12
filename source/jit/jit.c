@@ -727,6 +727,10 @@ JitLoopResult jit_try_native_loop(JITContext* ctx, int pc, uint64_t* regs,
                 Value vs = regs[info->for_step_reg];                // step value
                 double step = AS_NUMBER(vs);
                 if (step <= 0) return JIT_LOOP_NOT_APPLICABLE;      // array keys grow upward only
+                // the counter-keyed fast paths truncate the live counter per access (cvttssd2si)
+                if (step > 2147483647.0 ||
+                    step != (double)(long long)step)
+                    return JIT_LOOP_NOT_APPLICABLE;
                 double start = AS_NUMBER(vv);
                 double end   = AS_NUMBER(ve);
                 if (start != (double)(long long)start) return JIT_LOOP_NOT_APPLICABLE;

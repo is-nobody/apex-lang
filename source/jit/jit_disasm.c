@@ -82,10 +82,7 @@ static const char* group1_name(int reg) {
     }
 }
 
-// decodes modrm + optional sib + disp; regnames is the register table used
-// for the register-mode r/m operand, memory operands always use R64.
-// writes the formatted r/m into rm_out, the reg field into *reg_field.
-// returns 1 on success, 0 on truncation.
+// decodes modrm + optional sib + disp
 static int decode_modrm(D* d, const char* const* regnames,
                         char* rm_out, size_t rmsz, int* reg_field)
 {
@@ -391,7 +388,7 @@ void jit_disasm_dump(const char* label, const uint8_t* code, size_t len)
             hp += (size_t)snprintf(hex + hp, sizeof(hex) - hp, "%02x ", code[off + i]);
         for (int i = shown; i < 8; i++)                      // pad short instructions
             hp += (size_t)snprintf(hex + hp, sizeof(hex) - hp, "   ");
-        fprintf(stderr, "  %04zx: %-24s %s\n", off, hex, mnem);
+        fprintf(stderr, "  %04zx: %-24s %s   ; @%p\n", off, hex, mnem, (void*)(code + off));
         off += (size_t)n;                                    // advance by decoded length
     }
 }

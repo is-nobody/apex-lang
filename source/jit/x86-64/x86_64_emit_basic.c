@@ -61,6 +61,8 @@ static void func_emit_running_check(X86FuncEmitState* st) {
 // loop tier: records a bail-out to the loop's exit stub
 static void loop_emit_running_check(X86LoopBodyState* st) {
     CodeBuf* cb = st->cb;
+    if (st->save_slot < 0)                                           // helper path needs a slot
+        JIT_FATAL("no save slot for running check (pc=%d)", st->pc);  // scan/emitter mismatch
     x86_emit_store_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));  // save frame_reg
     x86_pool_load_vm(cb, st->ctx, X86_RAX);                         // rax = ctx->vm (pool double load)
     emit_u8(cb, 0x80); emit_u8(cb, 0xB8);                           // cmp byte [rax+disp32], ib
@@ -255,9 +257,11 @@ static void func_emit_owned_store_body(X86FuncEmitState* st, int v_reg) {
     int32_t rel = (int32_t)cb->len - (int32_t)(old_skip + 4);        // paths; old is already
     memcpy(cb->buf + old_skip, &rel, 4);                             // staged in the arg reg
 
-    x86_emit_load_r64_rbp(cb, BARG0, x86_slot_disp(st->d));         // arg0 = new value (single load)
-    x86_emit_mov_r64_r64(cb, v_reg, BARG0);                          // v_reg = copy for the test
-    size_t new_skip = func_emit_tagged_branch(st, v_reg, 0x85);      // jne done (new plain)
+    x86_emit_load_r64_rbp(cb, BARG0, x86_slot_disp(st->d));         // arg0 = new value (reloaded:
+    x86_emit_mov_r64_r64(cb, v_reg, BARG0);                          // the decref call above may
+    size_t new_skip = func_emit_tagged_branch(st, v_reg, 0x85);      // jne done (new plain). have
+                                                                     // clobbered every caller-saved
+                                                                     // register, v_reg included)
     x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&jit_incref_value);  // pair masked v)
 
     rel = (int32_t)cb->len - (int32_t)(new_skip + 4);                // .done:
@@ -861,7 +865,8 @@ static size_t emit_tagged_test_r11(X86FuncEmitState* st, int reg,
                                    bool from_memory, int32_t disp, uint8_t jcc) {
     CodeBuf* cb = st->cb;
     if (from_memory) x86_emit_load_r64_rbp(cb, reg, disp);           // reg = frame[disp]
-    else             x86_emit_mov_r64_r64(cb, reg, X86_RAX);          // reg = rax
+    else if (reg != X86_RAX)                                        // bits already sit in rax:
+        x86_emit_mov_r64_r64(cb, reg, X86_RAX);                      // copy only to another reg
     int m = x86_func_mask_reg(st);                                  // rbx live, or r11 loaded
     x86_emit_and_r64(cb, reg, m);                                    // reg &= mask
     x86_emit_cmp_r64(cb, reg, m);                                    // (v & qnan) == qnan?
@@ -1452,6 +1457,8 @@ void x86_func_emit_basic(X86FuncEmitState* st) {
 // loop tier: shared prologue for helper calls inside a native loop body
 static void loop_helper_prologue(X86LoopBodyState* st) {
     CodeBuf* cb = st->cb;
+    if (st->save_slot < 0)                                           // the spill target must be
+        JIT_FATAL("no save slot for loop helper (pc=%d)", st->pc);   // reserved by the driver scan
     x86_cache_flush(st->cache, cb);                                // spill dirty slots
     x86_emit_store_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));  // save frame_reg
 }
@@ -1480,6 +1487,8 @@ static size_t loop_emit_tagged_branch(CodeBuf* cb, JITContext* ctx, int reg,
 // loop tier: OP_MOVE lowered inline. mirrors jit_op_move exactly
 static void loop_emit_move_inline(X86LoopBodyState* st) {
     CodeBuf* cb = st->cb;
+    if (st->save_slot < 0)                                           // refcount tail needs the slot
+        JIT_FATAL("no save slot for MOVE (pc=%d)", st->pc);
     if (st->d == st->a) return;                                      // self-move: no-op
     x86_cache_flush(st->cache, cb);                                  // operands read memory
     x86_emit_store_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));  // save frame_reg
@@ -1505,6 +1514,8 @@ static void loop_emit_move_inline(X86LoopBodyState* st) {
 // loop tier: OP_NEW_TABLE lowered inline
 static void loop_emit_new_table_inline(X86LoopBodyState* st) {
     CodeBuf* cb = st->cb;
+    if (st->save_slot < 0)                                           // helper tail needs the slot
+        JIT_FATAL("no save slot for NEW_TABLE (pc=%d)", st->pc);
     x86_cache_flush(st->cache, cb);                                  // spill before the call
     x86_emit_store_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));  // save frame_reg
     x86_emit_mov_r64_imm_short(cb, BARG0, 8);                            // arg0 = default capacity
@@ -1526,6 +1537,8 @@ static void loop_emit_new_table_inline(X86LoopBodyState* st) {
 // loop tier: OP_LOAD_GLOBAL / OP_STORE_GLOBAL lowered inline
 static void loop_emit_load_global_inline(X86LoopBodyState* st) {
     CodeBuf* cb = st->cb;
+    if (st->save_slot < 0)                                           // refcount tail needs the slot
+        JIT_FATAL("no save slot for LOAD_GLOBAL (pc=%d)", st->pc);
     int64_t goff = (int64_t)st->a * 8;                               // byte offset of the global
     x86_cache_flush(st->cache, cb);                                  // publish dirty slots FIRST
     x86_emit_store_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));  // save frame_reg
@@ -1550,6 +1563,8 @@ static void loop_emit_load_global_inline(X86LoopBodyState* st) {
 
 static void loop_emit_store_global_inline(X86LoopBodyState* st) {
     CodeBuf* cb = st->cb;
+    if (st->save_slot < 0)                                           // refcount tail needs the slot
+        JIT_FATAL("no save slot for STORE_GLOBAL (pc=%d)", st->pc);
     int64_t goff = (int64_t)st->a * 8;                               // byte offset of the global
     x86_cache_flush(st->cache, cb);                                  // publish stale dirty slots
     x86_emit_store_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));  // save frame_reg
@@ -1575,6 +1590,8 @@ static void loop_emit_store_global_inline(X86LoopBodyState* st) {
 // loop tier: OP_CONCAT string+string fast paths lowered inline
 static void loop_emit_concat_inline(X86LoopBodyState* st) {
     CodeBuf* cb = st->cb;
+    if (st->save_slot < 0)                                           // helper tail needs the slot
+        JIT_FATAL("no save slot for CONCAT (pc=%d)", st->pc);
     x86_cache_flush(st->cache, cb);                                  // operands read memory
     x86_emit_store_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));  // save frame_reg
     x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(st->a));         // rcx = left bits

@@ -760,9 +760,14 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
         x86_pool_load_const(cb, ctx, const_regs[i], const_pool[i]);   // live across all calls
 
     if (needs_init) {                                                // unassigned slots read as none
-        // fill frame[arity..nregs) with NONE using 16-byte stores
+        // fill the walk-reachable frame slots with NONE using 16-byte stores
         int lo = arity;                                              // first unassigned slot
         int hi = nregs;                                              // one past the last
+        if (basic_mode && nonref_masks) {
+            int wh = walk_ref_mask ? 63 - __builtin_clzll(walk_ref_mask) : -1;
+            if (wh + 1 < hi) hi = wh + 1;                            // above the walk: dead
+        }
+        if (lo < hi) {
         x86_pool_load_const(cb, ctx, X86_RAX, X86_POOL_NONE_BITS);   // rax = none bits [rip+pool]
         if (hi - lo >= 2) {                                          // pair the leading slots
             x86_emit_movq_xmm_rax(cb, XMM_SCRATCH);                   // xmm15 = none bits
@@ -774,8 +779,9 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
                 lo += 2;                                            // pair consumed
             }
         }
-        for (int s = lo; s < nregs; s++)                             // odd tail, if any
+        for (int s = lo; s < hi; s++)                                // odd tail, if any
             x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(s));   // frame[s] = none
+        }
     }
 
     if (vm_slot >= 0) {                                              // hoist the vm pointer once

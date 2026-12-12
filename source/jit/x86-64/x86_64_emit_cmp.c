@@ -116,6 +116,8 @@ void x86_func_emit_cmp(X86FuncEmitState* st) {
 static void loop_emit_cmp_base(X86LoopBodyState* st) {
     CodeBuf* cb = st->cb;                                            // destination code buffer
     XmmCache* cache = st->cache;                                     // live register cache
+    if (st->save_slot < 0)                                           // helper path needs a slot
+        JIT_FATAL("no save slot for CMP helper (pc=%d)", st->pc);   // scan/emitter mismatch
 
     // ordering comparisons on raw bits: ucomisd + swapped-operand setcc
     if (st->op == OP_CMP_LT || st->op == OP_CMP_GT ||

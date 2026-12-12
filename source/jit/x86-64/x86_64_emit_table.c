@@ -128,6 +128,29 @@ static void loop_table_set_key_str(X86LoopBodyState* st) {
     x86_cache_clear(st->cache);                                      // callee clobbered all xmm
 }
 
+// generic helper tail for OP_TABLE_GET
+static void loop_table_get_helper(X86LoopBodyState* st, int table_reg, int key_reg) {
+    CodeBuf* cb = st->cb;
+    XmmCache* cache = st->cache;
+    if (st->save_slot < 0)                                           // helper needs a spill slot
+        JIT_FATAL("no save slot for TABLE_GET (pc=%d)", st->pc);
+    x86_cache_flush(cache, cb);                                      // spill dirty slots
+    x86_emit_store_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));  // save frame_reg
+#if defined(_WIN32) || defined(_WIN64)
+    x86_emit_lea_r64_base(cb, X86_RCX, X86_RBP, x86_slot_disp(st->d));  // rcx = &frame[d]
+    x86_emit_load_r64_rbp(cb, X86_RDX, x86_slot_disp(table_reg)); // rdx = table value
+    x86_emit_load_r64_rbp(cb, X86_R8, x86_slot_disp(key_reg));   // r8 = key value
+#else
+    x86_emit_lea_r64_base(cb, X86_RDI, X86_RBP, x86_slot_disp(st->d));  // rdi = &frame[d]
+    x86_emit_load_r64_rbp(cb, X86_RSI, x86_slot_disp(table_reg)); // rsi = table value
+    x86_emit_load_r64_rbp(cb, X86_RDX, x86_slot_disp(key_reg));  // rdx = key value
+#endif
+    x86_emit_movabs_rax(cb, (uint64_t)(uintptr_t)&jit_table_get_view);
+    emit_u8(cb, 0xFF); emit_u8(cb, 0xD0);                        // call rax
+    x86_emit_load_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));  // restore frame_reg
+    x86_cache_clear(cache);                                      // callee clobbered all xmm
+}
+
 // OP_TABLE_GET / OP_TABLE_GET_NUM
 static void loop_table_get(X86LoopBodyState* st) {
     CodeBuf* cb = st->cb;                                            // destination code buffer
@@ -148,28 +171,34 @@ static void loop_table_get(X86LoopBodyState* st) {
             }
     }
     if (cg >= 0) {                                                   // cached-table fast path
-        if (key_reg == info->for_var_reg && info->for_var_gpr >= 0) {
+        if (key_reg == info->for_var_reg && info->for_var_gpr >= 0 &&
+            !info->for_var_body_written) {                           // body writes diverge from the gpr
             int xd = x86_cache_dest_reg(cache, cb, st->d, -1, -1);   // use gpr counter directly
             if (xd < 0) JIT_FATAL("cache full: TABLE_GET(gpr-key) d=%d (pc=%d)", st->d, st->pc);
             x86_emit_movsd_load_idx8_bx(cb, xd, cg, info->for_var_gpr);
             x86_cache_put(cache, xd, st->d);
             return;
         }
-        int xk = cache->slot_reg[key_reg];                           // key already in cache?
-        if (xk < 0) {
-            xk = x86_cache_load(cache, cb, key_reg);                 // load key from frame
-            if (xk < 0) JIT_FATAL("cache full: TABLE_GET(cached) key=%d (pc=%d)", key_reg, st->pc);
+        if (key_reg == info->for_var_reg &&
+            !info->for_var_body_written) {                         // counter-keyed read: the
+            int xk = cache->slot_reg[key_reg];                      // loop entry guard proved
+            if (xk < 0) {                                            // 1 <= counter <= array_count
+                xk = x86_cache_load(cache, cb, key_reg);
+                if (xk < 0) JIT_FATAL("cache full: TABLE_GET(cached) key=%d (pc=%d)", key_reg, st->pc);
+            }
+            x86_emit_cvttsd2si_eax(cb, xk);                          // eax = (int)key
+            x86_emit_dec_eax(cb);                                  // 1-based -> 0-based
+            int xd = x86_cache_dest_reg(cache, cb, st->d, xk, -1);   // prefer d's home
+            if (xd < 0) JIT_FATAL("cache full: TABLE_GET(cached) d=%d (pc=%d)", st->d, st->pc);
+            x86_emit_movsd_load_idx8_bx(cb, xd, cg, X86_RAX);        // xd = array_part[rax]
+            x86_cache_put(cache, xd, st->d);
+            return;
         }
-        x86_emit_cvttsd2si_eax(cb, xk);                              // eax = (int)key
-        x86_emit_dec_eax(cb);                                        // 1-based -> 0-based
-        int xd = x86_cache_dest_reg(cache, cb, st->d, xk, -1);       // prefer d's home
-        if (xd < 0) JIT_FATAL("cache full: TABLE_GET(cached) d=%d (pc=%d)", st->d, st->pc);
-        x86_emit_movsd_load_idx8_bx(cb, xd, cg, X86_RAX);            // xd = array_part[rax]
-        x86_cache_put(cache, xd, st->d);
-        return;
     }
 
-    if (key_reg == info->for_var_reg && table_reg == info->table.slot) {  // counter-key + primary table
+    // counter fast path is only sound when the primary table is loop-invariant
+    if (key_reg == info->for_var_reg && table_reg == info->table.slot &&
+        !info->table.volatile_slot && !info->for_var_body_written) {  // counter-key + primary table
         if (info->for_var_gpr >= 0) {                                // counter lives in gpr, already 0-based
             int xd = x86_cache_dest_reg(cache, cb, st->d, -1, -1);
             if (xd < 0) JIT_FATAL("cache full: TABLE_GET(gpr) d=%d (pc=%d)", st->d, st->pc);
@@ -197,37 +226,74 @@ static void loop_table_get(X86LoopBodyState* st) {
         if (xk < 0) JIT_FATAL("cache full: TABLE_GET key=%d (pc=%d)", key_reg, st->pc);
     }
     if (!st->is_pure) {                                              // slow variant: keys may be
-        x86_cache_flush(cache, cb);                                  // tagged; use the generic helper
-        if (st->save_slot < 0)
-            JIT_FATAL("no save slot for TABLE_GET (pc=%d)", st->pc);
-        x86_emit_store_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));  // save frame_reg
-#if defined(_WIN32) || defined(_WIN64)
-        x86_emit_lea_r64_base(cb, X86_RCX, X86_RBP, x86_slot_disp(st->d));  // rcx = &frame[d]
-        x86_emit_load_r64_rbp(cb, X86_RDX, x86_slot_disp(table_reg)); // rdx = table value
-        x86_emit_load_r64_rbp(cb, X86_R8, x86_slot_disp(key_reg));   // r8 = key value
-#else
-        x86_emit_lea_r64_base(cb, X86_RDI, X86_RBP, x86_slot_disp(st->d));  // rdi = &frame[d]
-        x86_emit_load_r64_rbp(cb, X86_RSI, x86_slot_disp(table_reg)); // rsi = table value
-        x86_emit_load_r64_rbp(cb, X86_RDX, x86_slot_disp(key_reg));  // rdx = key value
-#endif
-        x86_emit_movabs_rax(cb, (uint64_t)(uintptr_t)&jit_table_get_view);
-        emit_u8(cb, 0xFF); emit_u8(cb, 0xD0);                        // call rax
-        x86_emit_load_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));  // restore frame_reg
-        x86_cache_clear(cache);                                      // callee clobbered all xmm
+        loop_table_get_helper(st, table_reg, key_reg);               // tagged; use the generic helper
         return;                                                      // frame[d] holds the view
     }
-    int xt = cache->slot_reg[table_reg];                             // table still in an xmm?
-    if (xt >= 0) x86_emit_movq_rax_xmm(cb, xt);                      // rax = table bits
-    else         x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(table_reg));
-    x86_emit_clear_high16_rax(cb);                                   // strip nan-box tag
-    x86_emit_load_r64_base(cb, X86_RAX, X86_RAX,
-                            (int32_t)offsetof(Table, array_part));   // rax = array_part
-    x86_emit_cvttsd2si_edx(cb, xk);                                  // edx = (int)key
-    x86_emit_dec_edx(cb);                                            // 1-based -> 0-based
-    int xd = x86_cache_dest_reg(cache, cb, st->d, xk, -1);           // prefer d's home
+    // computed key: the interpreter serves an array read only for an exact 1-based integer
+    int xd = x86_cache_dest_reg(cache, cb, st->d, -1, -1);            // dest home (may evict)
     if (xd < 0) JIT_FATAL("cache full: TABLE_GET d=%d (pc=%d)", st->d, st->pc);
-    x86_emit_movsd_load_idx8(cb, xd, X86_RAX, X86_RDX);              // xd = array_part[rdx]
-    x86_cache_put(cache, xd, st->d);
+    int xk_src = cache->slot_reg[key_reg];                           // key cached in an xmm?
+    int xk2 = (xk_src >= 0 && xk_src != xd) ? xk_src                  // guard never writes it:
+               : x86_cache_alloc_excl(cache, cb, xd, -1);            // use the home directly
+    int xg = x86_cache_alloc_excl(cache, cb, xd, xk2);               // round-trip scratch
+    if (xk2 < 0 || xg < 0)
+        JIT_FATAL("cache full: TABLE_GET scratch (pc=%d)", st->pc);
+    if (xk_src < 0)
+        x86_emit_movsd_load(cb, xk2, x86_slot_disp(key_reg));        // key from frame
+    bool pinned = (table_reg == info->table.slot && !info->table.volatile_slot);
+    if (pinned) {
+        x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(table_reg)); // rax = table bits (count)
+        x86_emit_clear_high16_rax(cb);                                // strip nan-box tag
+    } else {
+        int xtb = cache->slot_reg[table_reg];                        // table bits cached?
+        if (xtb >= 0 && xtb != xk2)
+            x86_emit_movq_rax_xmm(cb, xtb);                           // rax = table bits from reg
+        else
+            x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(table_reg)); // rax = table bits
+        x86_emit_clear_high16_rax(cb);                                // strip nan-box tag
+        x86_emit_load_r64_base(cb, X86_RDX, X86_RAX,
+                                (int32_t)offsetof(Table, array_part)); // rdx = array_part
+    }
+    int ap_reg = pinned ? X86_RBX : X86_RDX;                         // array_part register
+
+    x86_emit_cvttsd2si_ecx(cb, xk2);                                 // ecx = (int)key
+    // cvtsi2sd xmm(xg), rcx — round-trip for the integrality test
+    emit_u8(cb, 0xF2);
+    emit_u8(cb, (xg >= 8) ? 0x4C : 0x48);                            // rex.w (+rex.r for xmm8-15)
+    emit_u8(cb, 0x0F); emit_u8(cb, 0x2A);
+    emit_u8(cb, 0xC0 | ((xg & 7) << 3) | (X86_RCX & 7));
+    x86_emit_ucomisd_rr(cb, xk2, xg);                                // key vs (double)(int)key
+    size_t miss_nan = emit_jcc32_placeholder(cb, 0x8A);              // jp: unordered (NaN key)
+    size_t miss_frac = emit_jcc32_placeholder(cb, 0x85);            // jne: fractional / huge
+    emit_u8(cb, 0xFF); emit_u8(cb, 0xC9);                            // dec ecx (1-based -> 0-based)
+    emit_u8(cb, 0x3B);                                               // cmp ecx, [rax+disp32]
+    emit_u8(cb, 0x88);                                               // modrm: ecx vs [rax+disp32]
+    emit_i32(cb, (int32_t)offsetof(Table, array_count));            // array_count
+    size_t miss_oob = emit_jcc32_placeholder(cb, 0x83);              // jae: 0-based >= count
+
+    x86_emit_movsd_load_idx8(cb, xd, ap_reg, X86_RCX);              // xd = array_part[rcx]
+    size_t done_jmp = emit_jmp32_placeholder(cb);                    // jmp .done
+
+    size_t miss_at = cb->len;                                        // .miss: spill, helper, rebuild
+    XmmCache miss_model = *cache;                                    // snapshot of the join state
+    for (int i = 0; i < XMM_CACHE_REGS; i++) {                       // spill dirty model slots;
+        int s = miss_model.reg_slot[i];                              // the helper clobbers all xmm
+        if (s >= 0 && miss_model.slot_dirty[s])
+            x86_emit_movsd_store(cb, i, x86_slot_disp(s));
+    }
+    x86_cache_clear(cache);                                          // helper's own flush: no-op
+    loop_table_get_helper(st, table_reg, key_reg);                   // frame[d] = view
+    x86_emit_movsd_load(cb, xd, x86_slot_disp(st->d));                // mirror fast path's dest home
+    for (int i = 0; i < XMM_CACHE_REGS; i++) {                       // rebuild the model state
+        int s = miss_model.reg_slot[i];                              // so the join is consistent
+        if (s >= 0) x86_emit_movsd_load(cb, i, x86_slot_disp(s));
+    }
+    *cache = miss_model;                                             // model state at the join
+    patch_rel32(cb, done_jmp, cb->len);                              // .done:
+    x86_cache_put(cache, xd, st->d);                                  // d is dirty in xd both ways
+    patch_rel32(cb, miss_nan, miss_at);                              // NaN key -> helper
+    patch_rel32(cb, miss_frac, miss_at);                             // fractional key -> helper
+    patch_rel32(cb, miss_oob, miss_at);                              // out of range -> helper
 }
 
 // OP_TABLE_GET_INT: constant integer index into array_part
@@ -355,7 +421,9 @@ static void loop_table_set(X86LoopBodyState* st) {
     int key_reg   = st->a;                                           // key register slot
     int val_reg   = st->b;                                           // value register slot
 
-    if (key_reg == info->for_var_reg && table_reg == info->table.slot) {  // counter-key + primary table
+    // same soundness rule as TABLE_GET
+    if (key_reg == info->for_var_reg && table_reg == info->table.slot &&
+        !info->table.volatile_slot && !info->for_var_body_written) {  // counter-key + primary table
         if (info->for_var_gpr >= 0) {                                // counter lives in gpr, already 0-based
             int xv = x86_cache_load_excl(cache, cb, val_reg, -1, -1);
             if (xv < 0) JIT_FATAL("cache full: TABLE_SET(gpr) val=%d (pc=%d)", val_reg, st->pc);
@@ -396,36 +464,41 @@ static void loop_table_set(X86LoopBodyState* st) {
         x86_cache_clear(cache);                                      // callee clobbered all xmm
         return;                                                      // store is complete
     }
-    int xk = cache->slot_reg[key_reg];                               // key already in cache?
-    if (xk < 0) {
-        xk = x86_cache_load(cache, cb, key_reg);
-        if (xk < 0) JIT_FATAL("cache full: TABLE_SET key=%d (pc=%d)", key_reg, st->pc);
-    }
-    int xv = cache->slot_reg[val_reg];                               // value already in cache?
-    if (xv < 0) {
-        xv = x86_cache_load(cache, cb, val_reg);
-        if (xv < 0) JIT_FATAL("cache full: TABLE_SET val=%d (pc=%d)", val_reg, st->pc);
-    }
+    // fast path guard: table_set_int only serves exact 1-based integers from a computed key
+    x86_cache_flush(cache, cb);                                      // spill everything first
+    int xk2 = x86_cache_alloc_excl(cache, cb, -1, -1);                // untracked key scratch
+    int xg = x86_cache_alloc_excl(cache, cb, xk2, -1);                // round-trip scratch
+    if (xk2 < 0 || xg < 0)
+        JIT_FATAL("cache full: TABLE_SET guard (pc=%d)", st->pc);
+    x86_emit_movsd_load(cb, xk2, x86_slot_disp(key_reg));             // key from frame (fresh)
+    x86_emit_cvttsd2si_edx(cb, xk2);                                  // edx = (int)key
+    // cvtsi2sd xmm(xg), rdx — integrality round-trip
+    emit_u8(cb, 0xF2);
+    emit_u8(cb, (xg >= 8) ? 0x4C : 0x48);                            // rex.w (+rex.r for xmm8-15)
+    emit_u8(cb, 0x0F); emit_u8(cb, 0x2A);
+    emit_u8(cb, 0xC0 | ((xg & 7) << 3) | (X86_RDX & 7));
+    x86_emit_ucomisd_rr(cb, xk2, xg);                                 // key vs (double)(int)key
+    size_t miss_nan = emit_jcc32_placeholder(cb, 0x8A);              // jp: unordered (NaN key)
+    size_t miss_frac = emit_jcc32_placeholder(cb, 0x85);             // jne: fractional / huge
 
-    x86_cache_flush(cache, cb);                                      // spill dirty slots before the call
     x86_emit_store_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));  // save frame_reg
 
 #if defined(_WIN32) || defined(_WIN64)
-    x86_emit_cvttsd2si_edx(cb, xk);                                  // edx = (int)key
+    x86_emit_cvttsd2si_edx(cb, xk2);                                 // edx = (int)key
     x86_emit_dec_edx(cb);                                            // 1-based -> 0-based
     x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(table_reg));    // rax = regs[table_reg]
     x86_emit_clear_high16_rax(cb);                                   // strip nan-box tag
     emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xC1);         // win64: rcx = table
-    x86_emit_movq_rax_xmm(cb, xv);                                   // rax = value bits
+    x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(val_reg));       // rax = value bits
     emit_u8(cb, 0x49); emit_u8(cb, 0x89); emit_u8(cb, 0xC0);         // win64: r8 = value
 #else
-    x86_emit_cvttsd2si_edx(cb, xk);                                  // edx = (int)key
+    x86_emit_cvttsd2si_edx(cb, xk2);                                 // edx = (int)key
     x86_emit_dec_edx(cb);                                            // 1-based -> 0-based
     emit_u8(cb, 0x89); emit_u8(cb, 0xD6);                            // sysv: esi = edx
     x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(table_reg));    // rax = regs[table_reg]
     x86_emit_clear_high16_rax(cb);                                   // strip nan-box tag
     emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xC7);         // sysv: rdi = table
-    x86_emit_movq_rax_xmm(cb, xv);                                   // rax = value bits
+    x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(val_reg));       // rax = value bits
     emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xC2);         // sysv: rdx = value
 #endif
     uint64_t addr = (uint64_t)(uintptr_t)&table_set_int;             // helper that grows array_part
@@ -433,6 +506,29 @@ static void loop_table_set(X86LoopBodyState* st) {
     emit_u8(cb, 0xFF); emit_u8(cb, 0xD0);                            // call rax
     x86_emit_load_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));  // restore frame_reg
     x86_cache_clear(cache);                                          // the call clobbers all xmm
+    size_t done_jmp = emit_jmp32_placeholder(cb);                    // jmp .done (helper emits E9)
+
+    size_t miss_at = cb->len;                                        // .miss: full table_set
+    if (st->save_slot < 0)                                           // helper needs a spill slot
+        JIT_FATAL("no save slot for TABLE_SET (pc=%d)", st->pc);
+    x86_emit_store_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));  // save frame_reg
+#if defined(_WIN32) || defined(_WIN64)
+    emit_load_vm_win(cb, st->ctx);                                   // rcx = vm
+    x86_emit_load_r64_rbp(cb, X86_RDX, x86_slot_disp(table_reg));    // rdx = table value
+    x86_emit_load_r64_rbp(cb, X86_R8, x86_slot_disp(key_reg));       // r8 = key value
+    x86_emit_load_r64_rbp(cb, X86_R9, x86_slot_disp(val_reg));       // r9 = value
+#else
+    emit_load_vm_sysv(cb, st->ctx);                                  // rdi = vm
+    x86_emit_load_r64_rbp(cb, X86_RSI, x86_slot_disp(table_reg));    // rsi = table value
+    x86_emit_load_r64_rbp(cb, X86_RDX, x86_slot_disp(key_reg));      // rdx = key value
+    x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(val_reg));      // rcx = value
+#endif
+    x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&jit_op_table_set);
+    x86_emit_load_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));  // restore frame_reg
+    x86_cache_clear(cache);                                          // the call clobbers all xmm
+    patch_rel32(cb, done_jmp, cb->len);                              // .done:
+    patch_rel32(cb, miss_nan, miss_at);                              // NaN key -> helper
+    patch_rel32(cb, miss_frac, miss_at);                             // fractional key -> helper
 }
 
 // OP_TABLE_SET_INT: constant integer index into array_part

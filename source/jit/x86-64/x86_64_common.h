@@ -371,6 +371,14 @@ static inline void x86_emit_cvttsd2si_edx(CodeBuf* b, int xmm) {
     emit_u8(b, 0xC0 | (2 << 3) | (xmm & 7));                // modrm: reg=edx(010), rm=xmm
 }
 
+// emits cvttsd2si ecx, xmm — double to int32 truncation into ecx
+static inline void x86_emit_cvttsd2si_ecx(CodeBuf* b, int xmm) {
+    emit_u8(b, 0xF2);                                       // cvttsd2si legacy prefix
+    x86_rex_b(b, xmm);                                      // rex.b: xmm is in the rm field
+    emit_u8(b, 0x0F); emit_u8(b, 0x2C);                     // cvttsd2si r32, xmm
+    emit_u8(b, 0xC0 | (1 << 3) | (xmm & 7));                // modrm: reg=ecx(001), rm=xmm
+}
+
 // mov r64, sign-extended imm32
 static inline void x86_emit_mov_r64_imm32(CodeBuf* b, int dst, uint64_t v) {
     uint8_t rex = 0x48 | ((dst >= 8) ? 0x01 : 0);           // rex.w + rex.b

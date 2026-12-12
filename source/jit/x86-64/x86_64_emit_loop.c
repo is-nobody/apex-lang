@@ -15,11 +15,11 @@ static void assign_table_caches(JITContext* ctx, JitLoopInfo* info) {
     info->n_cached_tables  = 0;                                      // no cached tables yet
     info->n_derived_caches = 0;                                      // no derived caches yet
 
-    uint64_t invariant = info->live_in & ~info->live_out;            // slots written nowhere in body
+    uint64_t invariant = info->live_in & ~info->written_slots;       // slots written nowhere in body
     if (info->table.slot >= 0 && !info->table.volatile_slot)
         invariant |= 1ULL << info->table.slot;                        // primary lives in rbx
 
-    uint64_t candidates = info->live_in & ~info->live_out;           // loop-invariant table slots
+    uint64_t candidates = info->live_in & ~info->written_slots;      // loop-invariant table slots
     for (int s = 0; s < JIT_MAX_SLOTS && (info->n_cached_tables + info->n_derived_caches) < 4; s++) {
         if (!(candidates & (1ULL << s))) continue;                   // must be loop-invariant
         if (s == info->table.slot) continue;                         // primary already in rbx
@@ -49,7 +49,7 @@ static void assign_table_caches(JITContext* ctx, JitLoopInfo* info) {
     }
 
     for (int s = 0; s < JIT_MAX_SLOTS && (info->n_cached_tables + info->n_derived_caches) < 4; s++) {
-        if (!(info->live_out & (1ULL << s))) continue;               // must be written in body
+        if (!(info->written_slots & (1ULL << s))) continue;         // must be written in body
         int write_pc = -1, write_count = 0;                          // locate the unique writer
         for (int pc = info->entry_pc; pc <= info->back_edge_pc; pc++) {
             Instruction* inst = &ctx->chunk->code[pc];
@@ -348,16 +348,6 @@ void emit_loop_body_instr(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
         default:
             JIT_FATAL("unreachable opcode %d in loop body at pc=%d", st.op, pc);
     }
-
-    // NaN propagation matches the interpreter: arithmetic on tagged values
-    // must yield none, which the fast paths achieve by rewriting NaN results.
-    // this matters whenever a slot can hold a non-number at runtime: table
-    // reads, helper results, or string constants flowing through the body
-    if (st.touched_nan_check &&
-        (info->touches_tables || info->has_basic_ops || info->str_slots)) {
-        int xd = cache->slot_reg[st.d];                              // dest slot still in cache?
-        if (xd >= 0) emit_nan_check(cb, xd);                         // rewrite NaN to NONE bits
-    }
 }
 
 // emits one iteration (entry test + body) and snapshots cache state for the exit edge
@@ -558,9 +548,10 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
     int const_slot = nregs + extra_slots;                            // reserved slot for constant 1.0
 
     bool needs_helper = false;                                       // does the body call a runtime helper?
+    bool guarded_table = false;                                     // computed-key table op with guard
     for (int pc = entry + 1; pc < back_edge; pc++) {
         Instruction* inst = &ctx->chunk->code[pc];
-        // slow path: every arithmetic / comparison op is a helper call that clobbers the frame register
+        // slow path: every arithmetic / comparison op is a helper call that clobbers the frame pointer
         if (!is_pure) {
             switch (inst->opcode) {
                 case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_MOD:
@@ -597,6 +588,11 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
             case OP_LOAD_GLOBAL: case OP_STORE_GLOBAL:               // helper globals when rbx is taken
                 if (info->globals_via_helper) needs_helper = true;
                 break;
+            case OP_CMP_EQ: case OP_CMP_NEQ:                         // str operands keep the helper
+                if (((info->str_slots >> inst->operands[1]) & 1ULL) ||  // compare: the base path
+                    ((info->str_slots >> inst->operands[2]) & 1ULL))   // spills frame_reg for the
+                    needs_helper = true;                             // type-dispatched call
+                break;
             case OP_TABLE_GET: case OP_TABLE_SET:
             case OP_TABLE_GET_NUM: case OP_TABLE_SET_NUM: {
                 int key_reg  = (inst->opcode == OP_TABLE_GET || inst->opcode == OP_TABLE_GET_NUM)
@@ -608,8 +604,16 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
                 bool is_fast = (key_reg == info->for_var_reg) &&
                                (tbl_reg == info->table.slot) &&
                                !info->table.volatile_slot &&      // recreated table has no pinned base
+                               !info->for_var_body_written &&    // rewritten counter has no proven bounds
                                !key_is_str;
-                if (!is_fast) needs_helper = true;
+                if (!is_fast) {
+                    if (is_pure)
+                        guarded_table = true;      // guarded fast path is self-contained:
+                                                    // no forced end-of-body flush, but the
+                                                    // miss helper still needs the save slot
+                    else
+                        needs_helper = true;        // slow variant always calls the helper
+                }
                 break;
             }
             default: break;
@@ -656,7 +660,8 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
     info->for_var_gpr = -1;                                          // reset cached counter state
     info->for_var_gpr_slot = -1;
     if (info->kind == JIT_LOOP_NUMERIC_FOR &&
-        (info->for_step_value == 1 || info->for_step_value == -1)) {
+        !info->for_var_body_written &&                             // body writes diverge from the
+        (info->for_step_value == 1 || info->for_step_value == -1)) {  // private gpr counter
         bool uses_counter = false;                                   // is for_var used as a table key?
         for (int pc = entry + 1; pc < back_edge && !uses_counter; pc++) {
             Instruction* inst = &ctx->chunk->code[pc];
@@ -719,8 +724,11 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
 
     int save_slot = -1;                                              // slot to stash frame_reg across calls
     int frame_slots = const_slot + 1 + info->n_imms + private_control_slots; // constants, immediates, loop controls
-    uint64_t writeback_mask = info->live_out & ~info->ref_writes;    // slots whose old value must be released
-    if (needs_helper || writeback_mask != 0) {
+    // borrowed views (ref_writes) in live_out are published through jit_store_slot,
+    // which takes a proper reference on the view — they must NOT be skipped or
+    // the vm keeps a stale pre-loop value whenever a table read survives the loop
+    uint64_t writeback_mask = info->live_out | info->owned_writes;      // slots written back on exit
+    if (needs_helper || guarded_table || writeback_mask != 0) {
         save_slot = frame_slots;                                     // reserve one more slot
         frame_slots++;
     }
@@ -775,25 +783,47 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
                 clobbers = true;                                     // imm load clobbers XMM_SCRATCH
                 break;
             }
+            if (op == OP_TABLE_GET || op == OP_TABLE_GET_NUM) {        // guarded computed keys can
+                Instruction* gi = &ctx->chunk->code[pc];              // call the generic helper,
+                if (gi->operands[2] != info->for_var_reg) {           // which clobbers xmm15;
+                    clobbers = true;                                  // counter keys are guarded
+                    break;                                           // at the loop entry instead
+                }
+            }
+            if (op == OP_TABLE_SET || op == OP_TABLE_SET_NUM) {        // counter-keyed stores on
+                Instruction* si = &ctx->chunk->code[pc];              // the primary or a cached
+                int key = si->operands[1];                            // table use the raw store
+                int tbl = si->operands[0];                            // path: no call, no clobber
+                if (key == info->for_var_reg) {
+                    bool raw = (tbl == info->table.slot && !info->table.volatile_slot);
+                    for (int ci = 0; ci < info->n_cached_tables && !raw; ci++)
+                        if (info->cached_table_slot[ci] == tbl) raw = true;
+                    if (raw) continue;                                // table_set_int not needed
+                }
+                clobbers = true;                                      // general path calls
+                break;
+            }
             if (op == OP_MOD || op == OP_NEG ||                      // use XMM_SCRATCH
                 op == OP_TABLE_GET_KEY_STR ||                        // helper call clobbers xmm
                 op == OP_TABLE_SET_KEY_STR ||                        // helper call clobbers xmm
                 op == OP_TABLE_GET_CONST ||                          // helper call clobbers xmm
                 op == OP_TABLE_SET_CONST ||                          // helper call clobbers xmm
-                op == OP_TABLE_SET ||                                // general path calls table_set_int
-                op == OP_TABLE_SET_NUM ||                            // general path calls table_set_int
                 op == OP_NEW_TABLE ||                                // helper call clobbers xmm
                 op == OP_LOAD_TABLE ||                               // helper call clobbers xmm
                 op == OP_CONCAT ||                                   // helper call clobbers xmm
                 op == OP_TABLE_APPEND ||                             // helper call clobbers xmm
                 op == OP_CALL || op == OP_ASYNC_CALL ||              // coroutine calls clobber xmm
                 op == OP_CALL_0 || op == OP_CALL_1 ||                // calls clobber all xmm regs
-                op == OP_CALL_2) {
+                op == OP_CALL_2 ||
+                op == OP_PUSH_ARG ||                                 // cold path calls jit_push_arg_base
+                op == OP_CALL_BUILTIN ||                             // fast и slow пути вызывают C-код
+                op == OP_ASYNC_CALL_BUILTIN ||                       // xmm15 caller-saved, затирается
+                op == OP_LOAD_GLOBAL || op == OP_STORE_GLOBAL) {     // inline tagged-пути зовут incref/decref
                 clobbers = true;
                 break;                                               // iterator must live in memory
             }
         }
-        iter_in_xmm = !clobbers;
+        iter_in_xmm = !clobbers && !needs_helper && !guarded_table;
     }
 
     uint8_t* scratch_buf = ctx->scratch_code_buf;                    // shared scratch buffer
@@ -877,7 +907,8 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
         x86_emit_movsd_store(cb, XMM_SCRATCH, x86_slot_disp(info->for_step_cache_slot));
     }
 
-    uint64_t m = info->live_in | info->live_out;                     // seed live-in AND live-out slots
+    uint64_t m = info->live_in | (info->live_out & ~info->ref_writes)
+                | info->owned_writes;                               // live-in + survivors + owned
     while (m) {
         int s = __builtin_ctzll(m);                                  // next slot to seed
         m &= m - 1;
@@ -902,6 +933,8 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
         x86_emit_cvttsd2si_edx(cb, 0);                               // edx = (int)key
         x86_emit_dec_edx(cb);                                        // 1-based -> 0-based
         x86_emit_load_rax_idx8(cb, src_gpr, X86_RDX);                // rax = src_gpr[rdx] (R[d] value)
+        x86_emit_store_r64_rbp(cb, X86_RAX,
+                               x86_slot_disp(info->derived_slot[i]));// frame[d] = value for guard
         x86_emit_clear_high16_rax(cb);                               // strip nan-box tag
         x86_emit_load_r64_base(cb, gpr, X86_RAX, (int32_t)offsetof(Table, array_part));  // gpr = R[d].array_part
     }
@@ -968,9 +1001,15 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
     if (entry_patch == (size_t)-1)
         JIT_FATAL("loop emit failed (real pass): pc=%d", entry);
 
+    if (!is_pure)
+        exit_cache = cache;                                          // slow variant: no fixpoint ran,
+                                                                     // so the guard snapshot missed the
+                                                                     // body's dirty slots — the back-edge
+                                                                     // state is what the exit must spill
+
     if (flush_at_back_edge) x86_cache_flush_back_edge(&cache, cb, ctx->chunk,
-                                                      entry + 1, back_edge,
-                                                      info->live_out & ~info->ref_writes);
+                                                     entry + 1, back_edge,
+                                                     info->live_out | info->owned_writes);
     emit_u8(cb, 0xE9);                                               // jmp loop_top
     size_t back_patch = cb->len;                                     // back-edge rel32 placeholder
     emit_i32(cb, 0);
@@ -990,13 +1029,13 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
     int32_t exit_rel = (int32_t)exit_stub - (int32_t)(entry_patch + 4);
     memcpy(cb->buf + entry_patch, &exit_rel, 4);                     // patch exit jump to its own flush stub
 
-    m = info->live_out;                                              // copy written slots back to vm
+    m = info->live_out | info->owned_writes;                        // copy survivors + owned to vm
     bool wb_saved = false;                                           // frame_reg saved by first slot
     while (m) {
         int s = __builtin_ctzll(m);                                  // next written slot
         m &= m - 1;
         if (s >= 64) break;                                          // beyond tracked range
-        if (info->ref_writes & (1ULL << s)) continue;                // refcounted value — keep vm's copy
+        // borrowed views go through the same store_transfer helper
         emit_writeback_slot(cb, abi, ctx, info, s, save_slot, &wb_saved);  // point, load, call
     }
 
@@ -1053,8 +1092,7 @@ bool x86_64_emit_table_iter_loop(const X86_64Abi* abi, JITContext* ctx,
     int base_frame = align16(8 * frame_slots);                       // aligned rbp-relative frame base
     int frame_size = align16(base_frame + abi->frame_extra);         // plus abi extras
 
-    // r12/r14/r15 are taken by the iterator machinery; r13 is free to hold one
-    // staged loop-invariant constant (string bits / key pointer)
+    // r12/r14/r15 are taken by the iterator machinery
     static const int iter_reserved[3] = { X86_R12, X86_R14, X86_R15 };
     x86_loop_stage_consts(ctx, info, entry + 1, back_edge, iter_reserved, 3);
 
@@ -1087,7 +1125,8 @@ bool x86_64_emit_table_iter_loop(const X86_64Abi* abi, JITContext* ctx,
         x86_emit_movabs_r64(cb, info->staged_const_gpr[i],             // once into r13; the
                             info->staged_const_bits[i]);               // caller's value is already saved
 
-    uint64_t m = info->live_in | info->live_out;                     // seed live-in AND live-out slots
+    uint64_t m = info->live_in | (info->live_out & ~info->ref_writes)
+                | info->owned_writes;                               // seed: live-in + survivors + owned
     while (m) {
         int s = __builtin_ctzll(m);                                  // next slot to seed
         m &= m - 1;
@@ -1161,7 +1200,8 @@ bool x86_64_emit_table_iter_loop(const X86_64Abi* abi, JITContext* ctx,
         m &= m - 1;
         if (s >= 64) break;
         if (s == var_reg) continue;                                  // loop var already written per-iter
-        if (info->ref_writes & (1ULL << s)) continue;                // refcounted — keep vm's copy
+        // borrowed views publish through store_transfer: it takes the
+        // reference the vm needs instead of leaving a stale pre-loop value
         emit_writeback_slot(cb, abi, ctx, info, s, save_slot, &wb_saved);  // point, load, call
     }
 
@@ -1275,7 +1315,7 @@ static bool branchy_numeric_at_site(JITContext* ctx, JitLoopInfo* info,
         for (int k = 0; k < n_calls; k++) {                      // earlier inner call crossed?
             if (calls[k].call_pc == pc) {                        // its outputs are unknown
                 JitLoopInfo* prev = &ctx->loops[calls[k].loop_idx];
-                num &= ~prev->live_out;                          // forget everything it wrote
+                num &= ~prev->written_slots;                    // forget everything it wrote
             }
         }
         branchy_walk_op(ctx, &num, &ctx->chunk->code[pc]);
@@ -1470,18 +1510,36 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
     for (int i = 0; i < info->n_imms; i++) info->imms[i].slot = imm_base_slot + i;
 
     bool needs_helper = false;                                       // does the body call a runtime helper?
+    // this walker shares the body emitters with the numeric driver
     for (int pc = entry; pc < back_edge; pc++) {
         Instruction* inst = &chunk->code[pc];
         switch (inst->opcode) {
             case OP_JUMP_IF_EQ: case OP_JUMP_IF_NEQ:                 // type-dispatched equality
                 needs_helper = true;                                 // helper call needs save slot
                 break;
-            case OP_TABLE_GET_KEY_STR:
+            case OP_TABLE_GET_KEY_STR:                               // fused string-key ops: helper
             case OP_TABLE_SET_KEY_STR:
-            case OP_CALL_0: case OP_CALL_1: case OP_CALL_2:
-            case OP_PUSH_ARG:
+            case OP_TABLE_GET_CONST:                                 // const-key op: helper on slow path
+            case OP_TABLE_SET_CONST:
+            case OP_CALL_0: case OP_CALL_1: case OP_CALL_2:          // user calls clobber frame_reg
+            case OP_PUSH_ARG:                                        // vm helper needs frame_reg spill
             case OP_CALL_BUILTIN: case OP_ASYNC_CALL_BUILTIN:
+            case OP_CONCAT:                                          // basic tier: helper-lowered ops
+            case OP_NEW_TABLE: case OP_LOAD_TABLE:
+            case OP_TABLE_APPEND:
+            case OP_CALL: case OP_ASYNC_CALL:                        // coroutine-driven calls
                 needs_helper = true;
+                break;
+            case OP_MOVE:                                            // owned-slot moves go via helper
+                if (info->has_basic_ops) needs_helper = true;
+                break;
+            case OP_LOAD_GLOBAL: case OP_STORE_GLOBAL:               // helper globals when rbx is taken
+                if (info->globals_via_helper) needs_helper = true;
+                break;
+            case OP_CMP_EQ: case OP_CMP_NEQ:                         // str operands keep the helper
+                if (((info->str_slots >> inst->operands[1]) & 1ULL) ||  // compare: the base path
+                    ((info->str_slots >> inst->operands[2]) & 1ULL))   // spills frame_reg for the
+                    needs_helper = true;                             // type-dispatched call
                 break;
             case OP_TABLE_GET: case OP_TABLE_SET:
             case OP_TABLE_GET_NUM: case OP_TABLE_SET_NUM: {
@@ -1491,9 +1549,14 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
                 } else {
                     tbl_reg = inst->operands[0]; key_reg = inst->operands[1];
                 }
+                bool key_is_str = (key_reg >= 0 && key_reg < 64) &&
+                                  ((info->str_slots >> key_reg) & 1ULL);
                 bool is_fast = (key_reg == info->for_var_reg) &&
-                               (tbl_reg == info->table.slot);
-                if (!is_fast) needs_helper = true;
+                               (tbl_reg == info->table.slot) &&
+                               !info->table.volatile_slot &&      // recreated table has no pinned base
+                               !info->for_var_body_written &&    // rewritten counter has no proven bounds
+                               !key_is_str;
+                if (!is_fast) needs_helper = true;                // guarded miss path calls the helper
                 break;
             }
             default: break;
@@ -1517,7 +1580,7 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
         frame_save_slot = frame_slots + 1;
         frame_slots += 2;
     }
-    uint64_t writeback_mask = info->live_out & ~info->ref_writes;    // slots whose old value must be released
+    uint64_t writeback_mask = info->live_out | info->owned_writes;      // slots written back on exit
     if (needs_helper || writeback_mask != 0) {
         save_slot = frame_slots;                                     // reserve one more slot
         frame_slots++;
@@ -1589,7 +1652,8 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
         x86_emit_movsd_store(cb, XMM_SCRATCH, x86_slot_disp(info->imms[i].slot));
     }
 
-    uint64_t m = info->live_in | info->live_out;                     // seed live-in AND live-out slots
+    uint64_t m = info->live_in | (info->live_out & ~info->ref_writes)
+                | info->owned_writes;                               // live-in + survivors + owned
     while (m) {
         int s = __builtin_ctzll(m);
         m &= m - 1;
@@ -1614,6 +1678,8 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
         x86_emit_cvttsd2si_edx(cb, 0);
         x86_emit_dec_edx(cb);
         x86_emit_load_rax_idx8(cb, src_gpr, X86_RDX);
+        x86_emit_store_r64_rbp(cb, X86_RAX,
+                               x86_slot_disp(info->derived_slot[i]));
         x86_emit_clear_high16_rax(cb);
         x86_emit_load_r64_base(cb, gpr, X86_RAX, (int32_t)offsetof(Table, array_part));
     }
@@ -1726,7 +1792,7 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
                                                                      // writeback calls clobber every
                                                                      // caller-saved gpr: restore rdi
                                                                      // before reading regs[s] back
-                uint64_t out_mask = inner->live_out;                  // take back what the outer needs
+                uint64_t out_mask = inner->written_slots;             // take back what the outer needs
                 while (out_mask) {
                     int s = __builtin_ctzll(out_mask);
                     out_mask &= out_mask - 1;
@@ -2031,11 +2097,10 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
             emit_loop_body_instr(abi, ctx, cb, &cache, pc, const_slot, save_slot, info, true);
         }
     }
-    // the back-edge label sits after the fall-through spill: a guard skipping
-    // to the loop end already flushed its own state at the branch, so the
-    // spill stores here only belong to the fall-through path
-    x86_cache_flush_back_edge(&cache, cb, chunk, entry, back_edge, 0);
-    label_off[back_edge - entry] = (int32_t)cb->len;                 // label for the back-edge pc
+    // the back-edge label sits after the fall-through spill
+    x86_cache_flush_back_edge(&cache, cb, chunk, entry, back_edge,
+                              info->live_out | info->owned_writes);  // frame must carry the
+    label_off[back_edge - entry] = (int32_t)cb->len;                 // values the exit writes back
 
     emit_u8(cb, 0xE9);                                               // jmp loop_top
     int32_t back_rel = loop_top - (int32_t)(cb->len + 4);
@@ -2067,13 +2132,13 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
         memcpy(cb->buf + fixups[i].patch_at, &rel, 4);
     }
 
-    m = info->live_out;                                              // write back live_out slots
+    m = info->live_out | info->owned_writes;                         // survivors + owned frames
     bool wb_saved = false;                                           // frame_reg saved by first slot
     while (m) {
         int s = __builtin_ctzll(m);
         m &= m - 1;
         if (s >= 64) break;
-        if (info->ref_writes & (1ULL << s)) continue;                // refcounted value — keep vm's copy
+        // borrowed views go through the same store_transfer helper
         emit_writeback_slot(cb, abi, ctx, info, s, save_slot, &wb_saved);  // point, load, call
     }
 

@@ -180,10 +180,7 @@ static void func_emit_incdec(X86FuncEmitState* st) {
     x86_cache_put(cache, xd, st->d);                                 // mark dest dirty
 }
 
-// base-path emit for arithmetic when !is_pure: the interpreter computes these
-// inline on raw bits (plain doubles, NaN only from tagged operands); the JIT now
-// does the same instead of calling a helper, which also stops the whole xmm
-// cache being flushed around every arithmetic op
+// base-path emit for arithmetic when !is_pure
 static void func_emit_arith_base(X86FuncEmitState* st) {
     CodeBuf* cb = st->cb;                                            // destination code buffer
     XmmCache* cache = st->cache;                                     // live register cache
@@ -496,6 +493,63 @@ void x86_func_emit_arith(X86FuncEmitState* st) {
     }
 }
 
+// none-propagating nan guard for pure-loop arithmetic
+static bool loop_nan_any_tagged(X86LoopBodyState* st, int a_slot, int b_slot) {
+    bool ta = a_slot >= 0 && a_slot < 64 && ((st->info->tagged_slots >> a_slot) & 1);
+    bool tb = b_slot >= 0 && b_slot < 64 && ((st->info->tagged_slots >> b_slot) & 1);
+    return ta || tb;
+}
+
+static void loop_nan_capture(X86LoopBodyState* st, int a_slot, int b_slot,
+                              int xa, int xb) {
+    CodeBuf* cb = st->cb;
+    bool ta = a_slot >= 0 && a_slot < 64 && ((st->info->tagged_slots >> a_slot) & 1);
+    bool tb = b_slot >= 0 && b_slot < 64 && ((st->info->tagged_slots >> b_slot) & 1);
+    if (ta) x86_emit_movq_gpr_xmm(cb, X86_RAX, xa);                  // rax = a bits
+    else    { emit_u8(cb, 0x31); emit_u8(cb, 0xC0); }                // xor eax, eax
+    if (tb) x86_emit_movq_gpr_xmm(cb, X86_RDX, xb);                  // rdx = b bits
+    else    { emit_u8(cb, 0x31); emit_u8(cb, 0xD2); }                // xor edx, edx
+}
+
+static void loop_nan_guard_after(X86LoopBodyState* st, int xd, bool any_tagged) {
+    CodeBuf* cb = st->cb;
+    x86_emit_ucomisd_rr(cb, xd, xd);                                  // NaN result?
+    emit_u8(cb, 0x0F); emit_u8(cb, 0x8B);                            // jnp .done
+    size_t done_at = cb->len; emit_i32(cb, 0);
+    if (any_tagged) {                                                 // which NaN is it?
+        emit_u8(cb, 0x48); emit_u8(cb, 0x09); emit_u8(cb, 0xD0);     // or rax, rdx
+        x86_pool_load_const(cb, st->ctx, X86_R11, X86_POOL_QNAN_MASK); // r11 = tag mask
+        x86_emit_and_r64(cb, X86_RAX, X86_R11);                       // rax &= mask
+        x86_emit_cmp_r64(cb, X86_RAX, X86_R11);                        // an operand tagged?
+        emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                        // jne .real_nan
+        size_t real_nan_at = cb->len; emit_i32(cb, 0);
+        x86_emit_movabs_rax(cb, X86_NONE_BITS);                      // none propagates
+        x86_emit_movq_xmm_rax(cb, xd);
+        emit_u8(cb, 0xE9);                                            // jmp .done
+        size_t skip_at = cb->len; emit_i32(cb, 0);
+        int32_t rel = (int32_t)cb->len - (int32_t)(real_nan_at + 4);  // .real_nan:
+        memcpy(cb->buf + real_nan_at, &rel, 4);
+        x86_emit_movq_gpr_xmm(cb, X86_RDX, xd);                      // rdx = raw NaN
+        emit_u8(cb, 0x48); emit_u8(cb, 0xC1); emit_u8(cb, 0xEA);      // shr rdx, 63
+        emit_u8(cb, 0x3F);
+        x86_emit_movabs_rax(cb, X86_NAN_BITS);                       // TAG_NAN | sign
+        emit_u8(cb, 0x48); emit_u8(cb, 0x09); emit_u8(cb, 0xD0);      // or rax, rdx
+        x86_emit_movq_xmm_rax(cb, xd);
+        rel = (int32_t)cb->len - (int32_t)(skip_at + 4);              // .done:
+        memcpy(cb->buf + skip_at, &rel, 4);
+    } else {
+        // operands provably plain
+        x86_emit_movq_gpr_xmm(cb, X86_RDX, xd);                      // rdx = raw NaN
+        emit_u8(cb, 0x48); emit_u8(cb, 0xC1); emit_u8(cb, 0xEA);      // shr rdx, 63
+        emit_u8(cb, 0x3F);
+        x86_emit_movabs_rax(cb, X86_NAN_BITS);                       // TAG_NAN | sign
+        emit_u8(cb, 0x48); emit_u8(cb, 0x09); emit_u8(cb, 0xD0);      // or rax, rdx
+        x86_emit_movq_xmm_rax(cb, xd);
+    }
+    int32_t rel = (int32_t)cb->len - (int32_t)(done_at + 4);          // .done:
+    memcpy(cb->buf + done_at, &rel, 4);
+}
+
 // emits OP_ADD/SUB/MUL/DIV for a loop body instruction
 static void loop_emit_bin_arith(X86LoopBodyState* st) {
     CodeBuf* cb = st->cb;                                            // destination code buffer
@@ -524,9 +578,12 @@ static void loop_emit_bin_arith(X86LoopBodyState* st) {
             x86_emit_sse66_rr(cb, 0x28, xd, xa);                     // movapd xd, xa
         }
     }
+    bool nan_boxed = ((st->info->escape_slots >> st->d) & 1) != 0;   // result leaves the register world
+    bool tagged_ops = nan_boxed && loop_nan_any_tagged(st, st->a, st->b);
+    if (tagged_ops) loop_nan_capture(st, st->a, st->b, xa, xb);       // bits before the arith
     x86_emit_sse_arith_rr(cb, op, xd, xb);                           // xd op= xb
     x86_cache_put(cache, xd, st->d);
-    st->touched_nan_check = true;                                    // arithmetic can produce NaN
+    if (nan_boxed) loop_nan_guard_after(st, xd, tagged_ops);         // NaN -> none / TAG_NAN
 }
 
 // emits OP_ADD_IMM/SUB_IMM/MUL_IMM/DIV_IMM for a loop body instruction
@@ -560,6 +617,9 @@ static void loop_emit_imm_arith(X86LoopBodyState* st) {
             x86_emit_sse66_rr(cb, 0x28, xd, xa);                     // movapd xd, xa
         }
     }
+    bool nan_boxed = ((st->info->escape_slots >> st->d) & 1) != 0;   // result leaves the register world
+    bool tagged_ops = nan_boxed && loop_nan_any_tagged(st, st->a, -1);
+    if (tagged_ops) loop_nan_capture(st, st->a, -1, xa, -1);
     if (slot >= 0) {                                                 // pooled: memory operand
         x86_emit_sse_arith_mem(cb, op, xd, x86_slot_disp(slot));
     } else {
@@ -567,7 +627,7 @@ static void loop_emit_imm_arith(X86LoopBodyState* st) {
         x86_emit_sse_arith_rr(cb, op, xd, XMM_SCRATCH);
     }
     x86_cache_put(cache, xd, st->d);
-    st->touched_nan_check = true;                                    // arithmetic can produce NaN
+    if (nan_boxed) loop_nan_guard_after(st, xd, tagged_ops);                     // NaN -> none / TAG_NAN
 }
 
 // emits OP_MOD_IMM for a loop body instruction
@@ -606,9 +666,13 @@ static void loop_emit_mod_imm(X86LoopBodyState* st) {
         emit_u8(cb, 0x03);
         x86_emit_sse_arith_rr(cb, 0x59, xt, XMM_SCRATCH);
     }
+    bool nan_boxed = ((st->info->escape_slots >> st->d) & 1) != 0;   // result leaves the register world
+    bool tagged_ops = nan_boxed && loop_nan_any_tagged(st, st->a, -1);
+    if (tagged_ops) loop_nan_capture(st, st->a, -1, xa, -1);
     if (st->d == st->a) {                                            // dest == source
         x86_emit_sse_arith_rr(cb, 0x5C, xa, xt);                     // a = a - xt
         x86_cache_put(cache, xa, st->d);
+        if (nan_boxed) loop_nan_guard_after(st, xa, tagged_ops);
     } else {                                                         // dest != source
         int xd = x86_cache_dest_reg(cache, cb, st->d, xa, xt);
         if (xd < 0) {                                                // no room: spill a
@@ -622,8 +686,8 @@ static void loop_emit_mod_imm(X86LoopBodyState* st) {
         }
         x86_emit_sse_arith_rr(cb, 0x5C, xd, xt);                     // xd = xd - xt
         x86_cache_put(cache, xd, st->d);
+        if (nan_boxed) loop_nan_guard_after(st, xd, tagged_ops);
     }
-    st->touched_nan_check = true;
 }
 
 // emits OP_MOD for a loop body instruction
@@ -642,9 +706,13 @@ static void loop_emit_mod(X86LoopBodyState* st) {
     emit_u8(cb, 0xC0 | ((XMM_SCRATCH & 7) << 3) | (XMM_SCRATCH & 7));
     emit_u8(cb, 0x03);
     x86_emit_sse_arith_rr(cb, 0x59, XMM_SCRATCH, xb);                // scratch = trunc(a/b) * b
+    bool nan_boxed = ((st->info->escape_slots >> st->d) & 1) != 0;   // result leaves the register world
+    bool tagged_ops = nan_boxed && loop_nan_any_tagged(st, st->a, st->b);
+    if (tagged_ops) loop_nan_capture(st, st->a, st->b, xa, xb);       // bits before the arith
     if (st->d == st->a) {                                            // dest == source
         x86_emit_sse_arith_rr(cb, 0x5C, xa, XMM_SCRATCH);            // a = a - scratch
         x86_cache_put(cache, xa, st->d);
+        if (nan_boxed) loop_nan_guard_after(st, xa, tagged_ops);
     } else {                                                         // dest != source
         int xd = x86_cache_dest_reg(cache, cb, st->d, xa, -1);
         if (xd < 0) {                                                // no room: spill a
@@ -658,8 +726,8 @@ static void loop_emit_mod(X86LoopBodyState* st) {
         }
         x86_emit_sse_arith_rr(cb, 0x5C, xd, XMM_SCRATCH);
         x86_cache_put(cache, xd, st->d);
+        if (nan_boxed) loop_nan_guard_after(st, xd, tagged_ops);
     }
-    st->touched_nan_check = true;
 }
 
 // emits OP_NEG for a loop body instruction
@@ -668,11 +736,15 @@ static void loop_emit_neg(X86LoopBodyState* st) {
     XmmCache* cache = st->cache;                                     // live register cache
     int xa = x86_cache_load(cache, cb, st->a);                       // load operand
     if (xa < 0) JIT_FATAL("cache full: NEG a=%d (pc=%d)", st->a, st->pc);
+    bool nan_boxed = ((st->info->escape_slots >> st->d) & 1) != 0;   // result leaves the register world
+    bool tagged_ops = nan_boxed && loop_nan_any_tagged(st, st->a, -1);
+    if (tagged_ops) loop_nan_capture(st, st->a, -1, xa, -1);
     x86_emit_sse66_rr(cb, 0x57, XMM_SCRATCH, XMM_SCRATCH);           // scratch = 0
     x86_emit_sse_arith_rr(cb, 0x5C, XMM_SCRATCH, xa);                // scratch = 0 - a
     if (st->d == st->a) {                                            // dest == source
         x86_emit_sse66_rr(cb, 0x28, xa, XMM_SCRATCH);                // a = -a
         x86_cache_put(cache, xa, st->d);
+        if (nan_boxed) loop_nan_guard_after(st, xa, tagged_ops);
     } else {                                                         // dest != source
         int xd = x86_cache_dest_reg(cache, cb, st->d, xa, -1);
         if (xd < 0) {                                                // no room: spill a
@@ -684,8 +756,10 @@ static void loop_emit_neg(X86LoopBodyState* st) {
         }
         x86_emit_sse66_rr(cb, 0x28, xd, XMM_SCRATCH);                // xd = -a
         x86_cache_put(cache, xd, st->d);
+        if (nan_boxed) loop_nan_guard_after(st, xd, tagged_ops);
+        return;
     }
-    st->touched_nan_check = true;
+    if (nan_boxed) loop_nan_guard_after(st, xa, tagged_ops);
 }
 
 // emits OP_INC / OP_DEC for a loop body instruction
@@ -695,15 +769,21 @@ static void loop_emit_incdec(X86LoopBodyState* st) {
     int xd = x86_cache_load(cache, cb, st->d);                       // load dest
     if (xd < 0) JIT_FATAL("cache full: INC/DEC dst=%d (pc=%d)", st->d, st->pc);
     uint8_t op = (st->op == OP_INC) ? 0x58 : 0x5C;                   // addsd / subsd
+    bool nan_boxed = ((st->info->escape_slots >> st->d) & 1) != 0;   // result leaves the register world
+    bool tagged_ops = nan_boxed && loop_nan_any_tagged(st, st->d, -1);
+    if (tagged_ops) loop_nan_capture(st, st->d, -1, xd, -1);
     x86_emit_sse_arith_mem(cb, op, xd, x86_slot_disp(st->const_slot));  // xd op= 1.0 (from slot)
     x86_cache_put(cache, xd, st->d);
-    st->touched_nan_check = true;
+    if (nan_boxed) loop_nan_guard_after(st, xd, tagged_ops);
 }
 
 // base-path emit for a loop body arithmetic instruction
 static void loop_emit_arith_base(X86LoopBodyState* st) {
     CodeBuf* cb = st->cb;                                            // destination code buffer
     XmmCache* cache = st->cache;                                     // live register cache
+    if (st->save_slot < 0 &&                                         // fmod helper path needs a
+        (st->op == OP_MOD || st->op == OP_MOD_IMM))                 // spill slot for frame_reg
+        JIT_FATAL("no save slot for MOD helper (pc=%d)", st->pc);
 
     bool is_imm = false;                                             // immediate variant?
     bool is_one_arg = false;                                         // NEG/INC/DEC
@@ -764,7 +844,7 @@ static void loop_emit_arith_base(X86LoopBodyState* st) {
         if (xd < 0) JIT_FATAL("cache full: loop base arith dest=%d (pc=%d)", st->d, st->pc);
         x86_emit_movq_xmm_rax(cb, xd);                               // xd = raw result bits
         x86_cache_put(cache, xd, st->d);                             // xd now holds the result
-        st->touched_nan_check = false;                               // the helper already yields NONE
+        (void)0;                                                       // NaN handled in-emitter now
         return;
     }
 
@@ -815,7 +895,7 @@ static void loop_emit_arith_base(X86LoopBodyState* st) {
         EMIT_NAN_GUARD_ONE(cb, xd);                                  // single-operand tagging rule
 
     x86_cache_put(cache, xd, st->d);                                 // xd now holds the result
-    st->touched_nan_check = false;                                   // guard already handles NONE
+    (void)0;                                                       // NaN handled in-emitter now
 }
 
 // loop body dispatch for the arithmetic category

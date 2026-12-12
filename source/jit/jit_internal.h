@@ -86,10 +86,14 @@ typedef struct {
     int  for_var_gpr;       // for_var integer counter in a callee-saved gpr, -1 if unused
     int  for_var_gpr_slot;  // stack save slot for the counter gpr, -1 if unused
     bool for_var_frame_safe;  // true when no body op reads frame[for_var] directly
+    bool for_var_body_written;  // true when the body (not the loop header) rewrites the counter slot
 
     uint64_t live_in;   // bitmask of slots read inside the loop
-    uint64_t live_out;  // bitmask of slots written inside the loop
+    uint64_t live_out;  // bitmask of slots written inside the loop AND needed after
+    uint64_t written_slots;  // every slot written inside the loop (pre-narrowing)
     uint64_t ref_writes;  // slots whose last in-loop write came from TABLE_GET/_INT
+    uint64_t tagged_slots;  // slots that may hold tagged (non-number) values in-body
+    uint64_t escape_slots;  // slots whose raw bits cross into helpers/tables/vm registers
 
     JitSlotKind live_in_kind[JIT_MAX_SLOTS];  // per-slot validation kind
     bool        touches_tables;               // any table op seen -> NaN checks on arithmetic

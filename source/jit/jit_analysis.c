@@ -675,7 +675,16 @@ static void type_flow_analyze(JITContext* ctx, int func_idx, bool params_numeric
                 break;
             }
 
-            case OP_RETURN_NUM: case OP_RETURN_NUM_IMM:         // compiler-proven numeric return
+            case OP_RETURN_NUM: {                                 // compiler-claimed numeric return
+                res->saw_return = true;
+                // the front end proves "number" from source-level arithmetic
+                if (tf_get(cur, d) == SP_NUM)
+                    res->ret_kinds |= TF_RET_NUM;
+                else
+                    res->ret_kinds |= TF_RET_OTHER;
+                break;
+            }
+            case OP_RETURN_NUM_IMM:                               // folded immediate: literally numeric
                 res->saw_return = true;
                 res->ret_kinds |= TF_RET_NUM;
                 break;
@@ -966,7 +975,13 @@ static void analyze_loop_regs(JITContext* ctx, JitLoopInfo* info,
     info->has_basic_ops            = false;                      // no helper-lowered op yet
     info->owned_writes             = 0;                          // no owned-ref writers yet
     info->globals_via_helper       = false;                      // globals stay on the fast path
+    info->for_var_body_written     = false;                      // body never rewrites the counter yet
     memset(info->live_in_kind, 0, sizeof(info->live_in_kind));   // all slots default to NUM
+
+    int body_n = info->back_edge_pc - info->entry_pc + 1;          // pcs incl. both ends
+    uint64_t* reads_at   = (uint64_t*)calloc((size_t)body_n, sizeof(uint64_t));  // per-pc read sets
+    uint64_t* writes_at  = (uint64_t*)calloc((size_t)body_n, sizeof(uint64_t));  // per-pc write sets
+    bool* helper_at      = (bool*)calloc((size_t)body_n, sizeof(bool));          // reads via helpers?
 
     for (int pc = info->entry_pc; pc <= info->back_edge_pc; pc++) {
         Instruction* inst = &chunk->code[pc];
@@ -1225,24 +1240,205 @@ static void analyze_loop_regs(JITContext* ctx, JitLoopInfo* info,
             default:
                 break;
         }
+        // the loop header re-seeds the counter from the vm's private iterator
+        if (pc != info->entry_pc &&
+            info->for_var_reg >= 0 && info->for_var_reg < 64 &&
+            (pc_writes & (1ULL << info->for_var_reg)))
+            info->for_var_body_written = true;                       // body rewrites the counter
+        if (reads_at)   reads_at[pc - info->entry_pc] = pc_reads;   // snapshot for the
+        if (writes_at)  writes_at[pc - info->entry_pc] = pc_writes;  // branch-aware pass
+        if (helper_at)  helper_at[pc - info->entry_pc] = pc_helper_reads;
         live_in_mask |= pc_reads & ~written_mask;                // read before first write → live-in
         if (pc_helper_reads) helper_live_reads |= pc_reads & ~written_mask;  // helper-checked read
         else                 fast_live_reads   |= pc_reads & ~written_mask;  // fast-path read
         written_mask |= pc_writes;                               // slot has been produced
     }
+
+    // branch-aware live-in recomputation
+    if (reads_at && writes_at && helper_at && body_n > 0) {
+        uint64_t* guar = (uint64_t*)calloc((size_t)body_n, sizeof(uint64_t));
+        bool* tgt_seen = (bool*)calloc((size_t)body_n, sizeof(bool));
+        if (guar && tgt_seen) {
+            live_in_mask = helper_live_reads = fast_live_reads = 0;  // rebuilt exactly below
+            for (int pc = info->entry_pc; pc <= info->back_edge_pc; pc++) {
+                int i = pc - info->entry_pc;
+                Instruction* inst = &chunk->code[pc];
+                if (pc != info->entry_pc && inst->opcode == OP_FOR_NEXT) {
+                    int inner_end = -1;                            // matching inner back edge
+                    for (int q = pc + 1; q <= info->back_edge_pc; q++)
+                        if (chunk->code[q].opcode == OP_FOR_NEXT_LOOP &&
+                            chunk->code[q].operands[1] == pc + 1) { inner_end = q; break; }
+                    if (inner_end > pc) {                          // the walker lowers the span
+                        for (int q = pc; q <= inner_end; q++) {    // to one call: its writes run
+                            int qi = q - info->entry_pc;           // zero-plus times, so every
+                            live_in_mask |= reads_at[qi] & ~guar[i];  // read is a potential
+                            if (helper_at[qi]) helper_live_reads |= reads_at[qi] & ~guar[i];
+                            else              fast_live_reads   |= reads_at[qi] & ~guar[i];
+                        }                                          // first-iteration read
+                        int t = inner_end + 1 - info->entry_pc;   // edge: span start -> exit
+                        if (t < body_n) {                          // with no guaranteed writes
+                            if (!tgt_seen[t]) { guar[t] = guar[i]; tgt_seen[t] = true; }
+                            else guar[t] &= guar[i];
+                        }
+                        pc = inner_end;                            // resume after the span
+                        continue;
+                    }
+                }
+                uint64_t g = guar[i] | writes_at[i];               // guaranteed after this pc
+                int tgt = branch_target_of(inst);                  // internal forward branch?
+                if ((inst->opcode == OP_FOR_NEXT ||                 // loop headers fall
+                     inst->opcode == OP_TABLE_ITER_NEXT) &&          // through into the
+                    pc == info->entry_pc)                            // body, no branch edge
+                    tgt = -1;
+                if (tgt > pc && tgt <= info->back_edge_pc) {       // forward internal edge
+                    int t = tgt - info->entry_pc;
+                    if (!tgt_seen[t]) { guar[t] = g; tgt_seen[t] = true; }
+                    else guar[t] &= g;                             // join: intersect paths
+                }
+                if (inst->opcode != OP_JUMP && pc + 1 <= info->back_edge_pc) {
+                    int t = pc + 1 - info->entry_pc;                // fallthrough edge
+                    if (!tgt_seen[t]) { guar[t] = g; tgt_seen[t] = true; }
+                    else guar[t] &= g;
+                }
+                live_in_mask |= reads_at[i] & ~guar[i];            // uncovered read: live-in
+                if (helper_at[i]) helper_live_reads |= reads_at[i] & ~guar[i];
+                else              fast_live_reads   |= reads_at[i] & ~guar[i];
+            }
+
+        }
+        free(guar);
+        free(tgt_seen);
+    }
+    free(reads_at);
+    free(writes_at);
+    free(helper_at);
+
     info->live_in  = live_in_mask;                               // slots read before first write
-    info->live_out = written_mask;                               // slots produced inside the loop
+    info->written_slots = written_mask;                         // every slot the body produces
+    info->live_out = written_mask;                              // narrowed below (or kept for iter)
+    if (info->kind != JIT_LOOP_TABLE_ITER) {
+        // most body-written slots are pure scratch that dies at the back edge
+        uint64_t needed = 0;                                    // slots read after the loop
+        for (int pc = info->exit_pc; pc < function_end && pc < chunk->code_count; pc++) {
+            Instruction* inst = &chunk->code[pc];
+            int d = inst->operands[0], a = inst->operands[1], b = inst->operands[2];
+            if (d < 0) d = 0;                                   // unknown/absent: force reads
+            if (a < 0) a = 0;
+            if (b < 0) b = 0;
+            uint64_t reads = (1ULL << (d & 63)) | (1ULL << (a & 63)) | (1ULL << (b & 63));
+            switch (inst->opcode) {                             // pure producers read nothing
+                case OP_LOAD_NUM_IMM: case OP_LOAD_NUM:
+                case OP_LOAD_BOOL: case OP_LOAD_NONE:
+                case OP_LOAD_CONST: case OP_NEW_TABLE:
+                case OP_LOAD_TABLE: case OP_TABLE_APPEND:
+                    reads &= ~(1ULL << (inst->operands[0] & 63));
+                    break;
+                default: break;                                 // conservative: read all three
+            }
+            needed |= reads;
+        }
+        if (info->kind == JIT_LOOP_NUMERIC_FOR &&
+            info->for_var_reg >= 0 && info->for_var_reg < 64)
+            needed |= 1ULL << info->for_var_reg;               // vm resynchronises the counter
+        info->live_out = written_mask & needed;
+    }
+
+    // slots whose raw bits cross a helper, table-store, or writeback boundary
+    {
+        uint64_t escape = info->live_out;                           // exit writeback reads them
+        for (int pc = info->entry_pc; pc <= info->back_edge_pc; pc++) {
+            Instruction* inst = &chunk->code[pc];
+            int d = inst->operands[0], a = inst->operands[1], b = inst->operands[2];
+            switch (inst->opcode) {
+                case OP_TABLE_SET: case OP_TABLE_SET_NUM:            // value stored raw
+                case OP_TABLE_SET_INT:
+                    if (b >= 0 && b < 64) escape |= 1ULL << b;
+                    break;
+                case OP_TABLE_SET_CONST: case OP_TABLE_SET_KEY_STR:  // value in a
+                    if (a >= 0 && a < 64) escape |= 1ULL << a;
+                    break;
+                case OP_TABLE_APPEND: case OP_CONCAT:                // helper reads
+                    if (a >= 0 && a < 64) escape |= 1ULL << a;
+                    if (b >= 0 && b < 64) escape |= 1ULL << b;
+                    break;
+                case OP_CALL_1:                                      // frame-passed arg
+                    if (b >= 0 && b < 64) escape |= 1ULL << b;
+                    break;
+                case OP_CALL_2:
+                    if (b >= 0 && b < 64) escape |= (1ULL << b) | (1ULL << (b + 1 & 63));
+                    break;
+                case OP_PUSH_ARG: case OP_STORE_GLOBAL:              // vm-facing values
+                    if (d >= 0 && d < 64) escape |= 1ULL << d;
+                    break;
+                default: break;
+            }
+        }
+        info->escape_slots = escape;
+    }
+
+    // slots that may hold tagged (non-number) values while the body runs
+    {
+        uint64_t tagged = info->ref_writes | info->str_slots |
+                          info->owned_writes;                     // helper-produced refs
+        for (int s = 0; s < JIT_MAX_SLOTS; s++)                   // live-in values the fast
+            if ((info->live_in & (1ULL << s)) &&                  // guards cannot prove numeric
+                (info->live_in_kind[s] == JIT_SLOT_ANY ||
+                 info->live_in_kind[s] == JIT_SLOT_TABLE ||
+                 info->live_in_kind[s] == JIT_SLOT_TABLE_ANY))
+                tagged |= 1ULL << s;
+        for (int pass = 0; pass < 4; pass++) {                     // union fixpoint over the body
+            bool changed = false;
+            for (int pc = info->entry_pc; pc <= info->back_edge_pc; pc++) {
+                Instruction* inst = &chunk->code[pc];
+                int d = inst->operands[0], a = inst->operands[1], b = inst->operands[2];
+                if (d < 0 || d >= 64) continue;
+                bool src_tagged;
+                switch (inst->opcode) {
+                    case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV:
+                        src_tagged = (a >= 0 && a < 64 && (tagged >> a) & 1) ||
+                                     (b >= 0 && b < 64 && (tagged >> b) & 1);
+                        break;
+                    case OP_NEG: case OP_MOVE:
+                        src_tagged = (a >= 0 && a < 64 && (tagged >> a) & 1);
+                        break;
+                    case OP_MOD:
+                        src_tagged = (a >= 0 && a < 64 && (tagged >> a) & 1) ||
+                                     (b >= 0 && b < 64 && (tagged >> b) & 1);
+                        break;
+                    case OP_ADD_IMM: case OP_SUB_IMM: case OP_MUL_IMM:
+                    case OP_DIV_IMM: case OP_MOD_IMM:
+                    case OP_INC: case OP_DEC:
+                        src_tagged = (a >= 0 && a < 64 && (tagged >> a) & 1);
+                        break;
+                    case OP_LOAD_GLOBAL:                           // helpers return any value
+                    case OP_CALL_0: case OP_CALL_1: case OP_CALL_2:
+                    case OP_CALL_BUILTIN: case OP_ASYNC_CALL_BUILTIN:
+                    case OP_LOAD_BOOL: case OP_LOAD_NONE:          // tagged-bit producers
+                        src_tagged = true;
+                        break;
+                    case OP_LOAD_NUM_IMM: case OP_LOAD_NUM:      // plain producers
+                        continue;
+                    default:
+                        continue;                                 // jumps, reads, table ops: no dest
+                }
+                if (src_tagged && !((tagged >> d) & 1)) {
+                    tagged |= 1ULL << d;
+                    changed = true;
+                }
+            }
+            if (!changed) break;
+        }
+        info->tagged_slots = tagged;
+    }
     info->table.volatile_slot =                                   // primary table recreated per
         info->table.used && info->table.slot >= 0 &&              // iteration: pointer caches must
         (written_mask & (1ULL << info->table.slot)) != 0;         // not pin its array_part
 
-    // when rbx is reserved for a table's array_part, globals must go through
-    // helpers instead of the inline rbx-relative fast path
+    // when rbx is reserved for a table's array_part
     info->globals_via_helper = info->uses_globals &&
                                (info->table.used || info->has_basic_ops);
 
-    // slots only ever read by helper-lowered ops need no numeric entry guard:
-    // the helpers perform the interpreter's own type dispatch at runtime
+    // slots only ever read by helper-lowered ops need no numeric entry guard
     uint64_t any_mask = helper_live_reads & ~fast_live_reads;     // helper-only live-in reads
     while (any_mask) {                                           // downgrade pure-helper reads
         int s = __builtin_ctzll(any_mask);
