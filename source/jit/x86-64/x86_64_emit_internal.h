@@ -173,6 +173,7 @@ void emit_leave_ret(CodeBuf* cb, const X86_64Abi* abi, int base_frame);
 void emit_return_zero(const X86_64Abi* abi, CodeBuf* cb, int base_frame);
 void emit_call_func(CodeBuf* cb, JITContext* ctx, int func_idx);
 uint8_t jcc_for_entry_op(Opcode op);                                 // jcc opcode that exits the loop
+bool entry_op_swaps_cmp(Opcode op);          // lt/lte exit tests compare b vs a
 bool slot_read_before_write(BytecodeChunk* chunk, int pc_after, int end, int s);
 bool slot_live_in_loop(BytecodeChunk* chunk, int entry, int back_edge, int pc, int s);
 void emit_nan_check(CodeBuf* cb, int xmm_d);                         // NaN -> NONE bits rewrite
@@ -382,6 +383,6 @@ bool x86_64_emit_loop_slow(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
 bool x86_64_emit_table_iter_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
                                  JitLoopInfo* info, void** out_fn);
 bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
-                                 JitLoopInfo* info, void** out_fn);
+                                 JitLoopInfo* info, int step_sign, void** out_fn);
 
 #endif // APEX_JIT_X86_64_EMIT_INTERNAL_H

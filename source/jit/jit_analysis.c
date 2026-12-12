@@ -62,8 +62,11 @@ static bool is_pure_loop_instr(JITContext* ctx, int pc) {
         case OP_JUMP_IF_NONE:                                // none-test conditional branches
         case OP_JUMP_IF_NOT_NONE:
             return true;
+        case OP_FOR_INIT:                                    // inner loop control snapshot
+            return true;
         case OP_FOR_NEXT:                                    // numeric-for entry
         case OP_FOR_NEXT_LOOP:                               // loop-inverted back edge
+            return true;
         case OP_TABLE_GET:                                   // validated by analyze_loop_regs
         case OP_TABLE_GET_INT:                               // fixed index into array part
         case OP_TABLE_GET_NUM:                               // same semantics, numeric key
@@ -1031,11 +1034,25 @@ static void analyze_loop_regs(JITContext* ctx, JitLoopInfo* info,
             case OP_JUMP_IF_LTE_IMM: case OP_JUMP_IF_GTE_IMM:
                 if (a >= 0 && a < 64) pc_reads |= 1ULL << a;     // left operand
                 break;
-            case OP_FOR_NEXT:                                    // counter and bounds updated by vm
-                if (d >= 0 && d < 64) pc_reads |= pc_writes |= 1ULL << d;
-                if (info->for_end_reg  >= 0 && info->for_end_reg  < 64) pc_reads |= 1ULL << info->for_end_reg;
-                if (info->for_step_reg >= 0 && info->for_step_reg < 64) pc_reads |= 1ULL << info->for_step_reg;
+            case OP_FOR_INIT:                                 // inner loop control snapshot:
+                if (d >= 0 && d < 64) pc_reads  |= 1ULL << d;    // start value slot
+                if (a >= 0 && a < 64) pc_reads  |= 1ULL << a;    // end bound slot
+                if (b >= 0 && b < 64) pc_reads  |= 1ULL << b;    // step value slot
                 break;
+            case OP_FOR_NEXT:                                    // counter and bounds updated by vm
+                if (pc == info->entry_pc) {                      // this loop's own header
+                    if (d >= 0 && d < 64) pc_reads |= pc_writes |= 1ULL << d;
+                    if (info->for_end_reg  >= 0 && info->for_end_reg  < 64) pc_reads |= 1ULL << info->for_end_reg;
+                    if (info->for_step_reg >= 0 && info->for_step_reg < 64) pc_reads |= 1ULL << info->for_step_reg;
+                } else if (d >= 0 && d < 64) {                   // inner loop header
+                    pc_writes |= 1ULL << d;                      // counter written each pass
+                }
+                break;
+            case OP_FOR_NEXT_LOOP:                               // back edge
+                if (pc != info->back_edge_pc &&                   // inner loop's back edge
+                    d >= 0 && d < 64)
+                    pc_writes |= 1ULL << d;                      // counter written each pass
+                break;                                           // this loop's own: nothing new
             case OP_CALL_0:                                      // no args, writes d
                 if (d >= 0 && d < 64) pc_writes |= 1ULL << d;
                 break;
@@ -1511,7 +1528,6 @@ static void detect_loops_in_function(JITContext* ctx, int func_idx) {
         }
 
         bool ok = true;
-        bool guarded_body = false;               // body contains an internal branch
         for (int i = entry + 1; i < pc && ok; i++) {             // internal branch scan
             Opcode op = chunk->code[i].opcode;
             if (op == OP_JUMP_IF_FALSE ||
@@ -1521,11 +1537,9 @@ static void detect_loops_in_function(JITContext* ctx, int func_idx) {
                     kind != JIT_LOOP_NUMERIC_FOR) { ok = false; break; }
                 int tgt = chunk->code[i].operands[0];
                 if (tgt >= entry && tgt <= pc) {                 // internal forward skip
-                    guarded_body = true;
                     continue;
                 }
                 if (tgt == exit_pc) {                            // loop exit
-                    guarded_body = true;
                     continue;
                 }
                 ok = false; break;
@@ -1535,7 +1549,6 @@ static void detect_loops_in_function(JITContext* ctx, int func_idx) {
                     kind == JIT_LOOP_NUMERIC_FOR) {
                     int jt = chunk->code[i].operands[0];
                     if (jt >= entry && jt <= pc) {               // forward join inside the body
-                        guarded_body = true;
                         continue;
                     }
                     if (jt == exit_pc) continue;                 // direct exit (break-style)
@@ -1543,8 +1556,34 @@ static void detect_loops_in_function(JITContext* ctx, int func_idx) {
                 ok = false;                                      // backward: nested loop
                 continue;
             }
-            if (op == OP_FOR_NEXT ||                             // nested numeric for
-                op == OP_TABLE_ITER_NEXT ||                      // nested table iter
+            if (op == OP_FOR_NEXT) {                             // nested numeric for
+                // numeric-for and cond-enter bodies may host an inner for when it is well-formed
+                if (kind != JIT_LOOP_NUMERIC_FOR &&
+                    kind != JIT_LOOP_COND_ENTER) { ok = false; break; }
+                if (chunk->code[i].operands[2] != 0) { ok = false; break; }   // generic for
+                int ivar  = chunk->code[i].operands[0];          // inner counter slot
+                int iexit = chunk->code[i].operands[1];          // inner exit pc
+                int fi = i - 1;                                  // FOR_INIT sits right before
+                if (fi < entry || chunk->code[fi].opcode != OP_FOR_INIT ||
+                    chunk->code[fi].operands[0] != ivar) { ok = false; break; }
+                if (iexit <= i || iexit > pc) { ok = false; break; }  // exit must stay inside
+                bool found_back = false;                         // matching inverted back edge
+                for (int q = i + 1; q < pc; q++) {
+                    if (chunk->code[q].opcode == OP_FOR_NEXT_LOOP &&
+                        chunk->code[q].operands[0] == ivar &&
+                        chunk->code[q].operands[1] == i + 1) { found_back = true; break; }
+                }
+                if (!found_back) { ok = false; break; }
+                continue;                                       // emitter lowers a nested call
+            }
+            if (op == OP_FOR_NEXT_LOOP) {                        // inner loop's back edge
+                if (kind == JIT_LOOP_NUMERIC_FOR ||              // tolerated as part of nesting
+                    kind == JIT_LOOP_COND_ENTER)
+                    continue;
+                ok = false;
+                continue;
+            }
+            if (op == OP_TABLE_ITER_NEXT ||                      // nested table iter
                 op == OP_JUMP_MATCH_NUM || op == OP_JUMP_MATCH_STR ||
                 op == OP_JUMP_MATCH_BOOL || op == OP_JUMP_MATCH_NONE) {
                 ok = false;                                      // nested loop or match dispatch
@@ -1584,14 +1623,6 @@ static void detect_loops_in_function(JITContext* ctx, int func_idx) {
             if (chunk->code[fi].opcode != OP_TABLE_ITER_INIT) continue;
             if (!table_iter_body_is_clean(chunk, entry, pc)) continue;
             init_table_reg = chunk->code[fi].operands[0];        // iterated table's frame slot
-        }
-
-        // a numeric-for with internal branches only registers
-        if (kind == JIT_LOOP_NUMERIC_FOR && guarded_body) {
-            JitVecPlan vec_plan;                                 // speculative shape check
-            vec_analyze_loop(chunk, entry, pc, exit_pc,
-                             for_var_reg, step_value, &vec_plan);
-            if (!vec_plan.ok) continue;                          // no simd shape: keep old behavior
         }
 
         add_loop(ctx, start, end, entry, pc, exit_pc, kind,      // register the loop

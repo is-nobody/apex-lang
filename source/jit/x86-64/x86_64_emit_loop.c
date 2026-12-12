@@ -411,8 +411,11 @@ size_t emit_loop_iteration(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
         int xa = x86_cache_load(cache, cb, a);                       // load left operand
         if (xa < 0) JIT_FATAL("cache full: loop entry IMM a=%d (pc=%d)", a, entry);
         x86_emit_load_double_imm(cb, XMM_SCRATCH, imm);              // xmm15 = (double)imm
-        x86_emit_ucomisd_rr(cb, xa, XMM_SCRATCH);                    // ucomisd xa, xmm15
-        uint8_t jcc = jcc_for_entry_op(entry_inst->opcode);          // exit condition opcode
+        if (entry_op_swaps_cmp(entry_inst->opcode))                   // lt/lte test the
+            x86_emit_ucomisd_rr(cb, XMM_SCRATCH, xa);                // swapped pair so a
+        else                                                          // single jcc matches
+            x86_emit_ucomisd_rr(cb, xa, XMM_SCRATCH);                // the interpreter's
+        uint8_t jcc = jcc_for_entry_op(entry_inst->opcode);          // C compare on NaNs
         emit_u8(cb, 0x0F); emit_u8(cb, jcc);                         // conditional exit
         exit_patch = cb->len;                                        // record placeholder offset
         emit_i32(cb, 0);                                             // placeholder for rel32
@@ -426,7 +429,10 @@ size_t emit_loop_iteration(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
         int xb = x86_cache_load_excl(cache, cb, b, xa, -1);          // load right, avoid xa
         if (xb < 0) JIT_FATAL("cache full: loop entry cond b=%d (pc=%d)", b, entry);
 
-        x86_emit_ucomisd_rr(cb, xa, xb);                             // ucomisd xa, xb
+        if (entry_op_swaps_cmp(entry_inst->opcode))                   // lt/lte exit tests
+            x86_emit_ucomisd_rr(cb, xb, xa);                        // compare b vs a so
+        else                                                          // one jcc reproduces
+            x86_emit_ucomisd_rr(cb, xa, xb);                        // the C result on NaNs
 
         uint8_t jcc = jcc_for_entry_op(entry_inst->opcode);          // exit condition opcode
         emit_u8(cb, 0x0F); emit_u8(cb, jcc);                         // conditional exit
@@ -537,13 +543,15 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
     int back_edge = info->back_edge_pc;                              // jump back to entry
     int nregs = info->nregs;                                         // function frame size
 
-    // branch opcodes have no lowering in emit_loop_body_instr
+    // branch opcodes have no lowering in emit_loop_body_instr; neither do
+    // inner numeric-for spans (they lower through the branchy walker instead)
     for (int pc = entry + 1; pc < back_edge; pc++) {
         Opcode op = ctx->chunk->code[pc].opcode;
         if (op == OP_JUMP ||
             op == OP_JUMP_IF_FALSE ||
-            (op >= OP_JUMP_IF_EQ && op <= OP_JUMP_IF_NOT_NONE))
-            return false;                                            // branchy body: decline
+            (op >= OP_JUMP_IF_EQ && op <= OP_JUMP_IF_NOT_NONE) ||
+            op == OP_FOR_INIT || op == OP_FOR_NEXT || op == OP_FOR_NEXT_LOOP)
+            return false;                                            // branchy/nested: decline
     }
 
     int extra_slots = (info->kind == JIT_LOOP_NUMERIC_FOR) ? 1 : 0;  // iterator temp slot
@@ -1169,14 +1177,265 @@ bool x86_64_emit_table_iter_loop(const X86_64Abi* abi, JITContext* ctx,
     return true;                                                     // emission successful
 }
 
-// emits native code for a condition-entry loop: no implicit entry test, the caller already passed
+// upper bound on nested call sites recorded per branchy loop
+#define BRANCHY_MAX_CALLS 8
+
+// one lowered inner numeric-for inside a branchy loop body
+typedef struct {
+    int  call_pc;        // the inner FOR_NEXT header (call lands here)
+    int  exit_pc;        // where the outer body resumes afterwards
+    int  loop_idx;       // index into ctx->loops for the inner loop
+    bool has_vec;        // inner has a simd variant to try first
+    void* vec_fn;        // simd entry, NULL when absent
+    void* fast_fn;        // scalar entry for the inner's step sign
+} BranchyInnerCall;
+
+// locates the registered loop whose entry pc matches, or -1
+static int branchy_find_loop(JITContext* ctx, int entry_pc) {
+    for (int i = 0; i < ctx->loop_count; i++)
+        if (ctx->loops[i].entry_pc == entry_pc) return i;
+    return -1;
+}
+
+// true when the opcode writes a plain numeric result into operands[0], given numeric inputs
+static void branchy_walk_op(JITContext* ctx, uint64_t* num, Instruction* inst) {
+    BytecodeChunk* chunk = ctx->chunk;
+    int d = inst->operands[0];
+    int a = inst->operands[1];
+    int b = inst->operands[2];
+    if (d < 0 || d >= 64) return;                               // untracked dest
+    bool ok = false;                                            // numeric verdict
+    switch (inst->opcode) {
+        case OP_LOAD_NUM_IMM:                                   // inline literal
+            ok = true;
+            break;
+        case OP_LOAD_NUM: case OP_LOAD_CONST: {                 // pool literal
+            int cidx = a;
+            ok = cidx >= 0 && cidx < chunk->const_count &&
+                 chunk->constants[cidx].type == CONST_NUMBER &&
+                 !isnan(chunk->constants[cidx].number_value);   // nan arrives tagged
+            break;
+        }
+        case OP_MOVE:                                          // copies the source type
+            ok = (a >= 0 && a < 64) && ((*num & (1ULL << a)) != 0);
+            break;
+        case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV:    // both inputs numeric
+            ok = (a >= 0 && a < 64) && (b >= 0 && b < 64) &&
+                 ((*num & (1ULL << a)) != 0) && ((*num & (1ULL << b)) != 0);
+            break;
+        case OP_ADD_IMM: case OP_SUB_IMM: case OP_MUL_IMM:      // one register input
+        case OP_DIV_IMM: case OP_MOD_IMM: case OP_NEG:
+            ok = (a >= 0 && a < 64) && ((*num & (1ULL << a)) != 0);
+            break;
+        case OP_INC: case OP_DEC:                               // keeps numeric-ness
+            ok = ((*num & (1ULL << d)) != 0);
+            break;
+        case OP_FOR_NEXT: case OP_FOR_NEXT_LOOP:                // counters are numeric
+            ok = true;
+            break;
+        case OP_FOR_INIT:                                       // reads only
+            return;
+        case OP_JUMP: case OP_JUMP_IF_FALSE:                    // branches write nothing
+        case OP_JUMP_IF_EQ: case OP_JUMP_IF_NEQ:
+        case OP_JUMP_IF_EQ_NUM: case OP_JUMP_IF_NEQ_NUM:
+        case OP_JUMP_IF_LT: case OP_JUMP_IF_GT:
+        case OP_JUMP_IF_LTE: case OP_JUMP_IF_GTE:
+        case OP_JUMP_IF_EQ_IMM: case OP_JUMP_IF_NEQ_IMM:
+        case OP_JUMP_IF_LT_IMM: case OP_JUMP_IF_GT_IMM:
+        case OP_JUMP_IF_LTE_IMM: case OP_JUMP_IF_GTE_IMM:
+        case OP_JUMP_IF_NONE: case OP_JUMP_IF_NOT_NONE:
+        case OP_PUSH_ARG: case OP_POP_ITER: case OP_POP_TABLE_ITER:
+            return;
+        default:                                                // compares, helpers, loads
+            ok = false;                                         // produce tagged values
+            break;
+    }
+    if (ok) *num |= (1ULL << d);
+    else    *num &= ~(1ULL << d);
+}
+
+// walks the outer body up to the call site
+static bool branchy_numeric_at_site(JITContext* ctx, JitLoopInfo* info,
+                                    int call_pc, JitLoopInfo* inner,
+                                    BranchyInnerCall* calls, int n_calls) {
+    uint64_t num = 0;                                          // provably numeric slots
+    uint64_t li = info->live_in;                               // guarded at entry
+    while (li) {
+        int s = __builtin_ctzll(li);
+        li &= li - 1;
+        if (s >= 64) break;
+        JitSlotKind k = info->live_in_kind[s];
+        if (k == JIT_SLOT_NUM || k == JIT_SLOT_NUM_PROVEN) num |= (1ULL << s);
+    }
+    if (info->kind == JIT_LOOP_NUMERIC_FOR &&                   // the loop's own counter
+        info->for_var_reg >= 0 && info->for_var_reg < 64)
+        num |= (1ULL << info->for_var_reg);                     // numeric by the entry test
+
+    for (int pc = info->entry_pc + 1; pc < call_pc; pc++) {      // straight-line walk
+        for (int k = 0; k < n_calls; k++) {                      // earlier inner call crossed?
+            if (calls[k].call_pc == pc) {                        // its outputs are unknown
+                JitLoopInfo* prev = &ctx->loops[calls[k].loop_idx];
+                num &= ~prev->live_out;                          // forget everything it wrote
+            }
+        }
+        branchy_walk_op(ctx, &num, &ctx->chunk->code[pc]);
+    }
+
+    uint64_t need = inner->live_in;                              // every input must be numeric
+    while (need) {
+        int s = __builtin_ctzll(need);
+        need &= need - 1;
+        if (s >= 64) return false;                               // beyond tracking: decline
+        if (!(num & (1ULL << s))) return false;                  // not provably numeric
+    }
+    return true;
+}
+
+// scans the body for inner numeric-for spans and records every call site
+static bool branchy_scan_inner_calls(JITContext* ctx, JitLoopInfo* info,
+                                     BranchyInnerCall* calls, int* n_calls) {
+    BytecodeChunk* chunk = ctx->chunk;
+    *n_calls = 0;
+    for (int pc = info->entry_pc + 1; pc < info->back_edge_pc; pc++) {
+        Instruction* inst = &chunk->code[pc];
+        if (inst->opcode != OP_FOR_NEXT) continue;               // not a call site
+        if (inst->operands[2] != 0) return false;                // generic for: decline
+
+        int ivar  = inst->operands[0];
+        int iexit = inst->operands[1];
+        int fi = pc - 1;                                         // FOR_INIT sits right before
+        if (fi < info->entry_pc || chunk->code[fi].opcode != OP_FOR_INIT ||
+            chunk->code[fi].operands[0] != ivar) return false;   // malformed span
+        if (iexit <= pc || iexit > info->back_edge_pc) return false;
+
+        bool back_ok = false;                                    // matching inverted back edge
+        for (int q = pc + 1; q < info->back_edge_pc; q++) {
+            Instruction* q2 = &chunk->code[q];
+            if (q2->opcode == OP_FOR_NEXT_LOOP && q2->operands[0] == ivar &&
+                q2->operands[1] == pc + 1) { back_ok = true; break; }
+        }
+        if (!back_ok) return false;
+
+        if (*n_calls >= BRANCHY_MAX_CALLS) return false;        // too many nested sites
+        int idx = branchy_find_loop(ctx, pc);                    // registered inner record
+        if (idx < 0) return false;                               // no record: decline outer
+        JitLoopInfo* inner = &ctx->loops[idx];
+        void* fast = (inner->step_sign > 0) ? (void*)inner->native_fn
+                     : (inner->step_sign < 0) ? (void*)inner->native_fn_neg
+                                              : NULL;
+        if (!fast && !inner->native_fn_vec) return false;        // nothing to call
+        if (!fast) return false;                                 // simd-only has no resume path
+        if (!branchy_numeric_at_site(ctx, info, pc, inner, calls, *n_calls))
+            return false;                                        // inputs unprovable: decline
+
+        calls[*n_calls].call_pc  = pc;
+        calls[*n_calls].exit_pc  = iexit;
+        calls[*n_calls].loop_idx = idx;
+        calls[*n_calls].has_vec  = (inner->native_fn_vec != NULL);
+        calls[*n_calls].vec_fn   = (void*)inner->native_fn_vec;
+        calls[*n_calls].fast_fn  = fast;
+        (*n_calls)++;
+        pc = iexit - 1;                                          // skip past the span
+    }
+
+    // no jump outside a span may land inside one: the skipped pcs get no labels
+    for (int k = 0; k < *n_calls; k++) {
+        int span_lo = calls[k].call_pc, span_hi = calls[k].exit_pc;
+        for (int pc = info->entry_pc + 1; pc < info->back_edge_pc; pc++) {
+            bool inside = false;                                 // is this pc within a span?
+            for (int j = 0; j < *n_calls; j++)
+                if (pc >= calls[j].call_pc && pc < calls[j].exit_pc) { inside = true; break; }
+            if (inside) continue;                                 // span code never emits here
+            Instruction* inst = &chunk->code[pc];
+            Opcode op = inst->opcode;
+            bool is_branch = (op == OP_JUMP || op == OP_JUMP_IF_FALSE ||
+                              (op >= OP_JUMP_IF_EQ && op <= OP_JUMP_IF_NOT_NONE));
+            if (!is_branch) continue;
+            int tgt = inst->operands[0];
+            if (tgt > span_lo && tgt < span_hi) return false;    // lands mid-span: decline
+        }
+    }
+    return true;
+}
+
+// emits a nested-call trampoline: try the simd variant, tail-fall to scalar
+static size_t branchy_emit_trampoline(CodeBuf* cb, const X86_64Abi* abi,
+                                      void* vec_fn, void* fast_fn) {
+    size_t mark = cb->len;
+    if (!vec_fn) {                                             // scalar-only call site:
+        emit_u8(cb, 0xE9);                                    // plain tail jump, no
+        int32_t srel = (int32_t)((uint8_t*)fast_fn -             // stack churn at all
+                                  (cb->buf + cb->len + 4));
+        emit_i32(cb, srel);
+        return mark;
+    }
+    int freg = abi->frame_reg;                                   // rdi (sysv) / rcx (win64)
+    int greg = abi->globals_reg;                                 // rsi (sysv) / rdx (win64)
+    emit_u8(cb, (uint8_t)(0x50 | (freg & 7)));                   // push frame_reg
+    emit_u8(cb, (uint8_t)(0x50 | (greg & 7)));                   // push globals_reg
+#if defined(_WIN32) || defined(_WIN64)
+    emit_u8(cb, 0x48); emit_u8(cb, 0x83); emit_u8(cb, 0xEC);
+    emit_u8(cb, 0x28);                                            // sub rsp, 40 (shadow + align)
+    int stack_pad = 0x28;
+#else
+    emit_u8(cb, 0x48); emit_u8(cb, 0x83); emit_u8(cb, 0xEC);
+    emit_u8(cb, 0x08);                                            // sub rsp, 8 (align)
+    int stack_pad = 0x08;
+#endif
+    if (vec_fn) {
+        emit_u8(cb, 0xE8);                                        // call rel32 (simd variant)
+        int32_t rel = (int32_t)((uint8_t*)vec_fn - (cb->buf + cb->len + 4));
+        emit_i32(cb, rel);
+        emit_u8(cb, 0x66); emit_u8(cb, 0x0F); emit_u8(cb, 0x57);
+        emit_u8(cb, 0xC9);                                        // xorpd xmm1, xmm1
+        x86_emit_ucomisd_rr(cb, 0, 1);                            // ucomisd xmm0, xmm1
+        emit_u8(cb, 0x7A);                                        // jp .scalar: NaN bails
+        size_t jp_at = cb->len;                                   // (unordered sets ZF,
+        emit_u8(cb, 0x00);                                         // so jne alone is wrong)
+        emit_u8(cb, 0x75);                                        // jne .scalar (rel8)
+        size_t jne_at = cb->len;
+        emit_u8(cb, 0x00);                                         // placeholder
+        emit_u8(cb, 0x48); emit_u8(cb, 0x83); emit_u8(cb, 0xC4);
+        emit_u8(cb, (uint8_t)stack_pad);                           // add rsp, pad
+        emit_u8(cb, (uint8_t)(0x58 | (greg & 7)));                 // pop globals_reg
+        emit_u8(cb, (uint8_t)(0x58 | (freg & 7)));                 // pop frame_reg
+        emit_u8(cb, 0xC3);                                         // ret (simd completed)
+        size_t scalar_lbl = cb->len;                               // fall to the scalar entry
+        cb->buf[jp_at]  = (uint8_t)(scalar_lbl - (jp_at + 2));    // jp rel8
+        cb->buf[jne_at] = (uint8_t)(scalar_lbl - (jne_at + 1));   // jne rel8
+    }
+    emit_u8(cb, 0x48); emit_u8(cb, 0x83); emit_u8(cb, 0xC4);
+    emit_u8(cb, (uint8_t)stack_pad);                               // add rsp, pad
+    emit_u8(cb, (uint8_t)(0x58 | (greg & 7)));                     // pop globals_reg
+    emit_u8(cb, (uint8_t)(0x58 | (freg & 7)));                     // pop frame_reg
+    emit_u8(cb, 0xE9);                                            // jmp scalar (tail)
+    int32_t rel = (int32_t)((uint8_t*)fast_fn - (cb->buf + cb->len + 4));
+    emit_i32(cb, rel);
+    return mark;
+}
+
+// emits native code for a branchy loop body: condition-entry loops
 bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
-                                  CodeBuf* cb, JitLoopInfo* info, void** out_fn) {
+                                  CodeBuf* cb, JitLoopInfo* info,
+                                  int step_sign, void** out_fn) {
     BytecodeChunk* chunk = ctx->chunk;                               // bytecode being compiled
     int entry     = info->entry_pc;                                  // first body pc
     int back_edge = info->back_edge_pc;                              // JUMP back to entry
     int nregs     = info->nregs;                                     // function frame size
     int const_slot = nregs;                                          // reserved slot for constant 1.0
+
+    const bool numeric = (info->kind == JIT_LOOP_NUMERIC_FOR);       // counter-test variant
+    BranchyInnerCall calls[BRANCHY_MAX_CALLS];                        // nested for call sites
+    int n_calls = 0;
+    size_t call_patches[BRANCHY_MAX_CALLS];                           // call rel32 patch sites
+    int n_call_patches = 0;
+    if (!branchy_scan_inner_calls(ctx, info, calls, &n_calls))       // validate the nesting
+        return false;
+    int iter_slot = -1;                                              // iterator temp slot
+    if (numeric) {
+        iter_slot  = const_slot;                                     // iterator under the const
+        const_slot = nregs + 1;                                      // push the 1.0 slot up
+    }
 
     if (back_edge <= entry) return false;                            // empty body
     int range_size = back_edge - entry + 1;                          // number of body pcs
@@ -1241,9 +1500,23 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
         }
         if (needs_helper) break;
     }
+    if (n_calls > 0) needs_helper = true;                            // nested calls clobber xmm
 
     int save_slot = -1;                                              // slot to stash frame_reg across calls
     int frame_slots = const_slot + 1 + info->n_imms;                 // incl. constant slot + immediates
+    int end_cache = -1, step_cache = -1;                             // numeric control snapshots
+    if (numeric) {
+        end_cache = frame_slots;                                    // stable copy of the end bound
+        step_cache = frame_slots + 1;                               // stable copy of the step
+        frame_slots += 2;
+    }
+    int globals_save_slot = -1;                                     // globals stash for calls
+    int frame_save_slot = -1;                                        // frame-ptr stash for calls
+    if (n_calls > 0) {
+        globals_save_slot = frame_slots;
+        frame_save_slot = frame_slots + 1;
+        frame_slots += 2;
+    }
     uint64_t writeback_mask = info->live_out & ~info->ref_writes;    // slots whose old value must be released
     if (needs_helper || writeback_mask != 0) {
         save_slot = frame_slots;                                     // reserve one more slot
@@ -1345,6 +1618,17 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
         x86_emit_load_r64_base(cb, gpr, X86_RAX, (int32_t)offsetof(Table, array_part));
     }
 
+    if (numeric) {                                                  // preserve FOR_INIT values
+        x86_emit_movsd_load_base(cb, abi->frame_reg, XMM_SCRATCH, info->for_end_reg * 8);
+        x86_emit_movsd_store(cb, XMM_SCRATCH, x86_slot_disp(end_cache));
+        x86_emit_movsd_load_base(cb, abi->frame_reg, XMM_SCRATCH, info->for_step_reg * 8);
+        x86_emit_movsd_store(cb, XMM_SCRATCH, x86_slot_disp(step_cache));
+        x86_emit_movsd_load_base(cb, abi->frame_reg, XMM_SCRATCH, info->for_var_reg * 8);
+        x86_emit_movsd_store(cb, XMM_SCRATCH, x86_slot_disp(iter_slot));
+    }
+    if (n_calls > 0)                                                // keep the globals pointer
+        x86_emit_store_r64_rbp(cb, abi->globals_reg, x86_slot_disp(globals_save_slot));
+
     XmmCache cache;                                                  // live register cache
     x86_cache_clear(&cache);
 
@@ -1364,27 +1648,102 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
     int nfix = 0;
 
     int loop_top = (int)cb->len;                                     // loop start address
+    size_t numeric_exit_patch = (size_t)-1;                          // counter-test exit jump
+    if (numeric) {                                                   // numeric-for entry test:
+        x86_emit_movsd_load(cb, 0, x86_slot_disp(iter_slot));        // xmm0 = counter
+        x86_emit_movsd_load(cb, 1, x86_slot_disp(end_cache));        // xmm1 = end bound
+        x86_emit_movsd_load(cb, 2, x86_slot_disp(step_cache));       // xmm2 = step
+        x86_emit_ucomisd_rr(cb, 0, 1);                               // counter vs bound
+        emit_u8(cb, 0x0F);
+        emit_u8(cb, (step_sign < 0) ? 0x82 : 0x87);                  // jb / ja exit
+        numeric_exit_patch = cb->len;
+        emit_i32(cb, 0);
+        x86_emit_movsd_store(cb, 0, x86_slot_disp(info->for_var_reg)); // frame[var] = counter
+        x86_emit_sse_arith_rr(cb, 0x58, 0, 2);                       // addsd: counter += step
+        x86_emit_movsd_store(cb, 0, x86_slot_disp(iter_slot));       // store iterator
+    }
 
-    // pre-mark join points: every conditional jump that skips forward inside
-    // the body (if/else arms, short-circuit) merges two cache states
-    for (int pc = entry; pc < back_edge; pc++) {
+    // pre-mark join points: every branch target inside the body
+    int walk_start = numeric ? entry + 1 : entry;                    // skip the counter header
+    for (int pc = walk_start; pc < back_edge; pc++) {
+        bool in_span = false;                                        // inside a nested call span?
+        for (int k = 0; k < n_calls; k++)
+            if (pc >= calls[k].call_pc && pc < calls[k].exit_pc) { in_span = true; break; }
+        if (in_span) continue;                                       // span code is never emitted
         Opcode op = chunk->code[pc].opcode;
         bool is_cond = (op == OP_JUMP_IF_FALSE) ||
                        (op >= OP_JUMP_IF_EQ && op <= OP_JUMP_IF_NOT_NONE);
         if (!is_cond && op != OP_JUMP) continue;                     // plain op: no branch
-        int tgt = chunk->code[pc].operands[0];                       // internal forward target?
-        if (tgt > pc && tgt < back_edge) join_merge[tgt - entry] = true;  // join merges paths
+        int tgt = chunk->code[pc].operands[0];                       // internal target?
+        if (tgt >= entry && tgt < back_edge) join_merge[tgt - entry] = true;  // join merges paths
     }
 
-    for (int pc = entry; pc < back_edge; pc++) {
+    if (numeric) label_off[0] = (int32_t)loop_top;                   // jumps to the header re-test
+    for (int pc = walk_start; pc < back_edge; pc++) {
         if (eq_merge && eq_merge[pc]) {                              // helper-jump lands here:
             x86_cache_flush(&cache, cb);                             // the call clobbered all xmms,
         }                                                             // spill dirty + full clear
         if (join_merge[pc - entry]) {                                // plain branch joins here:
-            x86_cache_flush_dirty_evict(&cache, cb);                 // spill+evict only the dirty
-        }                                                             // slots; clean ones agree
+            x86_cache_flush(&cache, cb);                             // spill dirty + evict all:
+        }                                                            // the jumping path arrives with
+                                                                     // an empty cache, so any clean
+                                                                     // register the fall-through kept
+                                                                     // may hold garbage there
         label_off[pc - entry] = (int32_t)cb->len;
         Instruction* inst = &chunk->code[pc];
+
+        if (numeric || n_calls > 0) {
+            if (inst->opcode == OP_FOR_INIT) continue;               // pure snapshot reads:
+                                                                    // values live in the frame
+            if (inst->opcode == OP_FOR_NEXT) {                       // nested call site
+                int k = 0;
+                for (; k < n_calls; k++)
+                    if (calls[k].call_pc == pc) break;
+                if (k >= n_calls)
+                    JIT_FATAL("unregistered inner for at pc=%d (pc=%d)", pc, entry);
+                JitLoopInfo* inner = &ctx->loops[calls[k].loop_idx];
+                x86_cache_flush(&cache, cb);                          // callee clobbers all xmm
+                uint64_t in_mask = inner->live_in;                    // publish its inputs to regs
+                while (in_mask) {
+                    int s = __builtin_ctzll(in_mask);
+                    in_mask &= in_mask - 1;
+                    if (s >= 64) break;
+                    x86_emit_movsd_load(cb, 0, x86_slot_disp(s));            // xmm0 = frame[s]
+                    x86_emit_movsd_store_base(cb, abi->frame_reg, 0, s * 8); // regs[s] = value
+                }
+                x86_emit_store_r64_rbp(cb, abi->frame_reg,
+                                      x86_slot_disp(frame_save_slot)); // stash frame ptr:
+                                                                     // the callee clobbers it
+                x86_emit_load_r64_rbp(cb, abi->globals_reg,
+                                      x86_slot_disp(globals_save_slot));
+                emit_u8(cb, 0xE8);                                    // call trampoline
+                if (n_call_patches >= BRANCHY_MAX_CALLS)
+                    JIT_FATAL("call patch overflow in branchy loop (pc=%d)", entry);
+                call_patches[n_call_patches++] = cb->len;
+                emit_i32(cb, 0);                                      // rel32 patched below
+                x86_emit_load_r64_rbp(cb, abi->frame_reg,
+                                      x86_slot_disp(frame_save_slot)); // the inner variant's exit
+                                                                     // writeback calls clobber every
+                                                                     // caller-saved gpr: restore rdi
+                                                                     // before reading regs[s] back
+                uint64_t out_mask = inner->live_out;                  // take back what the outer needs
+                while (out_mask) {
+                    int s = __builtin_ctzll(out_mask);
+                    out_mask &= out_mask - 1;
+                    if (s >= 64) break;
+                    bool need = (info->live_out & (1ULL << s)) != 0 ||  // needed after the loop
+                                slot_read_before_write(chunk, calls[k].exit_pc,
+                                                       back_edge, s);   // read later in the body
+                    if (!need) continue;
+                    x86_emit_movsd_load_base(cb, abi->frame_reg, 0, s * 8);  // xmm0 = regs[s]
+                    x86_emit_movsd_store(cb, 0, x86_slot_disp(s));     // frame[s] = value
+                }
+                pc = calls[k].exit_pc - 1;                            // resume after the span
+                continue;
+            }
+            if (inst->opcode == OP_FOR_NEXT_LOOP)                     // only reachable for bodies
+                JIT_FATAL("unwalked inner back edge at pc=%d", pc);   // that failed the span scan
+        }
 
         if (pc + 1 < back_edge &&                                    // fused cmp+jump?
             chunk->code[pc + 1].opcode == OP_JUMP_IF_FALSE &&
@@ -1442,6 +1801,20 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
                 if (xb < 0) JIT_FATAL("cache full: cond-enter fused CMP b=%d (pc=%d)", b, pc);
                 x86_emit_ucomisd_rr(cb, xa, xb);                     // ucomisd a, b
                 x86_cache_flush(&cache, cb);                         // target may be a merge point
+                // the inverted tests must also jump for unordered inputs
+                if (inst->opcode == OP_CMP_LT || inst->opcode == OP_CMP_LTE ||
+                    inst->opcode == OP_CMP_EQ || inst->opcode == OP_CMP_EQ_NUM) {
+                    emit_u8(cb, 0x0F); emit_u8(cb, 0x8A);           // jp rel32 (same target)
+                    if (nfix >= range_size)
+                        JIT_FATAL("fixup overflow in cond-enter loop at pc=%d", entry);
+                    fixups[nfix].patch_at  = cb->len;
+                    fixups[nfix].target_pc = fuse_target;
+                    nfix++;
+                    emit_i32(cb, 0);
+                } else if (inst->opcode == OP_CMP_NEQ || inst->opcode == OP_CMP_NEQ_NUM) {
+                    emit_u8(cb, 0x0F); emit_u8(cb, 0x8B);           // jnp +6: unordered
+                    emit_u8(cb, 0x06);                              // must fall through
+                }
                 emit_u8(cb, 0x0F); emit_u8(cb, fused_jcc);           // jcc rel32
                 if (nfix >= range_size)
                     JIT_FATAL("fixup overflow in cond-enter loop at pc=%d", entry);
@@ -1624,13 +1997,16 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
                            inst->opcode <= OP_JUMP_IF_GTE_IMM);
             int xa = x86_cache_load(&cache, cb, a);
             if (xa < 0) JIT_FATAL("cache full: cond-enter JUMP_IF cond a=%d (pc=%d)", a, pc);
-            if (is_imm) {
-                x86_emit_load_double_imm(cb, XMM_SCRATCH, b);
-                x86_emit_ucomisd_rr(cb, xa, XMM_SCRATCH);
+            bool swap = entry_op_swaps_cmp(inst->opcode);          // lt/lte jump tests
+            if (is_imm) {                                          // compare b vs a so
+                x86_emit_load_double_imm(cb, XMM_SCRATCH, b);     // one jcc reproduces
+                if (swap) x86_emit_ucomisd_rr(cb, XMM_SCRATCH, xa);   // the interpreter's
+                else     x86_emit_ucomisd_rr(cb, xa, XMM_SCRATCH);   // C result on NaNs
             } else {
                 int xb = x86_cache_load_excl(&cache, cb, b, xa, -1);
                 if (xb < 0) JIT_FATAL("cache full: cond-enter JUMP_IF cond b=%d (pc=%d)", b, pc);
-                x86_emit_ucomisd_rr(cb, xa, xb);
+                if (swap) x86_emit_ucomisd_rr(cb, xb, xa);
+                else     x86_emit_ucomisd_rr(cb, xa, xb);
             }
             x86_cache_flush(&cache, cb);
             uint8_t jcc = jcc_for_entry_op(inst->opcode);
@@ -1655,15 +2031,22 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
             emit_loop_body_instr(abi, ctx, cb, &cache, pc, const_slot, save_slot, info, true);
         }
     }
-    label_off[back_edge - entry] = (int32_t)cb->len;                 // label for the back-edge pc
-
+    // the back-edge label sits after the fall-through spill: a guard skipping
+    // to the loop end already flushed its own state at the branch, so the
+    // spill stores here only belong to the fall-through path
     x86_cache_flush_back_edge(&cache, cb, chunk, entry, back_edge, 0);
+    label_off[back_edge - entry] = (int32_t)cb->len;                 // label for the back-edge pc
 
     emit_u8(cb, 0xE9);                                               // jmp loop_top
     int32_t back_rel = loop_top - (int32_t)(cb->len + 4);
     emit_i32(cb, back_rel);
 
     int exit_label = (int)cb->len;                                   // exit target
+
+    if (numeric_exit_patch != (size_t)-1) {                           // counter-test failure
+        int32_t erel = (int32_t)exit_label - (int32_t)(numeric_exit_patch + 4);
+        memcpy(cb->buf + numeric_exit_patch, &erel, 4);
+    }
 
     for (int i = 0; i < info->n_bail_patches; i++) {                 // patch vm->running bail-outs
         int32_t brel = exit_label - (int32_t)(info->bail_patch_at[i] + 4);
@@ -1711,6 +2094,13 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
 
     emit_leave_ret(cb, abi, base_frame);                             // leave; ret
 
+    for (int k = 0; k < n_calls; k++) {                             // nested-call trampolines:
+        size_t tramp = branchy_emit_trampoline(cb, abi, calls[k].vec_fn,
+                                              calls[k].fast_fn);
+        int32_t trel = (int32_t)tramp - (int32_t)(call_patches[k] + 4);
+        memcpy(cb->buf + call_patches[k], &trel, 4);                // patch the call site
+    }
+
     free(join_merge);                                               // scratch join marks done
     *out_fn = (void*)(cb->buf + mark);                               // publish entry pointer
     return true;                                                     // emission successful
@@ -1722,6 +2112,18 @@ static void loop_bail_reset(JITContext* ctx, JitLoopInfo* info) {
     info->bail_patch_at = ctx->scratch_bail;                      // shared, one entry per pc
 }
 
+// true when the body carries branches
+static bool loop_body_needs_walker(JITContext* ctx, JitLoopInfo* info) {
+    for (int pc = info->entry_pc + 1; pc < info->back_edge_pc; pc++) {
+        Opcode op = ctx->chunk->code[pc].opcode;
+        if (op == OP_JUMP || op == OP_JUMP_IF_FALSE ||
+            (op >= OP_JUMP_IF_EQ && op <= OP_JUMP_IF_NOT_NONE) ||
+            op == OP_FOR_INIT || op == OP_FOR_NEXT || op == OP_FOR_NEXT_LOOP)
+            return true;                                           // branchy / nested span
+    }
+    return false;                                                  // straight-line body
+}
+
 // emits native code for a single native loop, dispatching by kind
 bool x86_64_emit_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
                       JitLoopInfo* info, int step_sign, void** out_fn) {
@@ -1730,7 +2132,11 @@ bool x86_64_emit_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
         return x86_64_emit_table_iter_loop(abi, ctx, cb, info, out_fn);
     }
     if (info->kind == JIT_LOOP_COND_ENTER) {                         // condition-entry loop
-        return x86_64_emit_cond_enter_loop(abi, ctx, cb, info, out_fn);
+        return x86_64_emit_cond_enter_loop(abi, ctx, cb, info, step_sign, out_fn);
+    }
+    if (info->kind == JIT_LOOP_NUMERIC_FOR && loop_body_needs_walker(ctx, info)) {
+        // guarded bodies (if/else, nested while, nested for) lower through the branchy walker
+        return x86_64_emit_cond_enter_loop(abi, ctx, cb, info, step_sign, out_fn);
     }
     return x86_64_emit_numeric_loop(abi, ctx, cb, info, step_sign, /*is_pure=*/true, out_fn);
 }

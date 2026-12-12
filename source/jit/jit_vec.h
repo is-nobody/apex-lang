@@ -23,6 +23,7 @@ typedef enum {
     JIT_VECSHAPE_COUNT,    // if cond { cnt += 1 }  (masked counter)
     JIT_VECSHAPE_SELECT,   // if cond { t[i] = f(...) }
     JIT_VECSHAPE_SEARCH,   // if cond { res = ...; break }
+    JIT_VECSHAPE_ESCAPE,   // escape-time iteration across lanes
 } JitVecShape;
 
 // what a search hit stores into its result slot
@@ -34,6 +35,9 @@ typedef enum {
 
 // upper bound on dataflow temporaries
 #define JIT_VEC_MAX_NODES 12
+
+// upper bound on escape-shape preamble ops (per-lane seed computation)
+#define JIT_VEC_ESCAPE_PREAMBLE 8
 
 // one register-allocated slot of the vector body's dataflow graph
 typedef struct {
@@ -90,6 +94,29 @@ typedef struct {
     int   scalar_cost;               // weighted cost of one scalar iteration
     int   vector_cost;               // weighted cost of one vector chunk
     int   n_min;                     // minimum trip count worth guarding for
+
+    // escape-shape details
+    int    esc_x_slot;               // slot holding the x state
+    int    esc_y_slot;               // slot holding the y state
+    int    esc_it_slot;              // slot holding the per-pixel iteration count
+    int    esc_c_slot;               // slot holding the per-lane seed (x0/c)
+    int    esc_y0_slot;              // live-in slot holding the row seed (y0)
+    int    esc_max_slot;             // live-in slot holding max iterations
+    int    esc_count_slot;           // live-in/out slot holding the set counter
+    double esc_max_value;            // proven literal value of the max bound
+    double esc_radius_sq;            // escape radius squared (|z|^2 bound)
+    bool   esc_radius_lte;           // radius compare is <= (false when <)
+    double esc_rot_factor;           // literal multiplier of x in the rotation term
+    int    esc_preamble_n;           // number of seed-preamble ops
+    struct {
+        Opcode op;                    // OP_ADD_IMM / OP_SUB_IMM / OP_MUL_IMM / OP_DIV_IMM
+        int    dst;                  // destination slot
+        int    src;                  // source slot (counter when src_is_counter)
+        int32_t imm;                 // literal operand
+        bool   src_is_counter;       // source is the loop counter
+        bool   src_is_const;         // source is a literal-loaded slot
+        double src_const;            // the literal when src_is_const
+    } esc_preamble[JIT_VEC_ESCAPE_PREAMBLE];
 } JitVecPlan;
 
 // fills `plan` for one loop; plan->ok reports whether the shape is vectorizable

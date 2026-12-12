@@ -139,6 +139,8 @@ typedef struct {
     int   vec_bails;                                  // times the simd variant bailed out
     int   vec_completes;                              // times it completed the loop natively
     int   vec_dst_tbl;                                // simd store target slot, -1 otherwise
+    int   vec_src_tbl[3];                             // simd source table slots, -1 otherwise
+    int   vec_src_n;                                  // number of simd source tables
     void (*native_fn_slow)(uint64_t*, uint64_t*);     // slow-path entry (base arith), NULL if not emitted
     void (*native_fn_slow_neg)(uint64_t*, uint64_t*); // slow-path entry for negative step
 } JitLoopInfo;

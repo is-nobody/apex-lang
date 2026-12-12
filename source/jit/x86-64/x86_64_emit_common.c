@@ -564,22 +564,34 @@ void emit_call_or_self(X86FuncEmitState* st, int callee) {
 
 // returns the jcc opcode that exits the loop when the entry condition is met
 uint8_t jcc_for_entry_op(Opcode op) {
+    // below/below-equal relations must test the swapped operands (b vs a) with ja/jae
     switch (op) {
         case OP_JUMP_IF_EQ:     case OP_JUMP_IF_EQ_NUM:  return 0x84;
         case OP_JUMP_IF_NEQ:    case OP_JUMP_IF_NEQ_NUM: return 0x85;
-        case OP_JUMP_IF_LT:  return 0x82;
-        case OP_JUMP_IF_GT:  return 0x87;
-        case OP_JUMP_IF_LTE: return 0x86;
-        case OP_JUMP_IF_GTE: return 0x83;
+        case OP_JUMP_IF_LT:  return 0x87;                         // ja: b >  a
+        case OP_JUMP_IF_GT:  return 0x87;                         // ja: a >  b
+        case OP_JUMP_IF_LTE: return 0x83;                         // jae: b >= a
+        case OP_JUMP_IF_GTE: return 0x83;                         // jae: a >= b
         case OP_JUMP_IF_EQ_IMM:  return 0x84;   // same jcc, different operand form
         case OP_JUMP_IF_NEQ_IMM: return 0x85;
-        case OP_JUMP_IF_LT_IMM:  return 0x82;
-        case OP_JUMP_IF_GT_IMM:  return 0x87;
-        case OP_JUMP_IF_LTE_IMM: return 0x86;
-        case OP_JUMP_IF_GTE_IMM: return 0x83;
+        case OP_JUMP_IF_LT_IMM:  return 0x87;                      // ja: imm >  a
+        case OP_JUMP_IF_GT_IMM:  return 0x87;                      // ja: a >  imm
+        case OP_JUMP_IF_LTE_IMM: return 0x83;                      // jae: imm >= a
+        case OP_JUMP_IF_GTE_IMM: return 0x83;                      // jae: a >= imm
         case OP_JUMP_IF_NONE:     return 0x84;   // je: exit when the register is none
         case OP_JUMP_IF_NOT_NONE: return 0x85;   // jne: exit when the register is not none
         default:             return 0x84;
+    }
+}
+
+// true when the compare wants its operands swapped
+bool entry_op_swaps_cmp(Opcode op) {
+    switch (op) {
+        case OP_JUMP_IF_LT: case OP_JUMP_IF_LTE:
+        case OP_JUMP_IF_LT_IMM: case OP_JUMP_IF_LTE_IMM:
+            return true;
+        default:
+            return false;
     }
 }
 

@@ -223,16 +223,32 @@ JITContext* jit_create(BytecodeChunk* chunk) {
         info->vec_entries        = 0;                            // runtime selection counters
         info->vec_bails          = 0;
         info->vec_dst_tbl         = -1;
+        info->vec_src_tbl[0]      = -1;
+        info->vec_src_tbl[1]      = -1;
+        info->vec_src_tbl[2]      = -1;
+        info->vec_src_n            = 0;
 
         bool any = false;                                        // did any variant succeed?
 
         // simd variant: pure win when the body matches a vector pattern
-        if (be->emit_loop_vec &&
-            be->emit_loop_vec(ctx, &cb, info, (void**)&info->native_fn_vec)) {
-            any = true;
-            if (jit_trace_enabled())
-                fprintf(stderr, "[jit] loop #%d pc=%d simd variant compiled\n",
-                        i, info->entry_pc);
+        if (be->emit_loop_vec) {
+            size_t vec_before = cb.len;
+            if (be->emit_loop_vec(ctx, &cb, info, (void**)&info->native_fn_vec)) {
+                any = true;
+#if defined(APEX_JIT_TRACE_BUILD) && APEX_JIT_TRACE_BUILD
+                if (jit_trace_enabled()) {
+                    char lbl[96];
+                    snprintf(lbl, sizeof(lbl),
+                             "; === loop %d @pc=%d kind=%s SIMD variant ===",
+                             i, info->entry_pc, jit_trace_loop_kind(info->kind));
+                    size_t off = (size_t)((uint8_t*)info->native_fn_vec - ctx->code);
+                    jit_disasm_dump(lbl, ctx->code + off, cb.len - off);
+                }
+#endif
+                if (jit_trace_enabled())
+                    fprintf(stderr, "[jit] loop #%d pc=%d simd variant compiled\n",
+                            i, info->entry_pc);
+            }
         }
 
         if (info->kind == JIT_LOOP_NUMERIC_FOR) {
@@ -600,10 +616,26 @@ JitLoopResult jit_try_native_loop(JITContext* ctx, int pc, uint64_t* regs,
     // simd variant gets first refusal
     uint64_t* globals_early = ctx->vm ? (uint64_t*)((VM*)ctx->vm)->globals : NULL;
     // the simd variant handles any resume point itself
-    const char* vec_env = getenv("APEX_VEC");
-    bool vec_on = !(vec_env && vec_env[0] == '0' && vec_env[1] == '\0');
+    static int vec_env_state = -1;
+    if (vec_env_state < 0) {
+        const char* vec_env = getenv("APEX_VEC");
+        vec_env_state = (vec_env && vec_env[0] == '0' && vec_env[1] == '\0') ? 0 : 1;
+    }
+    bool vec_on = vec_env_state != 0;
     bool vec_ok = info->native_fn_vec && fast_guard_ok &&
                   info->vec_bails <= info->vec_completes + 4 && vec_on;
+    // the simd variant reads and writes array_part directly
+    if (vec_ok) {
+        for (int k = 0; k < info->vec_src_n; k++) {
+            int ts = info->vec_src_tbl[k];
+            if (ts < 0 || ts >= frame_size) continue;
+            Value tv = regs[ts];
+            if (IS_TABLE(tv) && AS_TABLE(tv)->hash_count != 0) {
+                vec_ok = false;                              // hash part shadows keys
+                break;
+            }
+        }
+    }
     if (vec_ok && info->table.used && info->table.written &&
         info->for_end_reg >= 0 && info->for_end_reg < frame_size &&
         IS_NUMBER(regs[info->for_end_reg])) {
@@ -621,24 +653,6 @@ JitLoopResult jit_try_native_loop(JITContext* ctx, int pc, uint64_t* regs,
         double (*vec_fn)(uint64_t*, uint64_t*) = NULL;
         memcpy(&vec_fn, &info->native_fn_vec, sizeof(vec_fn));  // avoid cast ub
         double bail = vec_fn(regs, globals_early);
-        // the native loop wrote counter-keyed slots directly into array_part without touching array_count
-        if (info->for_var_reg >= 0 && info->for_var_reg < frame_size &&
-            info->for_end_reg >= 0 && info->for_end_reg < frame_size &&
-            IS_NUMBER(regs[info->for_var_reg]) && IS_NUMBER(regs[info->for_end_reg])) {
-            double vres = AS_NUMBER(regs[info->for_var_reg]);
-            double vend = AS_NUMBER(regs[info->for_end_reg]);
-            int last = (int)vres - 1;                       // highest element index written
-            // the simd variant publishes its own store target
-            int slots[2] = { info->vec_dst_tbl, info->table.slot };
-            for (int si = 0; si < 2; si++) {
-                int slot = slots[si];
-                if (slot >= 0 && slot < frame_size &&
-                    IS_TABLE(regs[slot]) && last > (int)0) {
-                    Table* t = AS_TABLE(regs[slot]);
-                    if (t->array_part && last > t->array_count) t->array_count = last;
-                }
-            }
-        }
         if (bail == 0.0) {                                     // completed natively
             info->vec_completes++;
             *exit_pc = info->exit_pc;
