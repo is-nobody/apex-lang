@@ -510,21 +510,56 @@ void emit_return_zero(const X86_64Abi* abi, CodeBuf* cb, int base_frame) {
 
 // emits indirect call through func_table[func_idx] (args in xmm0/xmm1, result in xmm0)
 void emit_call_func(CodeBuf* cb, JITContext* ctx, int func_idx) {
+    if (func_idx >= 0 && func_idx < ctx->func_count &&
+        ctx->func_table[func_idx]) {                             // callee entry known?
+        uint8_t* target = (uint8_t*)ctx->func_table[func_idx];    // same code page
+        emit_u8(cb, 0xE8);                                       // call rel32
+        int32_t rel = (int32_t)(target - (cb->buf + cb->len + 4)); // len is past E8
+        emit_i32(cb, rel);                                        // direct call, 5 bytes
+        return;
+    }
     uint64_t slot_addr = (uint64_t)(uintptr_t)&ctx->func_table[func_idx];  // address of the slot
     x86_emit_movabs_r11(cb, slot_addr);                      // r11 = &func_table[idx]
     emit_u8(cb, 0x41); emit_u8(cb, 0xFF); emit_u8(cb, 0x13); // call [r11]
 }
 
-// emits a call to `callee`; if it is the function currently being emitted
-void emit_call_or_self(CodeBuf* cb, JITContext* ctx, int callee,
-                       int self_idx, size_t self_mark) {
-    if (callee == self_idx) {
+// emits a call to `callee` from a function body
+void emit_call_or_self(X86FuncEmitState* st, int callee) {
+    CodeBuf* cb = st->cb;
+    JITContext* ctx = st->ctx;
+    if (callee == st->func_idx) {
         emit_u8(cb, 0xE8);                                   // call rel32
-        int32_t back = (int32_t)self_mark - (int32_t)(cb->len + 4);
+        int32_t back = (int32_t)st->mark - (int32_t)(cb->len + 4);
         emit_i32(cb, back);                                  // rel32 to function entry
         return;
     }
-    emit_call_func(cb, ctx, callee);
+    if (callee >= 0 && callee < ctx->func_count &&
+        ctx->func_table[callee]) {                           // backward ref: entry known
+        emit_call_func(cb, ctx, callee);                     // direct call rel32
+        return;
+    }
+    if (callee >= 0 && callee < ctx->func_count) {          // forward ref: pool it
+        int lit = -1;                                        // dedupe against earlier sites
+        for (int i = 0; i < st->func_addr_count; i++)
+            if (st->func_addr_target[i] == callee) { lit = i; break; }
+        if (lit >= 0 || st->func_addr_count < X86_FUNC_ADDR_LITERALS) {
+            if (lit < 0) {                                   // new literal slot
+                lit = st->func_addr_count;
+                st->func_addr_literal[lit] =
+                    (uint64_t)(uintptr_t)&ctx->func_table[callee];
+                st->func_addr_target[lit] = callee;
+                st->func_addr_count++;
+            }
+            // two-level dereference: the literal holds &ctx->func_table[callee]
+            emit_u8(cb, 0x4C); emit_u8(cb, 0x8B); emit_u8(cb, 0x1D); // mov r11, [rip+disp32]
+            size_t at = cb->len;                             // placeholder offset
+            emit_i32(cb, 0);
+            x86_func_rip_fixup(st, at, st->func_n_imms + lit); // patch after pool append
+            emit_u8(cb, 0x41); emit_u8(cb, 0xFF); emit_u8(cb, 0x13); // call [r11]
+            return;
+        }
+    }
+    emit_call_func(cb, ctx, callee);                        // fallback: movabs + call
 }
 
 // returns the jcc opcode that exits the loop when the entry condition is met

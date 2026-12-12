@@ -72,19 +72,16 @@ static void loop_table_get_key_str(X86LoopBodyState* st) {
     emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xC7);         // sysv: rdi = table*
 #endif
     uint64_t prefix_addr = (uint64_t)(uintptr_t)st->chunk->constants[prefix_idx].cached_str;
-    x86_emit_movabs_rax(cb, prefix_addr);                            // rax = &prefix
 #if defined(_WIN32) || defined(_WIN64)
-    emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xC2);         // win64: rdx = prefix
+    x86_loop_mov_imm64(st, X86_RDX, prefix_addr);                   // win64: rdx = prefix (staged?)
 #else
-    emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xC6);         // sysv: rsi = prefix
+    x86_loop_mov_imm64(st, X86_RSI, prefix_addr);                   // sysv: rsi = prefix (staged?)
 #endif
     x86_emit_movsd_load(cb, 0, x86_slot_disp(num_reg));              // xmm0 = num (sysv position)
 #if defined(_WIN32) || defined(_WIN64)
     x86_emit_sse66_rr(cb, 0x28, 2, 0);                               // win64: xmm2 = num
 #endif
-    uint64_t helper = (uint64_t)(uintptr_t)&jit_table_get_key_str;   // helper address
-    x86_emit_movabs_rax(cb, helper);                                 // rax = helper
-    emit_u8(cb, 0xFF); emit_u8(cb, 0xD0);                            // call rax
+    x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&jit_table_get_key_str);  // call [rip+pool]
     x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(st->d));       // regs[d] = returned value
     x86_emit_load_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));  // restore frame_reg
     x86_cache_clear(st->cache);                                      // callee clobbered all xmm
@@ -111,11 +108,10 @@ static void loop_table_set_key_str(X86LoopBodyState* st) {
     emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xC7);         // sysv: rdi = table*
 #endif
     uint64_t prefix_addr = (uint64_t)(uintptr_t)st->chunk->constants[prefix_idx].cached_str;
-    x86_emit_movabs_rax(cb, prefix_addr);                            // rax = &prefix
 #if defined(_WIN32) || defined(_WIN64)
-    emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xC2);         // win64: rdx = prefix
+    x86_loop_mov_imm64(st, X86_RDX, prefix_addr);                   // win64: rdx = prefix (staged?)
 #else
-    emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xC6);         // sysv: rsi = prefix
+    x86_loop_mov_imm64(st, X86_RSI, prefix_addr);                   // sysv: rsi = prefix (staged?)
 #endif
     x86_emit_movsd_load(cb, 0, x86_slot_disp(num_reg));              // xmm0 = num (sysv position)
 #if defined(_WIN32) || defined(_WIN64)
@@ -127,9 +123,7 @@ static void loop_table_set_key_str(X86LoopBodyState* st) {
 #else
     emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xC2);         // sysv: rdx = value
 #endif
-    uint64_t helper = (uint64_t)(uintptr_t)&jit_table_set_key_str;   // helper address
-    x86_emit_movabs_rax(cb, helper);
-    emit_u8(cb, 0xFF); emit_u8(cb, 0xD0);                            // call rax
+    x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&jit_table_set_key_str);  // call [rip+pool]
     x86_emit_load_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));  // restore frame_reg
     x86_cache_clear(st->cache);                                      // callee clobbered all xmm
 }
@@ -264,15 +258,15 @@ static void loop_table_get_const(X86LoopBodyState* st) {
     if (xt >= 0) x86_emit_movq_rax_xmm(cb, xt);                      // rax = raw table value
     else         x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(a));
 
-    x86_emit_movabs_r11(cb, X86_TAG_MASK);                           // r11 = tag mask
+    x86_loop_mov_imm64(st, X86_R11, X86_TAG_MASK);                   // r11 = tag mask (staged?)
     x86_emit_mov_r64_r64(cb, X86_RDX, X86_RAX);                      // rdx = raw value
     emit_u8(cb, 0x4C); emit_u8(cb, 0x21); emit_u8(cb, 0xDA);         // and rdx, r11
-    x86_emit_movabs_r11(cb, X86_TABLE_BITS);                         // r11 = table tag
+    x86_loop_mov_imm64(st, X86_R11, X86_TABLE_BITS);                 // r11 = table tag (staged?)
     x86_emit_cmp_r64(cb, X86_RDX, X86_R11);                          // is it a table?
     size_t jne_not_table = emit_jcc32_placeholder(cb, 0x85);         // jne .not_table
 
     x86_emit_clear_high16_rax(cb);                                   // strip tag: rax = Table*
-    x86_emit_movabs_r11(cb, (uint64_t)(uintptr_t)key_str);           // r11 = key pointer
+    x86_loop_mov_imm64(st, X86_R11, (uint64_t)(uintptr_t)key_str);   // r11 = key pointer (staged?)
     x86_emit_movzx_r32_m8(cb, X86_RDX, X86_R11, APEX_SO_HASH_COMPUTED);  // rdx = key->hash_computed
     x86_emit_test_r32(cb, X86_RDX, X86_RDX);                         // hash already computed?
     size_t jz_slow_hash = emit_jcc32_placeholder(cb, 0x84);          // jz .slow
@@ -397,8 +391,7 @@ static void loop_table_set(X86LoopBodyState* st) {
         x86_emit_load_r64_rbp(cb, X86_RDX, x86_slot_disp(key_reg));  // rdx = key value
         x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(val_reg));  // rcx = value
 #endif
-        x86_emit_movabs_rax(cb, (uint64_t)(uintptr_t)&jit_op_table_set);
-        emit_u8(cb, 0xFF); emit_u8(cb, 0xD0);                        // call rax
+        x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&jit_op_table_set);  // call [rip+pool]
         x86_emit_load_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));  // restore frame_reg
         x86_cache_clear(cache);                                      // callee clobbered all xmm
         return;                                                      // store is complete
@@ -469,15 +462,15 @@ static void loop_table_set_const(X86LoopBodyState* st) {
     if (xt >= 0) x86_emit_movq_rax_xmm(cb, xt);                      // rax = raw table value
     else         x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(d));
 
-    x86_emit_movabs_r11(cb, X86_TAG_MASK);                           // r11 = tag mask
+    x86_loop_mov_imm64(st, X86_R11, X86_TAG_MASK);                   // r11 = tag mask (staged?)
     x86_emit_mov_r64_r64(cb, X86_RDX, X86_RAX);                      // rdx = raw value
     emit_u8(cb, 0x4C); emit_u8(cb, 0x21); emit_u8(cb, 0xDA);         // and rdx, r11
-    x86_emit_movabs_r11(cb, X86_TABLE_BITS);                         // r11 = table tag
+    x86_loop_mov_imm64(st, X86_R11, X86_TABLE_BITS);                 // r11 = table tag (staged?)
     x86_emit_cmp_r64(cb, X86_RDX, X86_R11);                          // is it a table?
     size_t jne_not_table = emit_jcc32_placeholder(cb, 0x85);         // jne .not_table
 
     x86_emit_clear_high16_rax(cb);                                   // strip tag: rax = Table*
-    x86_emit_movabs_r11(cb, (uint64_t)(uintptr_t)key_str);           // r11 = key pointer
+    x86_loop_mov_imm64(st, X86_R11, (uint64_t)(uintptr_t)key_str);   // r11 = key pointer (staged?)
     x86_emit_movzx_r32_m8(cb, X86_RDX, X86_R11, APEX_SO_HASH_COMPUTED);  // rdx = key->hash_computed
     x86_emit_test_r32(cb, X86_RDX, X86_RDX);                         // hash already computed?
     size_t jz_slow_hash = emit_jcc32_placeholder(cb, 0x84);          // jz .slow
@@ -562,8 +555,7 @@ static void loop_table_set_const(X86LoopBodyState* st) {
         else         x86_emit_load_r64_rbp(cb, X86_RSI, x86_slot_disp(b));
 #endif
     }
-    x86_emit_movabs_rax(cb, (uint64_t)(uintptr_t)&jit_store_slot);
-    emit_u8(cb, 0xFF); emit_u8(cb, 0xD0);                            // call rax
+    x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&jit_store_slot);  // call [rip+pool]
     x86_emit_load_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));
     size_t jmp_done_from_hit = emit_jmp32_placeholder(cb);           // jmp .done
 

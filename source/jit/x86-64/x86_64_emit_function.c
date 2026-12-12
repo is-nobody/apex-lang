@@ -141,6 +141,53 @@ static uint64_t nonref_transfer(BytecodeChunk* chunk, int pc, int end, uint64_t 
     }
 }
 
+// forward dataflow over basic-tier frame slots: bits PROVEN to hold tagged refs
+static uint64_t mustref_transfer(BytecodeChunk* chunk, int pc, int end, uint64_t in,
+                                 bool func_has_backward_jump) {
+    Instruction* inst = &chunk->code[pc];                            // current instruction
+    Opcode op = inst->opcode;
+    int d = inst->operands[0];                                       // destination slot
+    if (d < 0 || d >= 64) return in;                                 // untracked dest
+
+    if (is_dead_skipped_store(chunk, pc, end, op, d, func_has_backward_jump))
+        return in;                                                    // store never emitted: old value stays
+
+    switch (op) {
+        // proven plain producers: the slot can never hold a ref afterwards
+        case OP_LOAD_NUM_IMM: case OP_LOAD_NUM: case OP_LOAD_BOOL: case OP_LOAD_NONE:
+        case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_MOD:
+        case OP_ADD_IMM: case OP_SUB_IMM: case OP_MUL_IMM: case OP_DIV_IMM: case OP_MOD_IMM:
+        case OP_NEG: case OP_INC: case OP_DEC:
+        case OP_CMP_EQ: case OP_CMP_NEQ: case OP_CMP_EQ_NUM: case OP_CMP_NEQ_NUM:
+        case OP_CMP_LT: case OP_CMP_GT: case OP_CMP_LTE: case OP_CMP_GTE:
+        case OP_AND: case OP_OR:
+            return in & ~(1ULL << d);
+        case OP_LOAD_CONST:                                          // string/function consts:
+            return in & ~(1ULL << d);                                // ownership unknown
+        case OP_MOVE: {                                              // dest inherits source's proof
+            int a = inst->operands[1];                               // source slot
+            if (a < 0 || a >= 64) return in & ~(1ULL << d);          // untracked source
+            uint64_t bit = (in >> a) & 1ULL;
+            return (in & ~(1ULL << d)) | (bit << d);
+        }
+        // always-tagged producers: strings and tables are refcounted objects
+        case OP_CONCAT: case OP_NEW_TABLE: case OP_LOAD_TABLE:
+            return in | (1ULL << d);
+        // unknown-result producers: the slot may or may not hold a ref
+        case OP_CALL_0: case OP_CALL_1: case OP_CALL_2:
+        case OP_CALL_BUILTIN: case OP_ASYNC_CALL_BUILTIN:
+        case OP_CALL: case OP_ASYNC_CALL:
+        case OP_TABLE_GET: case OP_TABLE_GET_INT: case OP_TABLE_GET_NUM:
+        case OP_TABLE_GET_CONST: case OP_TABLE_GET_KEY_STR:
+        case OP_LOAD_GLOBAL:
+        case OP_TABLE_ITER_NEXT:
+        case OP_FOR_NEXT: case OP_FOR_NEXT_LOOP:
+            return in & ~(1ULL << d);
+        default:
+            return in;                                               // reads only / branches / stores
+    }
+}
+
 // meets `out` into every successor of an OP_SWITCH_* / OP_JUMP_TABLE dispatch
 static void nonref_meet_dispatch(BytecodeChunk* chunk, Instruction* inst,
                                  uint64_t* in, int start, int end, uint64_t out,
@@ -217,6 +264,42 @@ static uint64_t* compute_nonref_masks(BytecodeChunk* chunk, int start, int end,
             Opcode op = inst->opcode;
             uint64_t out = nonref_transfer(chunk, pc, end, in[i],
                                            func_has_backward_jump);
+            if (pc + 1 < end && !op_is_terminator(op)) {             // fall-through edge
+                if ((in[i + 1] & out) != in[i + 1]) {
+                    in[i + 1] &= out; changed = true;
+                }
+            }
+            int t = branch_target_of(inst);                          // explicit branch edge
+            if (t >= start && t < end &&
+                (in[t - start] & out) != in[t - start]) {
+                in[t - start] &= out; changed = true;
+            }
+            if (op == OP_JUMP_TABLE || op == OP_SWITCH_STR || op == OP_SWITCH_NUM)
+                nonref_meet_dispatch(chunk, inst, in, start, end, out, &changed);
+        }
+    }
+    return in;
+}
+
+// computes the per-pc MUSTREF bitmask (slots proven to hold tagged refs)
+static uint64_t* compute_mustref_masks(BytecodeChunk* chunk, int start, int end,
+                                       bool func_has_backward_jump) {
+    int n = end - start;
+    uint64_t* in = (uint64_t*)malloc(sizeof(uint64_t) * (size_t)n);
+    if (!in) return NULL;                                            // oom: no mustref proof
+
+    in[0] = 0;                                                       // args are unknown at entry
+    for (int i = 1; i < n; i++) in[i] = ~0ULL;                       // optimistic: all MUST-REF
+
+    bool changed = true;                                             // iterate to the fixpoint
+    while (changed) {
+        changed = false;
+        for (int i = 0; i < n; i++) {
+            int pc = start + i;
+            Instruction* inst = &chunk->code[pc];
+            Opcode op = inst->opcode;
+            uint64_t out = mustref_transfer(chunk, pc, end, in[i],
+                                            func_has_backward_jump);
             if (pc + 1 < end && !op_is_terminator(op)) {             // fall-through edge
                 if ((in[i + 1] & out) != in[i + 1]) {
                     in[i + 1] &= out; changed = true;
@@ -426,6 +509,7 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
     uint8_t*      use_snap    = NULL;                                // labels restoring from snapshot
     JitCacheSnap* jump_snap   = NULL;                                // per-label cache snapshots
     uint64_t*     nonref_masks = NULL;                               // per-pc NONREF dataflow bits
+    uint64_t*     mustref_masks = NULL;                              // per-pc MUSTREF dataflow bits
 
     jmp_buf local_bail;                                              // local catch frame
     jmp_buf* prev_bail = jit_bail_jmp;                               // previous outer frame
@@ -437,6 +521,7 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
         free(use_snap);
         free(jump_snap);
         free(nonref_masks);
+        free(mustref_masks);
         return false;
     }
 
@@ -480,7 +565,15 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
     // the walk releases every slot, so it must never observe stale stack data
     bool needs_init = !ctx->strict_pure[func_idx] || needs_cleanup;   // uninit slots must read as none
 
-    if (cb->len + (size_t)range_size * 256 + 512 + 256
+    // feature prescan feeding the constant-register hoisting below
+    bool has_concat = false, has_table_ctor = false;                  // per-function features
+    for (int pc = start; pc < end; pc++) {
+        Opcode op = chunk->code[pc].opcode;
+        if (op == OP_CONCAT) has_concat = true;                       // needs tag mask + str bits
+        else if (op == OP_NEW_TABLE || op == OP_LOAD_TABLE) has_table_ctor = true;
+    }
+
+    if (cb->len + (size_t)range_size * 256 + 512 + 256 + 1024
         + x86_builtin_site_budget(chunk, start, end) > cb->cap)        // capacity incl. many-arg stub
         JIT_FATAL("code buffer too small for function %d", func_idx);
 
@@ -574,25 +667,40 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
 
     size_t mark = cb->len;                                           // rollback point
 
-    // basic-tier NONREF slot dataflow
-    if (basic_mode && nregs <= 64)
+    // basic-tier NONREF + MUSTREF slot dataflows
+    if (basic_mode && nregs <= 64) {
         nonref_masks = compute_nonref_masks(chunk, start, end, arity, nregs,
                                            func_has_backward_jump);
+        mustref_masks = compute_mustref_masks(chunk, start, end,
+                                              func_has_backward_jump);
+    }
 
     // slots that may still hold a refcounted value at any return site
     uint64_t exit_ref_mask = 0;                                      // 0 without dataflow
+    uint64_t exit_must_mask = 0;                                     // AND over return sites
+    uint64_t walk_ref_mask = 0;                                     // union over every pc
     if (nonref_masks) {
+        bool any_ret = false;                                       // saw a return site yet?
         for (int pc = start; pc < end; pc++) {
             Opcode op = chunk->code[pc].opcode;
             if (op != OP_RETURN && op != OP_RETURN_NUM && op != OP_RETURN_BOOL &&
                 op != OP_RETURN_NUM_IMM && op != OP_RETURN_NONE)
                 continue;                                             // not an exit site
             exit_ref_mask |= ~nonref_masks[pc - start];               // union of maybe-ref slots
+            if (mustref_masks)                                        // intersect must-ref proofs
+                exit_must_mask = any_ret ? (exit_must_mask & mustref_masks[pc - start])
+                                         : mustref_masks[pc - start];
+            any_ret = true;
         }
-        exit_ref_mask &= (nregs >= 64) ? ~0ULL : ((1ULL << nregs) - 1ULL);  // walk range
+        for (int pc = start; pc < end; pc++)                          // bail-outs land anywhere
+            walk_ref_mask |= ~nonref_masks[pc - start];               // union of maybe-ref states
+        uint64_t slot_mask = (nregs >= 64) ? ~0ULL : ((1ULL << nregs) - 1ULL);
+        exit_ref_mask &= slot_mask;                                   // walk range
+        exit_must_mask &= slot_mask;                                   // must ⊆ ref range
+        walk_ref_mask &= slot_mask;                                   // walk range
     }
 
-    XmmCache cache_local;                                            // register cache state
+    XmmCache cache_local;
     XmmCache* cache = &cache_local;
     x86_cache_clear(cache);                                          // start empty
 
@@ -612,6 +720,28 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
         if (count_vm_sites(chunk, start, end, basic_mode) >= 3)      // hoist pays for its entry cost
             vm_slot = pocket_slot_base + n_pockets + extra_slots++;  // one load instead of per-site
     }
+
+    // callee-saved constant registers
+    int const_save_base = -1;                                        // first const-reg save slot
+    int const_regs[4];                                                // hoisted register numbers
+    int const_pool[4];                                                // pool slot feeding each reg
+    int n_const_regs = 0;                                             // count actually hoisted
+    if (needs_cleanup) {                                             // tag tests exist in this body
+        const_regs[n_const_regs] = X86_RBX;                           // qnan tag mask, always live
+        const_pool[n_const_regs++] = X86_POOL_QNAN_MASK;
+        if (has_concat) {                                            // concat inline pair
+            const_regs[n_const_regs] = X86_R12;                       // full tag mask
+            const_pool[n_const_regs++] = X86_POOL_TAG_MASK;
+            const_regs[n_const_regs] = X86_R13;                       // string tag bits
+            const_pool[n_const_regs++] = X86_POOL_STR_BITS;
+        }
+        if (has_table_ctor) {                                        // table ctor re-tag
+            const_regs[n_const_regs] = X86_R14;                       // table tag bits
+            const_pool[n_const_regs++] = X86_POOL_TABLE_BITS;
+        }
+        const_save_base = pocket_slot_base + n_pockets + extra_slots; // after other scratch
+        extra_slots += n_const_regs;                                 // one save slot per reg
+    }
     int base_frame  = align16(8 * (nregs + n_pockets + extra_slots)); // incl. saves and scratch
     int frame_size  = base_frame + abi->frame_extra;                 // plus abi extras
 
@@ -623,11 +753,17 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
         x86_emit_store_r64_rbp(cb, gpr, disp);
     }
 
+    for (int i = 0; i < n_const_regs; i++)                           // save caller's const regs
+        x86_emit_store_r64_rbp(cb, const_regs[i],
+                                x86_slot_disp(const_save_base + i));
+    for (int i = 0; i < n_const_regs; i++)                           // load each constant once:
+        x86_pool_load_const(cb, ctx, const_regs[i], const_pool[i]);   // live across all calls
+
     if (needs_init) {                                                // unassigned slots read as none
         // fill frame[arity..nregs) with NONE using 16-byte stores
         int lo = arity;                                              // first unassigned slot
         int hi = nregs;                                              // one past the last
-        x86_emit_movabs_rax(cb, X86_NONE_BITS);                      // rax = none bit pattern
+        x86_pool_load_const(cb, ctx, X86_RAX, X86_POOL_NONE_BITS);   // rax = none bits [rip+pool]
         if (hi - lo >= 2) {                                          // pair the leading slots
             x86_emit_movq_xmm_rax(cb, XMM_SCRATCH);                   // xmm15 = none bits
             while (hi - lo >= 2) {                                   // two qwords per store
@@ -648,8 +784,8 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
     }
 
     if (iter_depth_slot >= 0) {                                      // snapshot iterator depths
-        x86_emit_movabs_rax(cb, (uint64_t)(uintptr_t)&ctx->vm);      // rax = &ctx->vm
-        x86_emit_load_r64_base(cb, X86_RCX, X86_RAX, 0);             // rcx = ctx->vm, loaded once
+        x86_pool_load_vm(cb, ctx, X86_RAX);                          // rax = [rip+pool]; rax = vm
+        x86_emit_mov_r64_r64(cb, X86_RCX, X86_RAX);                  // rcx = vm, loaded once
         emit_u8(cb, 0x8B); emit_u8(cb, 0x81);                        // mov eax, [rcx+disp32]
         emit_i32(cb, (int32_t)offsetof(VM, iterator_depth));          // load iterator_depth
         x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(iter_depth_slot));
@@ -693,6 +829,12 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
     st.pocket_slot_base = pocket_slot_base;  st.base_frame = base_frame;
     st.func_has_backward_jump = func_has_backward_jump;
     st.nonref_masks = nonref_masks;                                   // per-pc NONREF proofs
+    st.mask_reg = (n_const_regs > 0) ? X86_RBX : -1;                // qnan mask home
+    st.tagmask_reg = (has_concat && needs_cleanup) ? X86_R12 : -1;  // concat tag mask
+    st.strtag_reg = (has_concat && needs_cleanup) ? X86_R13 : -1;    // string tag bits
+    st.tabletag_reg = (has_table_ctor && needs_cleanup) ? X86_R14 : -1; // table tag bits
+    st.const_save_base = const_save_base;  st.n_const_regs = n_const_regs;
+    st.func_addr_count = 0;                                          // no pooled call literals yet
 
     for (int pc = start; pc < end; pc++) {                           // emit every bytecode
         label_off[pc - start] = (int32_t)cb->len;                    // record label address
@@ -762,20 +904,27 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
         emit_i32(cb, 0);
         size_t ret_jmp_patch = 0;                                    // ret-path jump, 0 = none
 
-        // return path: release only the slots the dataflow could not prove plain at a return site
+        // return path: release only the slots the dataflow could not prove plain
         size_t ret_cleanup = cb->len;                                // returns may land here
         if (exit_ref_mask != 0) {
-            x86_pool_load_const(cb, ctx, X86_R11, X86_POOL_QNAN_MASK);  // r11 = tag mask once
+            int m = x86_func_mask_reg(&st);                          // rbx (or r11 once)
+            // slots PROVEN tagged at every return site
             for (int s = 0; s < nregs && s < 64; s++) {
-                if (!((exit_ref_mask >> s) & 1ULL)) continue;         // provably non-ref
-                x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(s));  // rax = frame[s]
-                x86_emit_and_r64(cb, X86_RAX, X86_R11);                // rax = v & mask
-                x86_emit_cmp_r64(cb, X86_RAX, X86_R11);                // (v & qnan) == qnan?
+                if (!((exit_must_mask >> s) & 1ULL)) continue;         // not proven tagged
+                x86_emit_load_r64_rbp(cb, X86_RDI, x86_slot_disp(s));  // arg0 = value
+                x86_pool_call_fn(cb, ctx, (uint64_t)(uintptr_t)&value_decref);  // unconditional
+            }
+            // unknown slots: the runtime tag test still guards the rare call
+            for (int s = 0; s < nregs && s < 64; s++) {
+                if (!(((exit_ref_mask & ~exit_must_mask) >> s) & 1ULL)) continue;
+                x86_emit_load_r64_rbp(cb, X86_RDI, x86_slot_disp(s));  // arg0 = value (single load:
+                x86_emit_mov_r64_r64(cb, X86_RAX, X86_RDI);             // rax = copy for the
+                x86_emit_and_r64(cb, X86_RAX, m);                     // destructive and/cmp pair)
+                x86_emit_cmp_r64(cb, X86_RAX, m);                     // (v & qnan) == qnan?
                 emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                 // jne .skip (untagged)
                 size_t skip_patch = cb->len;                           // rare release path
                 emit_i32(cb, 0);
-                x86_emit_load_r64_rbp(cb, X86_RDI, x86_slot_disp(s));  // arg0 = value (reload:
-                x86_pool_call_fn(cb, ctx, (uint64_t)(uintptr_t)&value_decref);  // test clobbered it)
+                x86_pool_call_fn(cb, ctx, (uint64_t)(uintptr_t)&value_decref);  // rdi already staged
                 int32_t skip_rel = (int32_t)cb->len - (int32_t)(skip_patch + 4);
                 memcpy(cb->buf + skip_patch, &skip_rel, 4);            // patch skip jump
             }
@@ -784,48 +933,53 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
             emit_i32(cb, 0);
         }
 
-        // full walk: every frame slot; bail-outs and fall-through only
+        // full walk: every slot that can hold a ref anywhere
+        int walk_hi = walk_ref_mask ? 63 - __builtin_clzll(walk_ref_mask) : -1;
         size_t full_cleanup = cb->len;                               // bail-outs reach here
-        // walk every frame slot and release mortal references
-        x86_emit_store_r64_rbp(cb, X86_R12, x86_slot_disp(pair_slot));  // save r12
-        emit_u8(cb, 0x49); emit_u8(cb, 0x83); emit_u8(cb, 0xCC);     // or r12, -1 (rex.w:
-        emit_u8(cb, 0xFF);                                           // imm8 sign-extends to 64 bits)
-        x86_pool_load_const(cb, ctx, X86_R11, X86_POOL_QNAN_MASK);  // r11 = tag mask [rip+pool]
-        size_t walk_top = cb->len;                                   // walk loop head
-        if (nregs <= 126) {                                          // imm8 form is 3 bytes shorter
-            emit_u8(cb, 0x41); emit_u8(cb, 0x83); emit_u8(cb, 0xFC); // cmp r12d, -(nregs+1)
-            emit_u8(cb, (uint8_t)-(nregs + 1));                     // imm8 sentinel
-        } else {
-            emit_u8(cb, 0x41); emit_u8(cb, 0x81); emit_u8(cb, 0xFC); // cmp r12d, -(nregs+1)
-            emit_i32(cb, -(nregs + 1));                             // imm32 sentinel
+        size_t common_tail;                                           // set below
+        if (walk_hi >= 0) {                                          // anything to walk at all?
+            // walk every reachable frame slot and release mortal references
+            x86_emit_store_r64_rbp(cb, X86_R12, x86_slot_disp(pair_slot));  // save r12
+            emit_u8(cb, 0x49); emit_u8(cb, 0x83); emit_u8(cb, 0xCC);   // or r12, -1 (rex.w:
+            emit_u8(cb, 0xFF);                                       // imm8 sign-extends to 64 bits)
+            int m = x86_func_mask_reg(&st);                          // rbx (or r11 once)
+            size_t walk_top = cb->len;                               // walk loop head
+            if (walk_hi + 1 <= 126) {                                // imm8 form is 3 bytes shorter
+                emit_u8(cb, 0x41); emit_u8(cb, 0x83); emit_u8(cb, 0xFC); // cmp r12d, -(walk_hi+1)
+                emit_u8(cb, (uint8_t)-(walk_hi + 1));                 // imm8 sentinel
+            } else {
+                emit_u8(cb, 0x41); emit_u8(cb, 0x81); emit_u8(cb, 0xFC); // cmp r12d, -(walk_hi+1)
+                emit_i32(cb, -(walk_hi + 1));                         // imm32 sentinel
+            }
+            emit_u8(cb, 0x0F); emit_u8(cb, 0x84);                    // je walk_done
+            size_t walk_done_patch = cb->len;
+            emit_i32(cb, 0);
+            emit_u8(cb, 0x4A); emit_u8(cb, 0x8B); emit_u8(cb, 0x7C);   // mov rdi, [rbp + r12*8 + 0]
+            emit_u8(cb, 0xE5); emit_u8(cb, 0x00);                     // sib: scale 8, index r12, base rbp
+            emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xFE);   // mov rsi, rdi (single staging:
+            x86_emit_and_r64(cb, X86_RSI, m);                        // rsi = v & mask, rdi kept
+            x86_emit_cmp_r64(cb, X86_RSI, m);                         // (v & qnan) == qnan?
+            emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                    // jne skip (untagged)
+            size_t walk_skip_patch = cb->len;
+            emit_i32(cb, 0);
+            x86_pool_call_fn(cb, ctx, (uint64_t)(uintptr_t)&value_decref);  // rdi already staged
+            int32_t skip_rel = (int32_t)cb->len - (int32_t)(walk_skip_patch + 4);
+            memcpy(cb->buf + walk_skip_patch, &skip_rel, 4);           // patch skip jump
+            emit_u8(cb, 0x49); emit_u8(cb, 0xFF); emit_u8(cb, 0xCC);   // dec r12 (rex.w keeps sign)
+            emit_u8(cb, 0xE9);                                       // jmp walk_top
+            emit_i32(cb, (int32_t)walk_top - (int32_t)(cb->len + 4)); // back edge rel32
+            int32_t done_rel = (int32_t)cb->len - (int32_t)(walk_done_patch + 4);
+            memcpy(cb->buf + walk_done_patch, &done_rel, 4);           // patch done jump
+            x86_emit_load_r64_rbp(cb, X86_R12, x86_slot_disp(pair_slot));  // restore r12
         }
-        emit_u8(cb, 0x0F); emit_u8(cb, 0x84);                        // je walk_done
-        size_t walk_done_patch = cb->len;
-        emit_i32(cb, 0);
-        emit_u8(cb, 0x4A); emit_u8(cb, 0x8B); emit_u8(cb, 0x74);     // mov rsi, [rbp + r12*8 + 0]
-        emit_u8(cb, 0xE5); emit_u8(cb, 0x00);                       // sib: scale 8, index r12, base rbp
-        x86_emit_and_r64(cb, X86_RSI, X86_R11);                      // rsi = v & mask
-        x86_emit_cmp_r64(cb, X86_RSI, X86_R11);                      // (v & qnan) == qnan?
-        emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                        // jne skip (untagged)
-        size_t walk_skip_patch = cb->len;
-        emit_i32(cb, 0);
-        emit_u8(cb, 0x4A); emit_u8(cb, 0x8B); emit_u8(cb, 0x7C);     // mov rdi, [rbp + r12*8 + 0]
-        emit_u8(cb, 0xE5); emit_u8(cb, 0x00);                       // reload: the test clobbered it
-        x86_pool_call_fn(cb, ctx, (uint64_t)(uintptr_t)&value_decref);  // call [rip+pool]
-        int32_t skip_rel = (int32_t)cb->len - (int32_t)(walk_skip_patch + 4);
-        memcpy(cb->buf + walk_skip_patch, &skip_rel, 4);             // patch skip jump
-        emit_u8(cb, 0x49); emit_u8(cb, 0xFF); emit_u8(cb, 0xCC);     // dec r12 (rex.w keeps sign)
-        emit_u8(cb, 0xE9);                                           // jmp walk_top
-        emit_i32(cb, (int32_t)walk_top - (int32_t)(cb->len + 4));    // back edge rel32
-        int32_t done_rel = (int32_t)cb->len - (int32_t)(walk_done_patch + 4);
-        memcpy(cb->buf + walk_done_patch, &done_rel, 4);             // patch done jump
-        x86_emit_load_r64_rbp(cb, X86_R12, x86_slot_disp(pair_slot));  // restore r12
 
         // common tail: iterator depth restore, return staging, epilogue
-        size_t common_tail = cb->len;                                // both paths converge here
+        common_tail = cb->len;                                       // both paths converge here
         if (iter_depth_slot >= 0) {                                  // restore iterator depths
-            x86_emit_movabs_rax(cb, (uint64_t)(uintptr_t)&ctx->vm);  // rax = &ctx->vm
-            x86_emit_load_r64_base(cb, X86_RAX, X86_RAX, 0);         // rax = ctx->vm, loaded once
+            if (vm_slot >= 0)                                        // vm hoisted in the frame?
+                x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(vm_slot)); // rax = vm
+            else
+                x86_pool_load_vm(cb, ctx, X86_RAX);                   // rax = [rip+pool]; rax = [rax]
             x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(iter_depth_slot));   // saved depth
             emit_u8(cb, 0x89); emit_u8(cb, 0x88);                    // mov [rax+disp32], ecx
             emit_i32(cb, (int32_t)offsetof(VM, iterator_depth));     // store iterator_depth
@@ -835,6 +989,9 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
         }
         x86_emit_movq_xmem_rbp(cb, 0, x86_slot_disp(ret_slot));     // xmm0 = staged return value
         emit_gpr_pocket_restores(cb, pocket_slot_base, n_pockets);   // restore pockets before leaving
+        for (int i = 0; i < n_const_regs; i++)                       // restore hoisted const regs
+            x86_emit_load_r64_rbp(cb, const_regs[i],
+                                  x86_slot_disp(const_save_base + i));
         emit_leave_ret(cb, abi, base_frame);                         // leave; ret
 
         // patch the stub's forward jump and every recorded bail-out / return
@@ -858,6 +1015,9 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
         }
     } else {
         emit_gpr_pocket_restores(cb, pocket_slot_base, n_pockets);   // restore pockets before leaving
+        for (int i = 0; i < n_const_regs; i++)                       // restore hoisted const regs
+            x86_emit_load_r64_rbp(cb, const_regs[i],
+                                  x86_slot_disp(const_save_base + i));
         emit_return_zero(abi, cb, base_frame);                       // safety fallthrough
     }
 
@@ -867,6 +1027,8 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
         uint64_t bits; memcpy(&bits, &dv, 8);
         emit_u64(cb, bits);
     }
+    for (int i = 0; i < st.func_addr_count; i++)                     // append call-site literals
+        emit_u64(cb, st.func_addr_literal[i]);                       // &ctx->func_table[idx]
     for (int i = 0; i < st.rip_fixup_count; i++) {                   // patch rip-relative disp32s
         size_t patch_at = st.rip_fixup_at[i];
         size_t imm_at   = pool_off + 8 * (size_t)st.rip_fixup_imm[i];
@@ -895,6 +1057,7 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
 
     free(pred_count); free(needs_flush); free(use_snap); free(jump_snap);
     free(nonref_masks);
+    free(mustref_masks);
 
     // many-arg entry stub: rdi (sysv) / rcx (win64) points at an array of raw
     // value bits whose references transfer to the callee
@@ -910,8 +1073,8 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
             emit_u8(cb, (uint8_t)(0x40 | (i << 3) | arg_reg));        // modrm: mod=01, xmm<i>, [arg_reg+disp8]
             emit_u8(cb, (uint8_t)(8 * i));                            // displacement byte
         }
-        x86_emit_movabs_rax(cb, (uint64_t)(uintptr_t)(cb->buf + mark));  // rax = main body entry
-        emit_u8(cb, 0xFF); emit_u8(cb, 0xE0);                         // jmp rax (tail call)
+        emit_u8(cb, 0xE9);                                           // jmp rel32 (5 bytes, no
+        emit_i32(cb, (int32_t)mark - (int32_t)(cb->len + 4));       // movabs constant needed)
         ctx->many_table[func_idx] = (void*)(cb->buf + stub);          // publish many-arg entry
     }
 

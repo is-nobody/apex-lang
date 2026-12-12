@@ -216,8 +216,7 @@ void x86_loop_emit_move(X86LoopBodyState* st) {
                 default:
                     JIT_FATAL("LOAD_CONST unsupported type %d (pc=%d)", c->type, st->pc);
             }
-            x86_emit_movabs_rax(cb, bits);
-            x86_emit_movq_xmm_rax(cb, x);
+            x86_loop_const_to_xmm(st, x, bits);                       // staged movq or movabs+movq
             x86_cache_put(cache, x, st->d);
             break;
         }

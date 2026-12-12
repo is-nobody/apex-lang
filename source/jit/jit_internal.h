@@ -25,6 +25,9 @@ size_t x86_builtin_site_budget(BytecodeChunk* chunk, int start, int end);
 // upper bound on distinct immediates tracked per loop body
 #define JIT_MAX_IMMS 8
 
+// upper bound on loop-invariant constants staged into callee-saved gprs per loop
+#define JIT_MAX_STAGED_CONSTS 4
+
 // growable byte buffer used during code emission
 typedef struct {
     uint8_t* buf;  // destination buffer (mmap'd)
@@ -109,6 +112,11 @@ typedef struct {
     int  n_imms;                                  // number of distinct immediates precomputed
     struct { int32_t value; int slot; } imms[JIT_MAX_IMMS];  // value -> frame slot mapping
     bool imm_opt_ok;                              // all body immediates were precomputed
+
+    // loop-invariant constant staging
+    int      n_staged_consts;                                 // constants staged so far
+    uint64_t staged_const_bits[JIT_MAX_STAGED_CONSTS];        // the exact immediate staged
+    int      staged_const_gpr[JIT_MAX_STAGED_CONSTS];         // gpr holding each constant
 
     bool     uses_globals;  // true if the loop body reads or writes any global variable
 

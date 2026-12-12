@@ -90,6 +90,13 @@ enum {
     X86_POOL_NEG_BASE,          // &jit_neg_base
     X86_POOL_INC_BASE,          // &jit_inc_base
     X86_POOL_DEC_BASE,          // &jit_dec_base
+    X86_POOL_STR_APPEND_UNIQ,  // &jit_str_append_uniq (concat fast path)
+    X86_POOL_STR_CONCAT_NEW,   // &jit_str_concat_new (fresh single-alloc concat)
+    X86_POOL_TABLE_CREATE,     // &table_create (new_table inline)
+    X86_POOL_MATERIALIZE_TABLE, // &vm_materialize_const_table (load_table inline)
+    X86_POOL_TAG_MASK,         // X86_TAG_MASK bits
+    X86_POOL_STR_BITS,         // QNAN | TAG_STRING<<48 bits
+    X86_POOL_TABLE_BITS,       // X86_TABLE_BITS bits
     X86_POOL__COUNT
 };
 
@@ -165,7 +172,6 @@ void emit_prologue(CodeBuf* cb, const X86_64Abi* abi, int frame_size, int base_f
 void emit_leave_ret(CodeBuf* cb, const X86_64Abi* abi, int base_frame);
 void emit_return_zero(const X86_64Abi* abi, CodeBuf* cb, int base_frame);
 void emit_call_func(CodeBuf* cb, JITContext* ctx, int func_idx);
-void emit_call_or_self(CodeBuf* cb, JITContext* ctx, int callee, int self_idx, size_t self_mark);
 uint8_t jcc_for_entry_op(Opcode op);                                 // jcc opcode that exits the loop
 bool slot_read_before_write(BytecodeChunk* chunk, int pc_after, int end, int s);
 bool slot_live_in_loop(BytecodeChunk* chunk, int entry, int back_edge, int pc, int s);
@@ -222,6 +228,20 @@ typedef struct X86FuncEmitState {
 
     XmmCache*        cache;                                          // live xmm register cache
 
+    // callee-saved constant registers
+    int              mask_reg;                                     // reg holding the qnan tag mask (rbx or r11)
+    int              tagmask_reg;                                  // reg holding X86_TAG_MASK, or -1
+    int              strtag_reg;                                   // reg holding the string tag bits, or -1
+    int              tabletag_reg;                                  // reg holding the table tag bits, or -1
+    int              const_save_base;                              // first frame slot for const-reg saves
+    int              n_const_regs;                                  // number of hoisted const regs
+
+    // trailing-pool literals (callee table slot addresses) for rip-relative calls
+#define X86_FUNC_ADDR_LITERALS 32                             // max pooled call literals
+    uint64_t         func_addr_literal[X86_FUNC_ADDR_LITERALS]; // &ctx->func_table[idx]
+    int              func_addr_target[X86_FUNC_ADDR_LITERALS];  // callee idx of each literal
+    int              func_addr_count;                              // literals recorded so far
+
     int*             slot_pocket_gpr;                                // slot -> pocket gpr index, or -1
     int*             slot_to_pocket;                                 // pocket gpr index -> slot, or -1
     int              n_pockets;                                      // assigned pocket gprs
@@ -261,6 +281,42 @@ typedef struct X86LoopBodyState {
     bool             touched_nan_check;                              // emit NaN->none rewrite after the handler
 } X86LoopBodyState;
 
+// nan-boxed string tag bits (QNAN | TAG_STRING<<48)
+#define X86_STR_CONST_BITS (X86_QNAN_MASK | ((uint64_t)TAG_STRING << 48))
+
+// returns the callee-saved gpr staging this loop-invariant immediate
+static inline int x86_loop_staged_gpr(const X86LoopBodyState* st, uint64_t bits) {
+    for (int i = 0; i < st->info->n_staged_consts; i++)
+        if (st->info->staged_const_bits[i] == bits)                  // value-keyed lookup
+            return st->info->staged_const_gpr[i];
+    return -1;
+}
+
+// materializes a loop-invariant imm64 into a gpr
+static inline void x86_loop_mov_imm64(X86LoopBodyState* st, int dst, uint64_t v) {
+    int g = x86_loop_staged_gpr(st, v);                              // staged for this loop?
+    if (g >= 0) x86_emit_mov_r64_r64(st->cb, dst, g);                 // mov dst, staged
+    else        x86_emit_movabs_r64(st->cb, dst, v);                  // unstaged: movabs dst
+}
+
+// loads constant bits into an xmm: 5-byte movq from the staged register when available
+static inline void x86_loop_const_to_xmm(X86LoopBodyState* st, int xmm, uint64_t bits) {
+    int g = x86_loop_staged_gpr(st, bits);                           // staged for this loop?
+    if (g >= 0) {                                                    // movq xmm, staged
+        x86_emit_movq_xmm_gpr(st->cb, xmm, g);
+        return;
+    }
+    x86_emit_movabs_rax(st->cb, bits);                               // unstaged: rax = bits
+    x86_emit_movq_xmm_rax(st->cb, xmm);                              // xmm = rax
+}
+
+// loads the qnan tag mask into the function-tier mask register and returns it
+static inline int x86_func_mask_reg(X86FuncEmitState* st) {
+    if (st->mask_reg >= 0) return st->mask_reg;                     // hoisted in rbx
+    x86_pool_load_const(st->cb, st->ctx, X86_R11, X86_POOL_QNAN_MASK);
+    return X86_R11;                                                // transient scratch reg
+}
+
 static inline void x86_func_rip_fixup(X86FuncEmitState* st, size_t at, int imm_idx) {
     if (st->rip_fixup_count >= 256)                                  // pending rip fixups full?
         JIT_FATAL("rip fixup overflow in function %d", st->func_idx);
@@ -285,6 +341,7 @@ static inline void x86_func_tab_fixup(X86FuncEmitState* st, size_t at, int targe
 
 // function body category entry points
 void x86_func_emit_move (X86FuncEmitState* st);                      // OP_MOVE, OP_LOAD_*
+void emit_call_or_self(X86FuncEmitState* st, int callee);            // direct rel32 / pooled literal / movabs
 void x86_func_emit_move_plain(X86FuncEmitState* st);                 // basic tier: raw copy for proven non-ref move
 void x86_func_emit_arith(X86FuncEmitState* st);                      // OP_ADD..OP_DEC
 void x86_func_emit_cmp  (X86FuncEmitState* st);                      // OP_CMP_*
@@ -314,6 +371,10 @@ size_t emit_loop_iteration(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
                            int save_slot, bool iter_in_xmm, int step_sign,
                            bool needs_helper, bool is_pure, XmmCache* out_exit_cache);
 bool loop_is_safe_to_emit(JITContext* ctx, JitLoopInfo* info);
+
+// scans the loop body for loop-invariant constants
+void x86_loop_stage_consts(JITContext* ctx, JitLoopInfo* info, int body_start,
+                           int body_end, const int* extra_reserved, int n_extra);
 bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
                               JitLoopInfo* info, int step_sign, bool is_pure, void** out_fn);
 bool x86_64_emit_loop_slow(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,

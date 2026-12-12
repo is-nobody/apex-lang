@@ -160,6 +160,110 @@ static void assign_table_caches(JITContext* ctx, JitLoopInfo* info) {
     }
 }
 
+// scans the loop body for loop-invariant constants
+static void stage_one_const(JitLoopInfo* info, uint64_t bits,
+                            const int* pocket_gprs, bool* used) {
+    for (int i = 0; i < info->n_staged_consts; i++)
+        if (info->staged_const_bits[i] == bits) return;             // already staged
+    if (info->n_staged_consts >= JIT_MAX_STAGED_CONSTS) return;      // pockets full
+    for (int j = 0; j < 4; j++) {                                   // find a free gpr
+        if (used[j]) continue;
+        used[j] = true;
+        info->staged_const_bits[info->n_staged_consts] = bits;       // record the immediate
+        info->staged_const_gpr [info->n_staged_consts] = pocket_gprs[j];
+        info->n_staged_consts++;
+        return;
+    }
+}
+
+// aligns the next loop entry to a 16-byte boundary
+static void align_loop_entry(CodeBuf* cb) {
+    while (cb->len & 15) emit_u8(cb, 0x90);                          // nop padding
+}
+
+// collector entry point, invoked once per emitted loop variant before the frame is sized
+void x86_loop_stage_consts(JITContext* ctx, JitLoopInfo* info, int body_start,
+                           int body_end, const int* extra_reserved, int n_extra) {
+    static const int pocket_gprs[4] = { X86_R12, X86_R13, X86_R14, X86_R15 };
+    bool used[4] = { false, false, false, false };                    // pockets already claimed
+    for (int i = 0; i < info->n_cached_tables; i++)                   // cached array_part bases
+        for (int j = 0; j < 4; j++)
+            if (info->cached_table_gpr[i] == pocket_gprs[j]) used[j] = true;
+    for (int i = 0; i < info->n_derived_caches; i++)                  // derived invariant bases
+        for (int j = 0; j < 4; j++)
+            if (info->derived_gpr[i] == pocket_gprs[j]) used[j] = true;
+    if (info->for_var_gpr >= 0)                                      // integer loop counter
+        for (int j = 0; j < 4; j++)
+            if (info->for_var_gpr == pocket_gprs[j]) used[j] = true;
+    for (int i = 0; i < n_extra; i++)                                // emitter-reserved gprs
+        for (int j = 0; j < 4; j++)
+            if (extra_reserved[i] == pocket_gprs[j]) used[j] = true;
+
+    info->n_staged_consts = 0;                                       // fresh table per variant
+    bool has_concat = false, has_const_key = false;
+    for (int pc = body_start; pc < body_end; pc++) {                 // pass 1: string constants
+        Instruction* inst = &ctx->chunk->code[pc];
+        switch (inst->opcode) {
+            case OP_LOAD_CONST: {                                     // boxed string constant
+                int cidx = inst->operands[1];
+                if (cidx >= 0 && cidx < ctx->chunk->const_count &&
+                    ctx->chunk->constants[cidx].type == CONST_STRING) {
+                    StringObject* s = (StringObject*)ctx->chunk->constants[cidx].cached_str;
+                    stage_one_const(info, MAKE_STRING(s), pocket_gprs, used);
+                }
+                break;
+            }
+            case OP_TABLE_GET_CONST: {                                // interned key pointer
+                int cidx = inst->operands[2];
+                if (cidx >= 0 && cidx < ctx->chunk->const_count &&
+                    ctx->chunk->constants[cidx].type == CONST_STRING)
+                    stage_one_const(info, (uint64_t)(uintptr_t)
+                        ctx->chunk->constants[cidx].cached_str, pocket_gprs, used);
+                has_const_key = true;
+                break;
+            }
+            case OP_TABLE_SET_CONST: {                               // interned key pointer
+                int cidx = inst->operands[1];
+                if (cidx >= 0 && cidx < ctx->chunk->const_count &&
+                    ctx->chunk->constants[cidx].type == CONST_STRING)
+                    stage_one_const(info, (uint64_t)(uintptr_t)
+                        ctx->chunk->constants[cidx].cached_str, pocket_gprs, used);
+                has_const_key = true;
+                break;
+            }
+            case OP_TABLE_GET_KEY_STR:                                // fused prefix pointers
+            case OP_TABLE_SET_KEY_STR: {
+                int cidx = (int)((uint32_t)inst->operands[2] >> 16);
+                if (cidx >= 0 && cidx < ctx->chunk->const_count &&
+                    ctx->chunk->constants[cidx].type == CONST_STRING)
+                    stage_one_const(info, (uint64_t)(uintptr_t)
+                        ctx->chunk->constants[cidx].cached_str, pocket_gprs, used);
+                break;
+            }
+            case OP_CALL_BUILTIN:                                    // builtin name pointer
+            case OP_ASYNC_CALL_BUILTIN: {
+                int cidx = inst->operands[1];
+                if (cidx >= 0 && cidx < ctx->chunk->const_count &&
+                    ctx->chunk->constants[cidx].type == CONST_STRING &&
+                    ctx->chunk->constants[cidx].string_value)
+                    stage_one_const(info, (uint64_t)(uintptr_t)
+                        ctx->chunk->constants[cidx].string_value, pocket_gprs, used);
+                break;
+            }
+            case OP_CONCAT:                                           // tag masks ride along
+                has_concat = true;
+                break;
+            default: break;
+        }
+    }
+    if (has_concat || has_const_key)                                 // pass 2: fixed tag masks
+        stage_one_const(info, X86_TAG_MASK, pocket_gprs, used);
+    if (has_concat)                                                  // string tag bits
+        stage_one_const(info, X86_STR_CONST_BITS, pocket_gprs, used);
+    if (has_const_key)                                                // table tag bits
+        stage_one_const(info, X86_TABLE_BITS, pocket_gprs, used);
+}
+
 // spill dirty loop-carried slots & optional outputs on the forced-flush path
 static void x86_cache_flush_back_edge(XmmCache* c, CodeBuf* cb,
                                       BytecodeChunk* chunk, int body_start,
@@ -603,6 +707,8 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
         info->for_var_frame_safe = safe;
     }
 
+    x86_loop_stage_consts(ctx, info, entry + 1, back_edge, NULL, 0);  // stage loop-invariant constants
+
     int save_slot = -1;                                              // slot to stash frame_reg across calls
     int frame_slots = const_slot + 1 + info->n_imms + private_control_slots; // constants, immediates, loop controls
     uint64_t writeback_mask = info->live_out & ~info->ref_writes;    // slots whose old value must be released
@@ -631,6 +737,11 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
     }
     if (info->for_var_gpr >= 0) {                                    // reserve a save slot for the counter gpr
         info->for_var_gpr_slot = frame_slots;
+        frame_slots++;
+    }
+    int staged_gpr_save_slot[JIT_MAX_STAGED_CONSTS] = { -1, -1, -1, -1 }; // staged-const gpr saves
+    for (int i = 0; i < info->n_staged_consts; i++) {                 // one slot per staged constant
+        staged_gpr_save_slot[i] = frame_slots;
         frame_slots++;
     }
 
@@ -708,6 +819,7 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
         converged = true;                                            // empty start + flush at back edge is stable
     }
 
+    align_loop_entry(cb);                                          // 16-byte entry alignment
     size_t mark = cb->len;                                           // rollback point
 
     int base_frame = align16(8 * frame_slots);                       // aligned rbp-relative frame base
@@ -733,6 +845,12 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
         x86_emit_load_r64_base(cb, X86_RAX, abi->frame_reg, slot * 8);            // rax = regs[slot]
         x86_emit_clear_high16_rax(cb);                               // strip nan-box tag
         x86_emit_load_r64_base(cb, gpr, X86_RAX, (int32_t)offsetof(Table, array_part));  // gpr = array_part
+    }
+    for (int i = 0; i < info->n_staged_consts; i++) {                 // stage loop-invariant constants:
+        x86_emit_store_r64_rbp(cb, info->staged_const_gpr[i],          // save the caller's register
+                                x86_slot_disp(staged_gpr_save_slot[i]));
+        x86_emit_movabs_r64(cb, info->staged_const_gpr[i],             // movabs once per loop entry
+                            info->staged_const_bits[i]);
     }
 
     x86_emit_movabs_rax(cb, 0x3FF0000000000000ULL);                  // rax = bits of 1.0
@@ -822,12 +940,12 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
     int    n_slow_exit_patches = 0;
     if (!is_pure && info->kind == JIT_LOOP_NUMERIC_FOR) {
         int control_slots[3] = { info->for_var_reg, info->for_end_reg, info->for_step_reg };
+        x86_pool_load_const(cb, ctx, X86_R11, X86_POOL_QNAN_MASK);    // r11 = tag mask, loaded once
         for (int ci = 0; ci < 3; ci++) {
             int s = control_slots[ci];
             if (s < 0 || s >= JIT_MAX_SLOTS)
                 JIT_FATAL("slow numeric-for: invalid control slot %d (pc=%d)", s, entry);
             x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(s));   // rax = raw control value
-            x86_emit_movabs_r11(cb, X86_QNAN_MASK);                  // r11 = tag mask
             x86_emit_mov_r64_r64(cb, X86_RDX, X86_RAX);              // rdx = raw value
             emit_u8(cb, 0x4C); emit_u8(cb, 0x21); emit_u8(cb, 0xDA); // and rdx, r11
             x86_emit_cmp_r64(cb, X86_RDX, X86_R11);                  // (v & qnan) == qnan?
@@ -880,6 +998,10 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
     for (int i = 0; i < info->n_derived_caches; i++) {               // restore derived table gprs
         x86_emit_load_r64_rbp(cb, info->derived_gpr[i], x86_slot_disp(derived_gpr_save_slot[i]));
     }
+    for (int i = 0; i < info->n_staged_consts; i++) {                 // restore staged-const gprs
+        x86_emit_load_r64_rbp(cb, info->staged_const_gpr[i],
+                              x86_slot_disp(staged_gpr_save_slot[i]));
+    }
     if (info->for_var_gpr >= 0) {                                    // restore caller's counter gpr
         x86_emit_load_r64_rbp(cb, info->for_var_gpr, x86_slot_disp(info->for_var_gpr_slot));
     }
@@ -916,13 +1038,19 @@ bool x86_64_emit_table_iter_loop(const X86_64Abi* abi, JITContext* ctx,
     int save_slot  = nregs + 1;                                      // frame_reg spill slot
     int slot_rbx   = nregs + 2;                                      // caller's rbx (array_part)
     int slot_r12   = nregs + 3;                                      // caller's r12 (array_count)
-    int slot_r13   = nregs + 4;                                      // caller's r13 (reserved)
+    int slot_r13   = nregs + 4;                                      // caller's r13 (staged const)
     int slot_r14   = nregs + 5;                                      // caller's r14 (iteration counter)
     int slot_r15   = nregs + 6;                                      // caller's r15 (NONE bits)
     int frame_slots = nregs + 7;                                     // total frame slots
     int base_frame = align16(8 * frame_slots);                       // aligned rbp-relative frame base
     int frame_size = align16(base_frame + abi->frame_extra);         // plus abi extras
 
+    // r12/r14/r15 are taken by the iterator machinery; r13 is free to hold one
+    // staged loop-invariant constant (string bits / key pointer)
+    static const int iter_reserved[3] = { X86_R12, X86_R14, X86_R15 };
+    x86_loop_stage_consts(ctx, info, entry + 1, back_edge, iter_reserved, 3);
+
+    align_loop_entry(cb);                                          // 16-byte entry alignment
     size_t mark = cb->len;                                           // rollback point
 
     emit_prologue(cb, abi, frame_size, base_frame);                  // push rbp; mov rbp, rsp; sub rsp
@@ -946,6 +1074,10 @@ bool x86_64_emit_table_iter_loop(const X86_64Abi* abi, JITContext* ctx,
 
     emit_u8(cb, 0x49); emit_u8(cb, 0xBF);                            // movabs r15, imm64
     emit_u64(cb, X86_NONE_BITS);                                     // r15 = NONE bit pattern
+
+    for (int i = 0; i < info->n_staged_consts; i++)                   // stage loop-invariant constants
+        x86_emit_movabs_r64(cb, info->staged_const_gpr[i],             // once into r13; the
+                            info->staged_const_bits[i]);               // caller's value is already saved
 
     uint64_t m = info->live_in | info->live_out;                     // seed live-in AND live-out slots
     while (m) {
@@ -1054,6 +1186,7 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
 
     if (!loop_is_safe_to_emit(ctx, info)) return false;              // needs checks the emitter lacks
     assign_table_caches(ctx, info);                                  // hoist loop-invariant table bases to gprs
+    x86_loop_stage_consts(ctx, info, entry, back_edge, NULL, 0);     // stage loop-invariant constants
 
     info->n_imms = 0;                                                // precomputed immediates count
     info->imm_opt_ok = true;                                         // all fit in the pool?
@@ -1135,7 +1268,13 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
         derived_gpr_save_slot[i] = frame_slots;
         frame_slots++;
     }
+    int staged_gpr_save_slot[JIT_MAX_STAGED_CONSTS] = { -1, -1, -1, -1 }; // staged-const gpr saves
+    for (int i = 0; i < info->n_staged_consts; i++) {                 // one slot per staged constant
+        staged_gpr_save_slot[i] = frame_slots;
+        frame_slots++;
+    }
 
+    align_loop_entry(cb);                                          // 16-byte entry alignment
     size_t mark = cb->len;                                           // rollback point
 
     int base_frame = align16(8 * frame_slots);                       // aligned rbp-relative frame base
@@ -1161,6 +1300,12 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
         x86_emit_load_r64_base(cb, X86_RAX, abi->frame_reg, slot * 8);
         x86_emit_clear_high16_rax(cb);
         x86_emit_load_r64_base(cb, gpr, X86_RAX, (int32_t)offsetof(Table, array_part));
+    }
+    for (int i = 0; i < info->n_staged_consts; i++) {                 // stage loop-invariant constants
+        x86_emit_store_r64_rbp(cb, info->staged_const_gpr[i],        // save the caller's register
+                                x86_slot_disp(staged_gpr_save_slot[i]));
+        x86_emit_movabs_r64(cb, info->staged_const_gpr[i],            // movabs once per loop entry
+                            info->staged_const_bits[i]);
     }
 
     x86_emit_movabs_rax(cb, 0x3FF0000000000000ULL);                  // rax = bits of 1.0
@@ -1356,7 +1501,7 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
             x86_emit_movq_gpr_xmm(cb, X86_RDX, xb);                // rdx = right bits
             x86_emit_mov_r64_r64(cb, X86_R8, X86_RAX);              // r8 = left copy
             x86_emit_mov_r64_r64(cb, X86_R9, X86_RDX);              // r9 = right copy
-            x86_emit_movabs_r11(cb, X86_QNAN_MASK);                 // r11 = qnan mask
+            x86_pool_load_const(cb, ctx, X86_R11, X86_POOL_QNAN_MASK);  // r11 = qnan mask (pooled)
 
             x86_emit_cmp_r64(cb, X86_RAX, X86_RDX);                // bits fully equal?
             emit_u8(cb, 0x0F); emit_u8(cb, 0x84);                  // je EQUAL (rel32)
@@ -1454,7 +1599,7 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
             int xa  = x86_cache_load(&cache, cb, a);
             if (xa < 0) JIT_FATAL("cache full: cond-enter JUMP_IF_NONE a=%d (pc=%d)", a, pc);
             x86_emit_movq_rax_xmm(cb, xa);                           // rax = raw 64-bit value
-            x86_emit_movabs_r11(cb, X86_NONE_BITS);                  // r11 = NONE bit pattern
+            x86_pool_load_const(cb, ctx, X86_R11, X86_POOL_NONE_BITS);  // r11 = NONE bits (pooled)
             x86_emit_cmp_rax_r11(cb);                                // cmp rax, r11
             x86_cache_flush(&cache, cb);
             uint8_t jcc = (inst->opcode == OP_JUMP_IF_NONE) ? 0x84 : 0x85;
@@ -1554,6 +1699,10 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
     }
     for (int i = 0; i < info->n_derived_caches; i++) {               // restore derived table gprs
         x86_emit_load_r64_rbp(cb, info->derived_gpr[i], x86_slot_disp(derived_gpr_save_slot[i]));
+    }
+    for (int i = 0; i < info->n_staged_consts; i++) {                 // restore staged-const gprs
+        x86_emit_load_r64_rbp(cb, info->staged_const_gpr[i],
+                              x86_slot_disp(staged_gpr_save_slot[i]));
     }
 
     if (need_rbx_save) {

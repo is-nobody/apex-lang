@@ -432,6 +432,13 @@ static inline void x86_emit_clear_high16_rax(CodeBuf* b) {
     emit_u8(b, 0x48); emit_u8(b, 0xC1); emit_u8(b, 0xE8); emit_u8(b, 16);
 }
 
+// emits shl reg, 16; shr reg, 16 — clear the tag bits of any register in place
+static inline void x86_emit_clear_high16_reg(CodeBuf* b, int reg) {
+    uint8_t rex = 0x48 | ((reg >= 8) ? 0x01 : 0);              // rex.w (+b for r8-r15)
+    emit_u8(b, rex); emit_u8(b, 0xC1); emit_u8(b, 0xE0 | (reg & 7)); emit_u8(b, 16);   // shl reg, 16
+    emit_u8(b, rex); emit_u8(b, 0xC1); emit_u8(b, 0xE8 | (reg & 7)); emit_u8(b, 16);   // shr reg, 16
+}
+
 // emits movsd xmm, [base + index*8] — SIB addressing with scale=8
 static inline void x86_emit_movsd_load_idx8(CodeBuf* b, int xmm, int base, int index) {
     emit_u8(b, 0xF2);                                      // movsd legacy prefix
@@ -523,6 +530,14 @@ static inline void x86_emit_and_r64(CodeBuf* b, int dst, int src) {
     uint8_t rex = 0x48 | ((src >= 8) ? 0x04 : 0) | ((dst >= 8) ? 0x01 : 0);
     emit_u8(b, rex);
     emit_u8(b, 0x21);
+    emit_u8(b, 0xC0 | ((src & 7) << 3) | (dst & 7));
+}
+
+// emits or r64, r64 (dst |= src)
+static inline void x86_emit_or_r64_r64(CodeBuf* b, int dst, int src) {
+    uint8_t rex = 0x48 | ((src >= 8) ? 0x04 : 0) | ((dst >= 8) ? 0x01 : 0);
+    emit_u8(b, rex);
+    emit_u8(b, 0x09);
     emit_u8(b, 0xC0 | ((src & 7) << 3) | (dst & 7));
 }
 

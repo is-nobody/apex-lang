@@ -14,7 +14,28 @@ static void func_emit_post_call_check_forced(X86FuncEmitState* st);
 static void emit_legacy_builtin_helper(X86FuncEmitState* st, bool async);
 
 // emits an incref of the raw value in src when it is heap-tagged
-static void emit_arg_incref(CodeBuf* cb, JITContext* ctx, int src) {
+static void emit_arg_incref(X86FuncEmitState* st, int src) {
+    CodeBuf* cb = st->cb;
+#if defined(_WIN32) || defined(_WIN64)
+    int arg0 = X86_RCX;                                             // win64 first integer parameter
+#else
+    int arg0 = X86_RDI;                                             // sysv first integer parameter
+#endif
+    x86_emit_mov_r64_r64(cb, X86_RDX, src);                        // rdx = raw value (scratch)
+    int m = x86_func_mask_reg(st);                                 // mask reg: rbx or r11
+    x86_emit_and_r64(cb, X86_RDX, m);                              // rdx &= mask
+    x86_emit_cmp_r64(cb, X86_RDX, m);                              // (v & qnan) == qnan?
+    emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                          // jne skip (untagged)
+    size_t skip_patch = cb->len;                                   // skip jump placeholder
+    emit_i32(cb, 0);
+    x86_emit_mov_r64_r64(cb, arg0, src);                           // arg0 = raw value
+    x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&jit_incref_value);  // call [rip+pool]
+    int32_t skip_rel = (int32_t)cb->len - (int32_t)(skip_patch + 4);
+    memcpy(cb->buf + skip_patch, &skip_rel, 4);                    // patch skip jump
+}
+
+// loop tier variant: no hoisted registers, mask loads from the pool per site
+static void emit_arg_incref_loop(CodeBuf* cb, JITContext* ctx, int src) {
 #if defined(_WIN32) || defined(_WIN64)
     int arg0 = X86_RCX;                                             // win64 first integer parameter
 #else
@@ -56,8 +77,21 @@ static bool call_targets_strict(X86FuncEmitState* st, int callee) {
     return ctx->strict_pure[callee];                                // callee consumes raw doubles only
 }
 
-// emits an is_number test on the raw bits in rax; je jumps to the slow path when tagged
-static size_t emit_plain_number_test(CodeBuf* cb, JITContext* ctx) {
+// emits an is_number test on the raw bits in rax
+static size_t emit_plain_number_test(X86FuncEmitState* st) {
+    CodeBuf* cb = st->cb;
+    int m = x86_func_mask_reg(st);                                 // mask reg: rbx or r11
+    x86_emit_mov_r64_r64(cb, X86_RDX, X86_RAX);                      // rdx = raw bits
+    x86_emit_and_r64(cb, X86_RDX, m);                               // rdx &= mask
+    x86_emit_cmp_r64(cb, X86_RDX, m);                               // (v & qnan) == qnan?
+    emit_u8(cb, 0x0F); emit_u8(cb, 0x84);                            // je rel32 (tagged -> checked)
+    size_t at = cb->len;                                              // placeholder offset
+    emit_i32(cb, 0);
+    return at;
+}
+
+// loop tier variant: no hoisted registers, mask loads from the pool per site
+static size_t emit_plain_number_test_loop(CodeBuf* cb, JITContext* ctx) {
     x86_pool_load_const(cb, ctx, X86_R11, X86_POOL_QNAN_MASK);      // r11 = qnan mask [rip+pool]
     x86_emit_mov_r64_r64(cb, X86_RDX, X86_RAX);                      // rdx = raw bits
     emit_u8(cb, 0x48); emit_u8(cb, 0x21); emit_u8(cb, 0xDA);         // and rdx, r11
@@ -282,12 +316,12 @@ static void func_emit_call_1(X86FuncEmitState* st) {
     x86_emit_movq_rax_xmm(cb, 0);                                   // rax = raw arg bits
 
     if (call_targets_strict(st, st->a)) {                            // strict callee wants plain doubles
-        size_t slow_patch = emit_plain_number_test(cb, st->ctx);              // tagged arg -> checked dispatch
+        size_t slow_patch = emit_plain_number_test(st);                      // tagged arg -> checked dispatch
         if (st->basic_mode && !x86_slot_proved_nonref(st, st->d)) { // plain path stores raw:
             x86_func_emit_pre_decref(st);                           // release old dst; the decref call
             x86_emit_movsd_load(cb, 0, x86_slot_disp(st->b));      // clobbers args, re-stage from memory
         }
-        emit_call_or_self(cb, st->ctx, st->a, st->func_idx, st->mark);   // plain number: raw call, no incref
+        emit_call_or_self(st, st->a);   // plain number: raw call, no incref
         emit_u8(cb, 0xE9);                                           // jmp done
         size_t done_patch = cb->len;                                 // done jump placeholder
         emit_i32(cb, 0);
@@ -303,8 +337,8 @@ static void func_emit_call_1(X86FuncEmitState* st) {
             x86_emit_movsd_load(cb, 0, x86_slot_disp(st->b));      // clobbers args, re-stage from memory
             x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(st->b));  // rax = arg bits again
         }
-        emit_arg_incref(cb, st->ctx, X86_RAX);                                // callee owns its arg copy
-        emit_call_or_self(cb, st->ctx, st->a, st->func_idx, st->mark);   // direct self-call or via table
+        emit_arg_incref(st, X86_RAX);                                         // callee owns its arg copy
+        emit_call_or_self(st, st->a);   // direct self-call or via table
     }
     x86_cache_put(cache, 0, st->d);                                  // xmm0 = result
 
@@ -349,16 +383,16 @@ static void func_emit_call_2(X86FuncEmitState* st) {
     if (call_targets_strict(st, st->a)) {                            // strict callee wants plain doubles
         size_t slow_patch;                                           // first failing test lands here
         x86_emit_movq_rax_xmm(cb, 0);                                // rax = raw arg0 bits
-        slow_patch = emit_plain_number_test(cb, st->ctx);                     // tagged arg0 -> checked dispatch
+        slow_patch = emit_plain_number_test(st);                              // tagged arg0 -> checked dispatch
         size_t slow_patch2;                                          // second test placeholder
         x86_emit_movq_rax_xmm(cb, 1);                                // rax = raw arg1 bits
-        slow_patch2 = emit_plain_number_test(cb, st->ctx);                    // tagged arg1 -> checked dispatch
+        slow_patch2 = emit_plain_number_test(st);                             // tagged arg1 -> checked dispatch
         if (st->basic_mode && !x86_slot_proved_nonref(st, st->d)) { // plain path stores raw:
             x86_func_emit_pre_decref(st);                           // release old dst; the decref call
             x86_emit_movsd_load(cb, 0, x86_slot_disp(st->b));      // clobbers args, re-stage both
             x86_emit_movsd_load(cb, 1, x86_slot_disp(st->b + 1));  // from memory (spilled above)
         }
-        emit_call_or_self(cb, st->ctx, st->a, st->func_idx, st->mark);   // plain numbers: raw call
+        emit_call_or_self(st, st->a);   // plain numbers: raw call
         emit_u8(cb, 0xE9);                                           // jmp done
         size_t done_patch = cb->len;                                 // done jump placeholder
         emit_i32(cb, 0);
@@ -376,10 +410,10 @@ static void func_emit_call_2(X86FuncEmitState* st) {
             x86_emit_movsd_load(cb, 1, x86_slot_disp(st->b + 1));  // from memory (spilled above)
         }
         x86_emit_movq_rax_xmm(cb, 0);                                // rax = raw arg0 bits
-        emit_arg_incref(cb, st->ctx, X86_RAX);                                // callee owns its arg0 copy
+        emit_arg_incref(st, X86_RAX);                                         // callee owns its arg0 copy
         x86_emit_movq_rax_xmm(cb, 1);                                // rax = raw arg1 bits
-        emit_arg_incref(cb, st->ctx, X86_RAX);                                // callee owns its arg1 copy
-        emit_call_or_self(cb, st->ctx, st->a, st->func_idx, st->mark);   // direct self-call or via table
+        emit_arg_incref(st, X86_RAX);                                         // callee owns its arg1 copy
+        emit_call_or_self(st, st->a);   // direct self-call or via table
     }
     x86_cache_put(cache, 0, st->d);                                  // xmm0 = result
 
@@ -402,7 +436,7 @@ static void func_emit_call_0(X86FuncEmitState* st) {
     x86_cache_flush(st->cache, cb);                                  // spill everything before call
     if (st->basic_mode && !x86_slot_proved_nonref(st, st->d))        // raw result store: the old
         x86_func_emit_pre_decref(st);                               // dst is released here (no args)
-    emit_call_or_self(cb, st->ctx, st->a, st->func_idx, st->mark);   // direct self-call or via table
+    emit_call_or_self(st, st->a);   // direct self-call or via table
     x86_cache_put(st->cache, 0, st->d);                              // xmm0 = result
 }
 
@@ -422,9 +456,9 @@ static void func_emit_return(X86FuncEmitState* st) {
                     x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(st->ret_slot)); // stage first
                     if (x86_slot_proved_nonref(st, st->d)) break;    // plain value: no incref
                     // inline tag test: plain numbers skip the incref call
-                    x86_pool_load_const(cb, st->ctx, X86_R11, X86_POOL_QNAN_MASK);  // r11 = mask
-                    x86_emit_and_r64(cb, X86_RAX, X86_R11);           // rax = v & mask
-                    x86_emit_cmp_r64(cb, X86_RAX, X86_R11);           // (v & qnan) == qnan?
+                    int m = x86_func_mask_reg(st);                  // mask reg: rbx or r11
+                    x86_emit_and_r64(cb, X86_RAX, m);                 // rax = v & mask
+                    x86_emit_cmp_r64(cb, X86_RAX, m);                 // (v & qnan) == qnan?
                     emit_u8(cb, 0x0F); emit_u8(cb, 0x85);            // jne .done (untagged)
                     size_t done_patch = cb->len;                      // rare incref path
                     emit_i32(cb, 0);
@@ -513,10 +547,10 @@ static void func_emit_push_arg(X86FuncEmitState* st) {
         x86_emit_load_r64_rbp(cb, X86_R10, x86_slot_disp(st->d));   // r10 = frame[d]
 
     if (!x86_slot_proved_nonref(st, st->d)) {                       // may hold a heap ref
-        x86_pool_load_const(cb, ctx, X86_R11, X86_POOL_QNAN_MASK);  // r11 = tag mask [rip+pool]
+        int m = x86_func_mask_reg(st);                              // mask reg: rbx or r11
         x86_emit_mov_r64_r64(cb, X86_RDX, X86_R10);                  // rdx = value copy
-        x86_emit_and_r64(cb, X86_RDX, X86_R11);                      // rdx &= mask
-        x86_emit_cmp_r64(cb, X86_RDX, X86_R11);                      // (v & qnan) == qnan?
+        x86_emit_and_r64(cb, X86_RDX, m);                            // rdx &= mask
+        x86_emit_cmp_r64(cb, X86_RDX, m);                            // (v & qnan) == qnan?
         tagged_at = emit_jcc32(cb, 0x84);                           // je .cold (tagged)
     }
 
@@ -577,15 +611,15 @@ static void func_emit_builtin_call(X86FuncEmitState* st) {
     emit_inline_vm_load(cb, ctx, st->vm_slot, X86_RAX);              // rax = vm
     emit_load_r32_base(cb, X86_RCX, X86_RAX,                         // ecx = args_top
                        (int32_t)offsetof(VM, args_top));
-    x86_pool_load_const(cb, ctx, X86_R11, X86_POOL_QNAN_MASK);      // r11 = tag mask [rip+pool]
+    int m = x86_func_mask_reg(st);                                 // mask reg: rbx or r11
 
     // fast path contract: every pushed argument must be a plain number
     size_t slow_at[8];                                               // one branch per argument
     for (int i = 0; i < st->b; i++) {                                // test args[0..argc)
         emit_mov_r64_sib_disp(cb, X86_RDX, X86_RAX, X86_RCX,         // rdx = arg i
                               (int32_t)offsetof(VM, args_stack) - 8 * st->b + 8 * i);
-        x86_emit_and_r64(cb, X86_RDX, X86_R11);                      // rdx &= mask
-        x86_emit_cmp_r64(cb, X86_RDX, X86_R11);                      // (v & qnan) == qnan?
+        x86_emit_and_r64(cb, X86_RDX, m);                            // rdx &= mask
+        x86_emit_cmp_r64(cb, X86_RDX, m);                            // (v & qnan) == qnan?
         slow_at[i] = emit_jcc32(cb, 0x84);                          // je .slow (tagged arg)
     }
 
@@ -601,8 +635,8 @@ static void func_emit_builtin_call(X86FuncEmitState* st) {
     // release the old destination before the call overwrites it (helper contract)
     if (!x86_slot_proved_nonref(st, st->d)) {                        // maybe a heap ref
         x86_emit_load_r64_rbp(cb, X86_RDX, x86_slot_disp(st->d));    // rdx = old dst
-        x86_emit_and_r64(cb, X86_RDX, X86_R11);                      // rdx &= mask
-        x86_emit_cmp_r64(cb, X86_RDX, X86_R11);                      // (v & qnan) == qnan?
+        x86_emit_and_r64(cb, X86_RDX, m);                            // rdx &= mask
+        x86_emit_cmp_r64(cb, X86_RDX, m);                            // (v & qnan) == qnan?
         size_t decskip_at = emit_jcc32(cb, 0x85);                    // jne .keep (plain old)
         x86_emit_load_r64_rbp(cb, X86_RDI, x86_slot_disp(st->d));    // arg0 = old dst (reload:
         x86_pool_call_fn(cb, ctx, (uint64_t)(uintptr_t)&value_decref);  // test masked it)
@@ -919,12 +953,12 @@ void x86_loop_emit_call(X86LoopBodyState* st) {
                                (int32_t)offsetof(VM, args_top));
         #if defined(_WIN32) || defined(_WIN64)
             x86_emit_mov_r64_r64(cb, X86_RCX, X86_RAX);               // arg0 = vm
-            x86_emit_movabs_r64(cb, X86_RDX, (uint64_t)(uintptr_t)bname);  // arg1 = name
+            x86_loop_mov_imm64(st, X86_RDX, (uint64_t)(uintptr_t)bname);  // arg1 = name (staged?)
             emit_u8(cb, 0x41); emit_u8(cb, 0xB8); emit_u32(cb, (uint32_t)st->b);  // arg2 (r8d) = argc
             x86_emit_lea_r64_base(cb, X86_R9, X86_RBP, x86_slot_disp(st->d));   // arg3 = &frame[d]
         #else
             x86_emit_mov_r64_r64(cb, X86_RDI, X86_RAX);               // arg0 = vm
-            x86_emit_movabs_r64(cb, X86_RSI, (uint64_t)(uintptr_t)bname);       // arg1 = name
+            x86_loop_mov_imm64(st, X86_RSI, (uint64_t)(uintptr_t)bname);       // arg1 = name (staged?)
             emit_u8(cb, 0xBA); emit_u32(cb, (uint32_t)st->b);         // arg2 (edx) = argc
             emit_lea_r64_sib_disp(cb, X86_RCX, X86_RAX, X86_RCX,     // arg3 = &args_stack[top-argc]
                                   (int32_t)offsetof(VM, args_stack) - 8 * st->b);
@@ -1029,7 +1063,7 @@ void x86_loop_emit_call(X86LoopBodyState* st) {
     if (strict_callee && st->op == OP_CALL_1) {
         x86_emit_movsd_load(cb, 0, x86_slot_disp(st->b));            // xmm0 = raw arg bits
         x86_emit_movq_rax_xmm(cb, 0);                                // rax = raw arg bits
-        size_t slow_patch = emit_plain_number_test(cb, st->ctx);              // tagged arg -> checked
+        size_t slow_patch = emit_plain_number_test_loop(cb, st->ctx);         // tagged arg -> checked
         emit_call_func(cb, st->ctx, st->a);                          // plain number: raw call
         x86_emit_load_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));
         emit_u8(cb, 0xE9);                                           // jmp done
@@ -1050,9 +1084,9 @@ void x86_loop_emit_call(X86LoopBodyState* st) {
         x86_emit_movsd_load(cb, 0, x86_slot_disp(st->b));            // xmm0 = raw arg0 bits
         x86_emit_movsd_load(cb, 1, x86_slot_disp(st->b + 1));        // xmm1 = raw arg1 bits
         x86_emit_movq_rax_xmm(cb, 0);                                // rax = raw arg0 bits
-        size_t slow_patch = emit_plain_number_test(cb, st->ctx);              // tagged arg0 -> checked
+        size_t slow_patch = emit_plain_number_test_loop(cb, st->ctx);         // tagged arg0 -> checked
         x86_emit_movq_rax_xmm(cb, 1);                                // rax = raw arg1 bits
-        size_t slow_patch2 = emit_plain_number_test(cb, st->ctx);             // tagged arg1 -> checked
+        size_t slow_patch2 = emit_plain_number_test_loop(cb, st->ctx);        // tagged arg1 -> checked
         emit_call_func(cb, st->ctx, st->a);                          // plain numbers: raw call
         x86_emit_load_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));
         emit_u8(cb, 0xE9);                                           // jmp done
@@ -1077,13 +1111,13 @@ void x86_loop_emit_call(X86LoopBodyState* st) {
         x86_emit_movsd_load(cb, 1, x86_slot_disp(st->b + 1));
     if (st->op == OP_CALL_1) {                                      // callee walks its frame,
         x86_emit_movq_rax_xmm(cb, 0);                               // so tagged args need a
-        emit_arg_incref(cb, st->ctx, X86_RAX);                               // reference of their own
+        emit_arg_incref_loop(cb, st->ctx, X86_RAX);                          // reference of their own
     }
     if (st->op == OP_CALL_2) {
         x86_emit_movq_rax_xmm(cb, 0);                               // same for both args of
-        emit_arg_incref(cb, st->ctx, X86_RAX);                               // a two-argument call
+        emit_arg_incref_loop(cb, st->ctx, X86_RAX);                          // a two-argument call
         x86_emit_movq_rax_xmm(cb, 1);
-        emit_arg_incref(cb, st->ctx, X86_RAX);
+        emit_arg_incref_loop(cb, st->ctx, X86_RAX);
     }
     emit_call_func(cb, st->ctx, st->a);
     x86_emit_load_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));

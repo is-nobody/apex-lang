@@ -70,6 +70,13 @@ static uint64_t x86_pool_slot_value(int slot) {
         case X86_POOL_NEG_BASE:            return (uint64_t)(uintptr_t)&jit_neg_base;
         case X86_POOL_INC_BASE:            return (uint64_t)(uintptr_t)&jit_inc_base;
         case X86_POOL_DEC_BASE:            return (uint64_t)(uintptr_t)&jit_dec_base;
+        case X86_POOL_STR_APPEND_UNIQ:     return (uint64_t)(uintptr_t)&jit_str_append_uniq;
+        case X86_POOL_STR_CONCAT_NEW:      return (uint64_t)(uintptr_t)&jit_str_concat_new;
+        case X86_POOL_TABLE_CREATE:        return (uint64_t)(uintptr_t)&table_create;
+        case X86_POOL_MATERIALIZE_TABLE:   return (uint64_t)(uintptr_t)&vm_materialize_const_table;
+        case X86_POOL_TAG_MASK:            return X86_TAG_MASK;
+        case X86_POOL_STR_BITS:            return X86_QNAN_MASK | (TAG_STRING << 48);
+        case X86_POOL_TABLE_BITS:          return X86_TABLE_BITS;
         default:                           return 0;
     }
 }
@@ -126,12 +133,16 @@ static void x86_pool_load_slot(CodeBuf* cb, JITContext* ctx, int dst, int slot) 
     x86_emit_mov_r64_rip(cb, dst, (int32_t)disp);           // mov dst, [rip+disp32]
 }
 
-// emits mov dst, [rip+pool] for a pooled constant (qnan mask, none/bool/nan bits)
+// emits mov dst, [rip+pool] for a pooled constant
 void x86_pool_load_const(CodeBuf* cb, JITContext* ctx, int dst, int pool_const) {
     if (!x86_pool_reachable(ctx, cb)) {                     // scratch buffer: keep movabs
         uint64_t v = (pool_const == X86_POOL_QNAN_MASK) ? X86_QNAN_MASK :
                      (pool_const == X86_POOL_NONE_BITS) ? X86_NONE_BITS :
                      (pool_const == X86_POOL_BOOL_BITS) ? X86_BOOL_BITS :
+                     (pool_const == X86_POOL_NAN_BITS) ? X86_NAN_BITS :
+                     (pool_const == X86_POOL_TAG_MASK) ? X86_TAG_MASK :
+                     (pool_const == X86_POOL_STR_BITS) ? (X86_QNAN_MASK | (TAG_STRING << 48)) :
+                     (pool_const == X86_POOL_TABLE_BITS) ? X86_TABLE_BITS :
                                                           X86_NAN_BITS;
         x86_emit_movabs_r64(cb, dst, v);                    // dst = constant bits
         return;
