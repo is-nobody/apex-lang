@@ -407,6 +407,8 @@ static const BuiltinSig BUILTINS[] = {
     // data views
     {"ui.table",            2, 3, TYPE_ANY},      {"ui.tree",             1, 2, TYPE_ANY},
     {"ui.tabs",             1, 2, TYPE_ANY},
+    // icons
+    {"ui.icon",             1, 2, TYPE_STRING},   {"ui.icon_names",       0, 0, TYPE_ANY},
     // constants
     {"ui.key",              0, 0, TYPE_ANY},
 

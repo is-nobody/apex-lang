@@ -42,6 +42,7 @@ This document assumes you already know Apex (tables, functions, `if`, `for`, `im
 - [ui.dropdown(items, opts?)](#uidropdownitems-opts)
 - [ui.progress(value, opts?)](#uiprogressvalue-opts)
 - [ui.separator(opts?)](#uiseparatoropts)
+- [ui.icon(name, size_or_opts?)](#uiiconname-size_or_opts)
 - [ui.spacer(opts?)](#uispaceropts)
 - [ui.table(desc, opts?)](#uitabledesc-opts)
 - [ui.tabs(tabs, opts?)](#uitabstabs-opts)
@@ -471,6 +472,63 @@ A visual dividing line between sections. Emits no events.
 
 ```apex
 ui.vbox([ui.text("Above"), ui.separator(), ui.text("Below")])
+```
+
+## ui.icon(name, size_or_opts?)
+A built-in icon glyph. `name` is one of the canonical names below (common
+aliases also resolve). The optional second argument is either a pixel `size`
+number or an options table; the table accepts the shared options plus:
+
+| Key    | Type   | Default | Meaning                                        |
+|--------|--------|---------|------------------------------------------------|
+| `size` | number | 18      | Glyph size in pixels                            |
+
+The icon is dim grey at rest and full foreground color while hovered, and it
+is focusable and clickable — give it a `key` and listen for `click` events.
+An unknown `name` falls back to a plain text widget. Emits **`click`**.
+
+```apex
+ui.hbox([
+    ui.icon("lightning", 32),
+    ui.icon("home", opts("home")),
+    ui.icon("search")
+])
+```
+
+Any text-bearing widget can also carry a built-in glyph: add an `icon` field
+to a `ui.button` options table to draw it left of the label, or to a
+statusbar item to draw it in place of (or beside) the item text:
+
+```apex
+o = opts("save")
+o.icon = "download"
+ui.button("Save", o)
+
+function status_item(icon, text)
+    s = []
+    if icon != ""
+        s["icon"] = icon
+    if text != ""
+        s["text"] = text
+    return s
+
+sb = []
+sb["left"] = [status_item("info", ""), status_item("warning", "12 issues")]
+ui.statusbar(sb)
+```
+
+The built-in set (canonical names):
+
+```
+lightning home search settings user star heart check close
+plus minus trash folder file download upload info warning
+```
+
+`ui.icon_names()` returns those names as an array at runtime:
+
+```apex
+for nm in ui.icon_names()
+    os.output("icon: {nm}")
 ```
 
 ## ui.spacer(opts?)

@@ -260,6 +260,36 @@ static Value ctor_tabs(VM* vm, int argc, Value* argv) {
     return MAKE_TABLE(t);
 }
 
+// builds an icon widget descriptor: ui.icon("lightning")
+static Value ctor_icon(VM* vm, int argc, Value* argv) {
+    Table* t = table_create(8);
+    tset(vm, t, "__t", intern(vm, "icon"));
+    if (argc >= 1 && IS_STRING(argv[0]))          // the glyph name is required
+        tset(vm, t, "content", argv[0]);
+    if (argc >= 2 && IS_NUMBER(argv[1]))          // bare number: pixel size
+        tset(vm, t, "size", argv[1]);
+    if (argc >= 2 && IS_TABLE(argv[1])) {         // table: option fields
+        tset(vm, t, "opts", argv[1]);
+        merge_opts(vm, t, argv[1]);
+    }
+    return MAKE_TABLE(t);
+}
+
+// builds a table of built-in icon names for ui.icon_names()
+static Value ctor_icon_names(VM* vm) {
+    (void)vm;                                    // array part uses table_set_int
+    const char* const* names = apex_ui_icon_names();
+    int n = apex_ui_icon_count();
+    Table* t = table_create(n > 8 ? n : 8);
+    for (int i = 0; i < n; i++) {                // array part, 1-based, like apex
+        Value v = MAKE_STRING(string_create(names[i], (int)strlen(names[i])));
+        if (!v) break;                           // oom: return what we have
+        table_set_int(t, i + 1, v);              // array part keeps its own ref
+        value_decref(v);                         // drop the local reference
+    }
+    return MAKE_TABLE(t);
+}
+
 // builds a statusbar widget descriptor
 Value ui_ctor_statusbar(VM* vm, int argc, Value* argv) {
     Table* t = table_create(8);
@@ -609,6 +639,8 @@ bool ui_call_builtin(VM* vm, const char* name, int arg_count, Value* args, Value
     if (strcmp(name, "ui.tree") == 0)     { *result = ctor_tree(vm, argc, argv); return true; }
     if (strcmp(name, "ui.tabs") == 0)     { *result = ctor_tabs(vm, argc, argv); return true; }
     if (strcmp(name, "ui.spacer") == 0)   { *result = ctor_spacer(vm, argc, argv); return true; }
+    if (strcmp(name, "ui.icon") == 0)     { *result = ctor_icon(vm, argc, argv); return true; }
+    if (strcmp(name, "ui.icon_names") == 0){ *result = ctor_icon_names(vm); return true; }
 
     if (strcmp(name, "ui.vbox") == 0)    { *result = ui_ctor_container(vm, argc, argv, "vbox"); return true; }
     if (strcmp(name, "ui.hbox") == 0)    { *result = ui_ctor_container(vm, argc, argv, "hbox"); return true; }
