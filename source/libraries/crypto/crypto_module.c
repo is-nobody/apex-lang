@@ -285,8 +285,10 @@ static void md5_update(MD5_CTX* context, const unsigned char* input, unsigned in
     if (input_len >= part_len) {                                     // transform as needed
         memcpy(&context->buffer[index], input, part_len);            // fill buffer
         md5_transform(context->state, context->buffer);              // transform
-        for (i = part_len; i + 63 < input_len; i += 64)              // transform blocks
-            md5_transform(context->state, &input[i]);                // transform
+        unsigned int blocks = (input_len - part_len) / 64;          // whole blocks left
+        for (i = 0; i < blocks; i++)                                 // transform blocks
+            md5_transform(context->state, &input[part_len + i * 64]);// transform
+        i = part_len + blocks * 64;                                  // first buffered byte
         index = 0;                                                   // reset index
     } else {
         i = 0;                                                       // no transform
@@ -397,8 +399,10 @@ static void sha1_update(SHA1_CTX* context, const unsigned char* data, unsigned i
     if (len >= part_len) {                                        // transform as needed
         memcpy(&context->buffer[index], data, part_len);          // fill buffer
         sha1_transform(context->state, context->buffer);          // transform
-        for (i = part_len; i + 63 < len; i += 64)                 // transform blocks
-            sha1_transform(context->state, &data[i]);             // transform
+        unsigned int blocks = (len - part_len) / 64;             // whole blocks left
+        for (i = 0; i < blocks; i++)                              // transform blocks
+            sha1_transform(context->state, &data[part_len + i * 64]); // transform
+        i = part_len + blocks * 64;                               // first buffered byte
         index = 0;                                                // reset index
     } else {
         i = 0;                                                    // no transform
@@ -549,8 +553,10 @@ static void sha256_update(SHA256_CTX* context, const unsigned char* data, unsign
     if (len >= part_len) {                                    // transform as needed
         memcpy(&context->buffer[index], data, part_len);      // fill buffer
         sha256_transform(context->state, context->buffer);    // transform
-        for (i = part_len; i + 63 < len; i += 64)             // transform blocks
-            sha256_transform(context->state, &data[i]);       // transform
+        unsigned int blocks = (len - part_len) / 64;           // whole blocks left
+        for (i = 0; i < blocks; i++)                           // transform blocks
+            sha256_transform(context->state, &data[part_len + i * 64]); // transform
+        i = part_len + blocks * 64;                            // first buffered byte
         index = 0;                                            // reset index
     } else {
         i = 0;                                                // no transform
@@ -725,11 +731,10 @@ static void sha512_update(SHA512_CTX* context, const unsigned char* data, unsign
     if (len >= part_len) {                                    // transform as needed
         memcpy(&context->buffer[index], data, part_len);      // fill buffer
         sha512_transform(context->state, context->buffer);    // transform
-        for (i = part_len; i + 127 < len; i += 128) {         // transform blocks
-            if (i + 128 <= len) {
-                sha512_transform(context->state, &data[i]);   // transform
-            }
-        }
+        unsigned int blocks = (len - part_len) / 128;         // whole blocks left
+        for (i = 0; i < blocks; i++)                           // transform blocks
+            sha512_transform(context->state, &data[part_len + i * 128]); // transform
+        i = part_len + blocks * 128;                          // first buffered byte
         index = 0;                                            // reset index
     } else {
         i = 0;                                                // no transform

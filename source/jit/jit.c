@@ -233,7 +233,6 @@ JITContext* jit_create(BytecodeChunk* chunk) {
 
         // simd variant: pure win when the body matches a vector pattern
         if (be->emit_loop_vec) {
-            size_t vec_before = cb.len;
             if (be->emit_loop_vec(ctx, &cb, info, (void**)&info->native_fn_vec)) {
                 any = true;
 #if defined(APEX_JIT_TRACE_BUILD) && APEX_JIT_TRACE_BUILD

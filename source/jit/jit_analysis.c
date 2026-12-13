@@ -453,7 +453,7 @@ static bool tf_is_terminator(Opcode op) {
 }
 
 // adds one cfg edge: meets the out-state into the target's in-state
-static void tf_edge(BytecodeChunk* chunk, int start, int end, int target,
+static void tf_edge(int start, int end, int target,
                     SPType* in, bool* reached, bool* in_wl,
                     int* wl, int* wl_top, SPType* out) {
     if (target < start || target >= end) return;               // exit or out of range: ignore
@@ -722,24 +722,24 @@ static void type_flow_analyze(JITContext* ctx, int func_idx, bool params_numeric
         // cfg edges out of this pc
         int target = branch_target_of(inst);                    // classic branch targets
         if (target >= 0) {                                      // this is a branch
-            tf_edge(chunk, start, end, target, in, reached, in_wl, wl, &wl_top, cur);
+            tf_edge(start, end, target, in, reached, in_wl, wl, &wl_top, cur);
             if (!tf_is_terminator(inst->opcode))                // conditional: fallthrough too
-                tf_edge(chunk, start, end, pc + 1, in, reached, in_wl, wl, &wl_top, cur);
+                tf_edge(start, end, pc + 1, in, reached, in_wl, wl, &wl_top, cur);
         } else if (inst->opcode == OP_JUMP_MATCH_NUM ||         // match jumps: target + fallthrough
                    inst->opcode == OP_JUMP_MATCH_STR ||
                    inst->opcode == OP_JUMP_MATCH_BOOL ||
                    inst->opcode == OP_JUMP_MATCH_NONE) {
-            tf_edge(chunk, start, end, d, in, reached, in_wl, wl, &wl_top, cur);
-            tf_edge(chunk, start, end, pc + 1, in, reached, in_wl, wl, &wl_top, cur);
+            tf_edge(start, end, d, in, reached, in_wl, wl, &wl_top, cur);
+            tf_edge(start, end, pc + 1, in, reached, in_wl, wl, &wl_top, cur);
         } else if (inst->opcode == OP_JUMP_TABLE) {             // dense dispatch: all targets + miss
             int idx = inst->operands[2];                        // constant pool index
             if (idx >= 0 && idx < chunk->const_count &&
                 chunk->constants[idx].type == CONST_JUMP_TABLE) {
                 for (int i = 0; i < chunk->constants[idx].jump_table.count; i++)
-                    tf_edge(chunk, start, end, chunk->constants[idx].jump_table.addresses[i],
+                    tf_edge(start, end, chunk->constants[idx].jump_table.addresses[i],
                             in, reached, in_wl, wl, &wl_top, cur);     // one edge per case
             }
-            tf_edge(chunk, start, end, pc + 1, in, reached, in_wl, wl, &wl_top, cur);  // miss falls through
+            tf_edge(start, end, pc + 1, in, reached, in_wl, wl, &wl_top, cur);  // miss falls through
         } else if (inst->opcode == OP_SWITCH_STR) {             // hash dispatch: cases + default
             int idx = inst->operands[1];
             if (idx >= 0 && idx < chunk->const_count &&
@@ -747,9 +747,9 @@ static void type_flow_analyze(JITContext* ctx, int func_idx, bool params_numeric
                 for (int i = 0; i <= chunk->constants[idx].str_switch.mask; i++) {
                     int tgt = chunk->constants[idx].str_switch.entries[i].target;
                     if (tgt >= 0)                               // empty slot: skip
-                        tf_edge(chunk, start, end, tgt, in, reached, in_wl, wl, &wl_top, cur);
+                        tf_edge(start, end, tgt, in, reached, in_wl, wl, &wl_top, cur);
                 }
-                tf_edge(chunk, start, end, chunk->constants[idx].str_switch.default_pc,
+                tf_edge(start, end, chunk->constants[idx].str_switch.default_pc,
                         in, reached, in_wl, wl, &wl_top, cur);         // default arm
             }
         } else if (inst->opcode == OP_SWITCH_NUM) {
@@ -759,13 +759,13 @@ static void type_flow_analyze(JITContext* ctx, int func_idx, bool params_numeric
                 for (int i = 0; i <= chunk->constants[idx].num_switch.mask; i++) {
                     int tgt = chunk->constants[idx].num_switch.entries[i].target;
                     if (tgt >= 0)
-                        tf_edge(chunk, start, end, tgt, in, reached, in_wl, wl, &wl_top, cur);
+                        tf_edge(start, end, tgt, in, reached, in_wl, wl, &wl_top, cur);
                 }
-                tf_edge(chunk, start, end, chunk->constants[idx].num_switch.default_pc,
+                tf_edge(start, end, chunk->constants[idx].num_switch.default_pc,
                         in, reached, in_wl, wl, &wl_top, cur);
             }
         } else if (!tf_is_terminator(inst->opcode)) {           // plain fallthrough
-            tf_edge(chunk, start, end, pc + 1, in, reached, in_wl, wl, &wl_top, cur);
+            tf_edge(start, end, pc + 1, in, reached, in_wl, wl, &wl_top, cur);
         }
     }
 
@@ -1365,7 +1365,7 @@ static void analyze_loop_regs(JITContext* ctx, JitLoopInfo* info,
                     if (b >= 0 && b < 64) escape |= 1ULL << b;
                     break;
                 case OP_CALL_2:
-                    if (b >= 0 && b < 64) escape |= (1ULL << b) | (1ULL << (b + 1 & 63));
+                    if (b >= 0 && b < 64) escape |= (1ULL << b) | (1ULL << ((b + 1) & 63));
                     break;
                 case OP_PUSH_ARG: case OP_STORE_GLOBAL:              // vm-facing values
                     if (d >= 0 && d < 64) escape |= 1ULL << d;

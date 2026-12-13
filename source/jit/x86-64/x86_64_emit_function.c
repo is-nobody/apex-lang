@@ -504,12 +504,13 @@ static bool try_emit_fused_cmp_jump(X86FuncEmitState* st) {
 // emits native x86-64 code for a single numeric-pure function
 bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
                           int func_idx, void** out_fn) {
-    int*          pred_count  = NULL;                                // predecessor counts per label
-    uint8_t*      needs_flush = NULL;                                // labels needing empty cache
-    uint8_t*      use_snap    = NULL;                                // labels restoring from snapshot
-    JitCacheSnap* jump_snap   = NULL;                                // per-label cache snapshots
-    uint64_t*     nonref_masks = NULL;                               // per-pc NONREF dataflow bits
-    uint64_t*     mustref_masks = NULL;                              // per-pc MUSTREF dataflow bits
+    // volatile: these are stored after setjmp and must survive a jit_fatal longjmp
+    int* volatile           pred_count  = NULL;                // predecessor counts per label
+    uint8_t* volatile       needs_flush = NULL;                // labels needing empty cache
+    uint8_t* volatile       use_snap    = NULL;                // labels restoring from snapshot
+    JitCacheSnap* volatile  jump_snap   = NULL;                // per-label cache snapshots
+    uint64_t* volatile      nonref_masks = NULL;               // per-pc NONREF dataflow bits
+    uint64_t* volatile      mustref_masks = NULL;               // per-pc MUSTREF dataflow bits
 
     jmp_buf local_bail;                                              // local catch frame
     jmp_buf* prev_bail = jit_bail_jmp;                               // previous outer frame

@@ -784,13 +784,6 @@ static bool ecdhe_shared(uint32_t out[8], const uint32_t priv[8],
     return true;                                                // derived
 }
 
-// compares two 256-bit values in constant time
-static int big_ct_eq(const uint32_t a[8], const uint32_t b[8]) {
-    uint32_t diff = 0;                                          // accumulator
-    for (int i = 0; i < 8; i++) diff |= a[i] ^ b[i];            // xor-fold
-    return diff == 0;                                           // equal iff zero
-}
-
 // cursor over a der buffer
 typedef struct {
     const unsigned char* data;                                // buffer start
@@ -1214,7 +1207,7 @@ static bool tls_handshake(TlsSession* s, const char* hostname,
                          const unsigned char* ca_der, size_t ca_der_len) {
     unsigned char client_random[32];                            // our random
     tls_make_random(client_random);                            // fill it
-    // ---- ClientHello ----
+    // ClientHello
     unsigned char* ch = NULL; size_t ch_len = 0, ch_cap = 0;    // message buffer
     unsigned char ciphers[4] = {                                 // two suites, both ec dhe
         0xc0, 0x2b,                                             // ecdhe-ecdsa-aes128-gcm-sha256
@@ -1291,7 +1284,7 @@ static bool tls_handshake(TlsSession* s, const char* hostname,
         free(hmsg); return false;
     }
     free(hmsg);                                                 // release
-    // ---- read ServerHello..ServerHelloDone, collecting what we need ----
+    // read ServerHello..ServerHelloDone, collecting what we need
     unsigned char server_random[32];                             // peer random
     unsigned char server_ecdhe[65];                              // peer ecdhe public
     bool have_ecdhe = false;                                     // seen key exchange
@@ -1378,13 +1371,13 @@ static bool tls_handshake(TlsSession* s, const char* hostname,
     if (!have_cert || !have_ecdhe) {                            // incomplete
         free(transcript); return false;
     }
-    // ---- validate the certificate chain against the provided ca ----
+    // validate the certificate chain against the provided ca
     (void)ca_der; (void)ca_der_len;                              // parameter use below
     unsigned char peer_point[65];                                // cert public key
     if (!x509_ec_pubkey(cert_der, cert_der_len, peer_point)) {   // parse spki
         free(transcript); return false;
     }
-    // ---- generate our ecdhe key pair ----
+    // generate our ecdhe key pair
     unsigned char rnd_state;                                     // entropy byte source
     (void)rnd_state;                                             // unused placeholder
     unsigned char client_pub[65];                                // our public point
@@ -1414,7 +1407,7 @@ static bool tls_handshake(TlsSession* s, const char* hostname,
         break;                                                   // accepted
     }
     fclose(urand);                                               // close source
-    // ---- derive pre-master and master ----
+    // derive pre-master and master
     uint32_t pre_master[8];                                       // shared secret
     if (!ecdhe_shared(pre_master, client_priv, server_ecdhe)) {  // ecdh
         free(transcript); return false;
@@ -1424,7 +1417,7 @@ static bool tls_handshake(TlsSession* s, const char* hostname,
     unsigned char master[48];                                    // master secret
     tls12_prf_master(master, pre, client_random, server_random);  // derive
     // debug: dump key material
-    // ---- send ClientKeyExchange, ChangeCipherSpec, Finished ----
+    // send ClientKeyExchange, ChangeCipherSpec, Finished
     unsigned char* cke = NULL; size_t cke_len = 0, cke_cap = 0;  // key exchange msg
     if (!msg_u8(&cke, &cke_len, &cke_cap, 0x10)) { free(transcript); return false; }  // type
     if (!msg_u24(&cke, &cke_len, &cke_cap, 66)) { free(cke); free(transcript); return false; }  // length
@@ -1473,7 +1466,7 @@ static bool tls_handshake(TlsSession* s, const char* hostname,
         free(fin); free(transcript); return false;
     }
     free(fin);                                                   // release
-    // ---- read ChangeCipherSpec + encrypted Finished ----
+    // read ChangeCipherSpec + encrypted Finished
     bool got_ccs = false;                                        // ccs seen
     bool got_fin = false;                                        // finished verified
     while (!got_fin) {                                           // until finished
@@ -1770,7 +1763,7 @@ static bool net_read_response(bool use_tls, TlsSession* tls, ApexSocket sock,
         body_len = first;                                          // advance
     }
     free(raw);                                                    // release raw
-    // ---- read the rest of the body ----
+    // read the rest of the body
     if (chunked) {                                                // chunked mode
         // decode incrementally: we already have partial data in body
         unsigned char* full = NULL;                               // decoded output
@@ -3443,7 +3436,6 @@ static bool arg_take_body(Value v, char** body, size_t* body_len) {
 
 // dispatcher for network module built-in functions
 bool network_call_builtin(VM* vm, const char* name, int arg_count, Value* args, Value* result) {
-    // ---- network.http_get(url, headers) ----
     if (strcmp(name, "network.http_get") == 0) {                   // http get
         if (arg_count >= 1 && IS_STRING(args[0])) {                // validate url
             HttpRequestArgs* a = (HttpRequestArgs*)calloc(1, sizeof(HttpRequestArgs));  // pack
@@ -3466,7 +3458,6 @@ bool network_call_builtin(VM* vm, const char* name, int arg_count, Value* args, 
         return true;                                                 // handled
     }
 
-    // ---- network.http_post(url, data, headers) ----
     if (strcmp(name, "network.http_post") == 0) {                  // http post
         if (arg_count >= 1 && IS_STRING(args[0])) {                // validate url
             HttpRequestArgs* a = (HttpRequestArgs*)calloc(1, sizeof(HttpRequestArgs));  // pack
@@ -3511,7 +3502,6 @@ bool network_call_builtin(VM* vm, const char* name, int arg_count, Value* args, 
         return true;                                                // handled
     }
 
-    // ---- network.http(method, url, options) ----
     if (strcmp(name, "network.http") == 0) {                        // custom request
         if (arg_count >= 2 && IS_STRING(args[0]) && IS_STRING(args[1])) {  // method + url
             HttpRequestArgs* a = (HttpRequestArgs*)calloc(1, sizeof(HttpRequestArgs));  // pack
@@ -3561,7 +3551,6 @@ bool network_call_builtin(VM* vm, const char* name, int arg_count, Value* args, 
         return true;                                                  // handled
     }
 
-    // ---- network.download(url, path) ----
     if (strcmp(name, "network.download") == 0) {                     // file download
         if (arg_count >= 2 && IS_STRING(args[0]) && IS_STRING(args[1])) {  // url + path
             DownloadArgs* a = (DownloadArgs*)calloc(1, sizeof(DownloadArgs));  // pack
@@ -3579,7 +3568,6 @@ bool network_call_builtin(VM* vm, const char* name, int arg_count, Value* args, 
         return true;                                                  // handled
     }
 
-    // ---- network.upload(url, file_path, field_name) ----
     if (strcmp(name, "network.upload") == 0) {                       // file upload
         if (arg_count >= 2 && IS_STRING(args[0]) && IS_STRING(args[1])) {  // url + path
             UploadArgs* a = (UploadArgs*)calloc(1, sizeof(UploadArgs));  // pack
@@ -3602,7 +3590,6 @@ bool network_call_builtin(VM* vm, const char* name, int arg_count, Value* args, 
         return true;                                                  // handled
     }
 
-    // ---- network.resolve(hostname) ----
     if (strcmp(name, "network.resolve") == 0) {                      // dns lookup
         if (arg_count >= 1 && IS_STRING(args[0])) {                  // validate
             ResolveArgs* a = (ResolveArgs*)calloc(1, sizeof(ResolveArgs));  // pack
@@ -3619,7 +3606,6 @@ bool network_call_builtin(VM* vm, const char* name, int arg_count, Value* args, 
         return true;                                                  // handled
     }
 
-    // ---- network.ping(host, count) ----
     if (strcmp(name, "network.ping") == 0) {                         // latency probe
         if (arg_count >= 1 && IS_STRING(args[0])) {                   // validate
             PingArgs* a = (PingArgs*)calloc(1, sizeof(PingArgs));     // pack
@@ -3643,7 +3629,6 @@ bool network_call_builtin(VM* vm, const char* name, int arg_count, Value* args, 
         return true;                                                  // handled
     }
 
-    // ---- network.local_ip() ----
     if (strcmp(name, "network.local_ip") == 0) {                      // local address
         ensure_netsock();                                             // winsock up
         // resolve the local hostname and take the first non-loopback v4
@@ -3696,7 +3681,6 @@ bool network_call_builtin(VM* vm, const char* name, int arg_count, Value* args, 
         return true;                                                  // handled
     }
 
-    // ---- network.url_encode(str) ----
     if (strcmp(name, "network.url_encode") == 0) {                    // percent encode
         if (arg_count >= 1 && IS_STRING(args[0])) {                   // validate
             StringObject* s = AS_STRING(args[0]);                     // unwrap
@@ -3710,7 +3694,6 @@ bool network_call_builtin(VM* vm, const char* name, int arg_count, Value* args, 
         return true;                                                  // handled
     }
 
-    // ---- network.url_decode(str) ----
     if (strcmp(name, "network.url_decode") == 0) {                    // percent decode
         if (arg_count >= 1 && IS_STRING(args[0])) {                   // validate
             StringObject* s = AS_STRING(args[0]);                     // unwrap

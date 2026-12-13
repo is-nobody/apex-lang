@@ -126,7 +126,7 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     )
 
     include(CheckIPOSupported)
-    check_ipo_supported(RESULT APEX_IPO_OK OUTPUT APEX_IPO_ERR)
+    check_ipo_supported(RESULT APEX_IPO_OK OUTPUT APEX_IPO_ERR LANGUAGES C)
     if(APEX_IPO_OK)
         set_property(TARGET apex PROPERTY
             INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
