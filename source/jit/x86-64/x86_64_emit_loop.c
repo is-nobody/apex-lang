@@ -1974,6 +1974,9 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
             emit_u8(cb, 0x0F); emit_u8(cb, 0x84);                   // je EQUAL
             size_t p_num_e = cb->len;
             emit_i32(cb, 0);
+            emit_u8(cb, 0xE9);                                     // ordered but unequal:
+            size_t p_num_x = cb->len;                               // jmp NEQ (fall-through
+            emit_i32(cb, 0);                                        // would land on EQUAL)
 
             size_t equal_lbl = cb->len;                             // equal: al = 1
             emit_u8(cb, 0xB0); emit_u8(cb, 0x01);                   // mov al, 1
@@ -2029,6 +2032,8 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
             memcpy(cb->buf + p_num_p, &rel, 4);                    // unordered -> NEQ
             rel = (int32_t)equal_lbl - (int32_t)(p_num_e + 4);
             memcpy(cb->buf + p_num_e, &rel, 4);                    // equal numbers -> EQUAL
+            rel = (int32_t)neq_lbl - (int32_t)(p_num_x + 4);
+            memcpy(cb->buf + p_num_x, &rel, 4);                    // unequal -> NEQ
             rel = (int32_t)done_lbl - (int32_t)(p_eq_done + 4);
             memcpy(cb->buf + p_eq_done, &rel, 4);                  // EQUAL -> DONE
         } else if (inst->opcode == OP_JUMP_IF_NONE ||

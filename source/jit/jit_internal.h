@@ -178,6 +178,7 @@ struct JITContext {
     bool*  basic;                     // per-function: standard-opcode tier (helpers, always correct)
     bool*  strict_pure;               // per-function: strictly numeric-pure (verified via type flow)
     bool*  has_native;                // per-function: has native code emitted?
+    bool*  can_suspend;               // per-function: transitive await reachability (jit_op_call gate)
     JitReturnType* return_type;       // per-function: JIT_RET_NUMBER / BOOL / NONE
     int*   range_start;               // per-function: first bytecode pc
     int*   range_end;                 // per-function: one past last bytecode pc

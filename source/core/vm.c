@@ -1281,11 +1281,17 @@ static bool ensure_register_capacity(VM* vm, int frame_idx, int needed_reg) {
         if (new_pool_cap == 0) new_pool_cap = REGISTER_INITIAL_SIZE;  // initial pool size
         while (new_pool_cap < total_needed) new_pool_cap *= 2;        // double until all frames fit
         
-        // snapshot caller register offsets before realloc invalidates old_pool
+        // snapshot caller register offsets before realloc invalidates old_pool;
+        // entries whose pointer lives in a different pool (an outer suspended
+        // context while a sync call runs in a private pool) are left alone —
+        // they belong to that pool and are rebased by its own growth passes
         int caller_offs[VM_MAX_CALL_FRAMES];             // per-frame offset from old pool base
         for (int i = 0; i < vm->call_depth; i++) {
             Value* cr = vm->call_stack[i].caller_registers;
-            caller_offs[i] = cr ? (int)(cr - vm->register_pool) : -1;  // -1 means no rebase needed
+            bool inside = cr >= vm->register_pool &&
+                          cr <  vm->register_pool + vm->pool_capacity;
+            caller_offs[i] = (cr && inside)
+                ? (int)(cr - vm->register_pool) : -1;    // -1 means no rebase needed
         }
         Value* old_pool = vm->register_pool;             // remember old base to detect movement
         Value* new_pool = (Value*)realloc(vm->register_pool, new_pool_cap * sizeof(Value));  // resize pool
@@ -1562,6 +1568,137 @@ bool vm_drive_until(VM* vm, Value target, Value* out_result) {
     }
     *out_result = MAKE_NONE();                          // deadlock or error
     return false;
+}
+
+// synchronously interprets one function without the coroutine machinery
+int vm_call_sync(VM* vm, Value* dst, int func_idx, int arg_count) {
+    if (!vm || !dst || !vm->chunk || !vm->running) return 0;   // nothing we can run
+    BytecodeChunk* chunk = vm->chunk;
+    if (func_idx < 0 || func_idx >= chunk->func_count) return 0;
+    if (arg_count < 0 || arg_count > vm->args_top) return 0;
+
+    // sentinel resume point
+    int halt_pc = -1;
+    for (int i = chunk->code_count - 1;
+         i >= 0 && i >= chunk->code_count - 16; i--) {
+        if (chunk->code[i].opcode == OP_HALT) { halt_pc = i; break; }
+    }
+    if (halt_pc < 0) return 0;                          // no sentinel: coroutine fallback
+
+    int needed = chunk->functions[func_idx].max_registers;
+    if (needed < REGISTER_INITIAL_SIZE) needed = REGISTER_INITIAL_SIZE;
+    if (needed < arg_count) needed = arg_count;
+    if (needed > REGISTER_MAX_SIZE) return 0;          // absurd frame: stay safe
+
+    // private pool: frame 0 = one result slot, frame 1 = callee body frame
+    int pool_regs = 1 + needed;
+    Value* pool = (Value*)malloc(sizeof(Value) * (size_t)pool_regs);
+    int* frame_off  = (int*)malloc(sizeof(int) * (size_t)FUTURE_FRAME_INITIAL);
+    int* frame_cap  = (int*)malloc(sizeof(int) * (size_t)FUTURE_FRAME_INITIAL);
+    int* frame_used = (int*)malloc(sizeof(int) * (size_t)FUTURE_FRAME_INITIAL);
+    if (!pool || !frame_off || !frame_cap || !frame_used) {  // oom: coroutine path
+        free(pool); free(frame_off); free(frame_cap); free(frame_used);
+        return 0;                                       // handles failure reporting
+    }
+    for (int i = 0; i < pool_regs; i++) pool[i] = MAKE_NONE();
+    for (int i = 0; i < FUTURE_FRAME_INITIAL; i++) {
+        frame_off[i] = 0; frame_cap[i] = 0; frame_used[i] = 0;
+    }
+    frame_off[0] = 0; frame_cap[0] = 1;  frame_used[0] = 1;   // shim result slot
+    frame_off[1] = 1; frame_cap[1] = needed; frame_used[1] = needed;
+
+    // seed the callee frame from the args stack
+    for (int i = 0; i < arg_count; i++)
+        pool[1 + i] = vm->args_stack[vm->args_top - arg_count + i];
+    vm->args_top -= arg_count;
+
+    // interpreter call-site semantics: the caller releases the old destination before the call
+    Value old_dst = *dst;
+    if ((old_dst & QNAN) == QNAN) value_decref(old_dst);
+    *dst = MAKE_NONE();
+
+    // outer context snapshot taken before the shim push
+    SavedVMContext saved_ctx;
+    vm_context_save(vm, &saved_ctx);
+    int saved_iter_depth = vm->iterator_depth;
+    int saved_titer_depth = vm->table_iter_depth;
+    FutureObject* saved_task = vm->current_task;
+    bool saved_running = vm->running;
+
+    // stack overflow mirrors the interpreter's OP_CALL diagnostics
+    if (vm->call_depth >= VM_MAX_CALL_FRAMES - 1) {
+        fprintf(stderr, "\033[31mRuntime Error: Stack overflow - maximum call depth (%d) exceeded. "
+                "Too many nested function calls or infinite recursion detected.\n\033[0m",
+                VM_MAX_CALL_FRAMES);
+        vm->had_error = true;
+        vm->running = false;
+        free(pool); free(frame_off); free(frame_cap); free(frame_used);
+        return 1;                                        // call "completed" with an error
+    }
+
+    // shim call frame: the callee returns into frame 0's single slot and resumes at the trailing halt
+    vm->call_stack[vm->call_depth].return_address = halt_pc;
+    vm->call_stack[vm->call_depth].dest_reg       = 0;
+    vm->call_stack[vm->call_depth].frame_index    = 0;
+    vm->call_stack[vm->call_depth].base_iterator_depth = vm->iterator_depth;
+    vm->call_stack[vm->call_depth].base_table_iter_depth = vm->table_iter_depth;
+    vm->call_stack[vm->call_depth].caller_registers = pool; // &frame0[0]
+    vm->call_depth++;
+
+    // stack-allocated task identity: vm_execute only reads saved_ip here
+    FutureObject shim;
+    memset(&shim, 0, sizeof(shim));
+    shim.header.ref_count = 1;                          // never boxed: count irrelevant
+    shim.header.type      = VAL_FUTURE;
+    shim.func_idx          = func_idx;
+    shim.saved_ip          = chunk->functions[func_idx].address;
+    shim.register_pool      = pool;
+    shim.frame_offset       = frame_off;
+    shim.frame_capacity     = frame_cap;
+    shim.frame_used        = frame_used;
+    shim.pool_capacity      = pool_regs;
+    shim.current_frame      = 1;
+    shim.frame_arrays_size  = FUTURE_FRAME_INITIAL;
+    shim.saved_call_depth   = vm->call_depth;
+
+    // install the private context
+    vm->register_pool  = shim.register_pool;
+    vm->frame_offset   = shim.frame_offset;
+    vm->frame_capacity = shim.frame_capacity;
+    vm->frame_used     = shim.frame_used;
+    vm->pool_capacity  = shim.pool_capacity;
+    vm->current_frame  = 1;
+    vm->registers      = &vm->register_pool[frame_off[1]];
+    vm->current_task   = &shim;
+
+    vm_execute(vm, chunk);                              // run the callee to completion
+
+    // harvest the result slot through the live pool pointer
+    Value result = vm->register_pool[0];
+    vm->register_pool[0] = MAKE_NONE();                 // sweep must not release it
+
+    // pool-root sweep, identical to future_free_pool
+    Value* live_pool = vm->register_pool;
+    int live_cap = vm->pool_capacity;
+    for (int i = 0; i < live_cap; i++) {
+        if ((live_pool[i] & QNAN) == QNAN) value_decref(live_pool[i]);
+        live_pool[i] = MAKE_NONE();
+    }
+    free(vm->frame_offset);
+    free(vm->frame_capacity);
+    free(vm->frame_used);
+
+    vm_context_restore(vm, &saved_ctx);                 // back to the caller's context
+    vm->current_task = saved_task;
+    vm->iterator_depth = saved_iter_depth;
+    vm->table_iter_depth = saved_titer_depth;
+    free(live_pool);
+
+    // the callee's halt path clears vm->running even on success
+    if (!vm->had_error && !vm->exit_requested) vm->running = saved_running;
+
+    *dst = result;                                      // caller owns one reference
+    return 1;
 }
 
 // grows the globals array to hold at least `needed` entries
@@ -1967,15 +2104,17 @@ bool vm_execute(VM* vm, BytecodeChunk* chunk) {
     vm->chunk = chunk;                                    // store bytecode chunk
     vm->code = chunk->code;                               // pointer to instruction array
     vm->code_count = chunk->code_count;                   // total instruction count
-    if (vm->const_ic_capacity < chunk->code_count) {      // grow the per-pc IC array if needed
-        const_ic_reset(vm);                               // release pinned tables before free
-        free(vm->const_ic);                               // release the old, smaller array
-        vm->const_ic = (TableConstIC*)calloc(             // allocate zeroed slots
-            chunk->code_count, sizeof(TableConstIC));
-        vm->const_ic_capacity = vm->const_ic              // publish capacity only on success
-            ? chunk->code_count : 0;
-    } else {
-        const_ic_reset(vm);                               // release pinned tables, zero the slots
+    if (vm->const_ic_capacity < chunk->code_count       // grow for a bigger chunk, or
+        || vm->const_ic_chunk != chunk) {               // refill for a different stream:
+        const_ic_reset(vm);                             // release pinned tables before free
+        if (vm->const_ic_capacity < chunk->code_count) {// same-chunk re-entries keep the
+            free(vm->const_ic);                         // cache warm — a stale hit is made
+            vm->const_ic = (TableConstIC*)calloc(       // impossible by the table identity +
+                chunk->code_count, sizeof(TableConstIC));// generation guard in the handler
+            vm->const_ic_capacity = vm->const_ic        // publish capacity only on success
+                ? chunk->code_count : 0;
+        }
+        vm->const_ic_chunk = chunk;                     // remember who filled the cache
     }
     bool top_level = (vm->current_task == NULL);          // entering top-level or resuming a coroutine
     if (top_level) {

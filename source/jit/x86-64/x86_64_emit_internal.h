@@ -340,6 +340,32 @@ static inline void x86_func_tab_fixup(X86FuncEmitState* st, size_t at, int targe
     st->tab_fixup_count++;
 }
 
+// emits jcc rel32 with a placeholder; returns the offset of the rel32 field
+static inline size_t x86_func_emit_jcc32(CodeBuf* cb, uint8_t jcc) {
+    emit_u8(cb, 0x0F); emit_u8(cb, jcc);                             // jcc rel32 opcode
+    size_t at = cb->len;                                            // placeholder offset
+    emit_i32(cb, 0);
+    return at;
+}
+
+// emits jmp rel32 with a placeholder; returns the offset of the rel32 field
+static inline size_t x86_func_emit_jmp32(CodeBuf* cb) {
+    emit_u8(cb, 0xE9);                                              // jmp rel32 opcode
+    size_t at = cb->len;                                            // placeholder offset
+    emit_i32(cb, 0);
+    return at;
+}
+
+// patches a pending rel32 placeholder (jcc or jmp) to the given target
+static inline void x86_func_emit_patch_jcc32_to(CodeBuf* cb, size_t at, size_t target) {
+    int32_t rel = (int32_t)target - (int32_t)(at + 4);               // rel32 distance
+    memcpy(cb->buf + at, &rel, 4);                                  // write rel32
+}
+
+static inline void x86_func_emit_patch_jmp32_to(CodeBuf* cb, size_t at, size_t target) {
+    x86_func_emit_patch_jcc32_to(cb, at, target);                   // same rel32 math
+}
+
 // function body category entry points
 void x86_func_emit_move (X86FuncEmitState* st);                      // OP_MOVE, OP_LOAD_*
 void emit_call_or_self(X86FuncEmitState* st, int callee);            // direct rel32 / pooled literal / movabs
@@ -354,6 +380,9 @@ void x86_func_emit_pre_decref(X86FuncEmitState* st);                 // release 
 bool x86_slot_proved_nonref(const X86FuncEmitState* st, int slot);   // nonref dataflow gate for calls
 bool x86_func_call_needs_check(X86FuncEmitState* st);                // strict/interpreted callee?
 void x86_func_emit_call_checked(X86FuncEmitState* st, int argc);     // checked args-stack call
+bool x86_func_emit_table_get_const_inline(X86FuncEmitState* st);      // basic tier: inline tier-0 walk
+bool x86_func_emit_table_set_const_inline(X86FuncEmitState* st);     // basic tier: inline tier-0 walk
+void x86_func_emit_eq_ladder(X86FuncEmitState* st, int xa, int xb);  // basic tier: inline == test
 
 // loop body category entry points
 void x86_loop_emit_move (X86LoopBodyState* st);                      // OP_MOVE, OP_LOAD_*, OP_LOAD/STORE_GLOBAL

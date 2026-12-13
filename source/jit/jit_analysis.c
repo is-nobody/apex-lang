@@ -1957,6 +1957,38 @@ bool jit_analyze(JITContext* ctx) {
             li--;                                                 // re-check this index
         }
     }
+
+    // transitive await reachability
+    {
+        bool changed = true;                                      // fixpoint driver
+        while (changed) {
+            changed = false;
+            for (int i = 0; i < n; i++) {                         // every function body
+                if (ctx->can_suspend[i]) continue;                // verdict already final
+                int start = ctx->range_start[i];                  // body range
+                int end   = ctx->range_end[i];
+                for (int pc = start; pc < end; pc++) {
+                    Instruction* inst = &chunk->code[pc];
+                    Opcode op = inst->opcode;
+                    if (op == OP_AWAIT || op == OP_ASYNC_CALL) {  // direct suspension
+                        ctx->can_suspend[i] = true;
+                        changed = true;
+                        break;
+                    }
+                    if (op == OP_CALL_0 || op == OP_CALL_1 ||     // transitive suspension
+                        op == OP_CALL_2 || op == OP_CALL) {
+                        int target = inst->operands[1];           // callee function index
+                        if (target >= 0 && target < n && ctx->can_suspend[target]) {
+                            ctx->can_suspend[i] = true;           // callee awaits transitively
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     int candidate_count = 0;                                     // anything to emit?
     for (int i = 0; i < n; i++) if (ctx->pure[i] || ctx->basic[i]) candidate_count++;
     return candidate_count > 0 || ctx->loop_count > 0;

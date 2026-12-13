@@ -206,20 +206,41 @@ static void func_emit_iter_branch(X86FuncEmitState* st, uint64_t fn,
 // basic tier: releases the value currently held by the destination slot
 void x86_func_emit_pre_decref(X86FuncEmitState* st) {
     CodeBuf* cb = st->cb;
+    XmmCache* cache = st->cache;
     if (st->d < 0 || st->d >= JIT_MAX_SLOTS) return;               // no dest slot
-    x86_cache_flush(st->cache, cb);                                // spill dirty slots
-    x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(st->d));      // rax = old value
+
+    int xd = cache->slot_reg[st->d];                                // dest's cache home
+    if (xd >= 0) x86_emit_movq_gpr_xmm(cb, X86_RAX, xd);            // rax = current bits
+    else         x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(st->d));  // from memory
+
     int m = x86_func_mask_reg(st);                                  // mask reg: rbx or r11
-    x86_emit_and_r64(cb, X86_RAX, m);                                // rax = old & mask
-    x86_emit_cmp_r64(cb, X86_RAX, m);                                // (old & qnan) == qnan?
+    x86_emit_mov_r64_r64(cb, X86_RDX, X86_RAX);                      // rdx = copy for the
+    x86_emit_and_r64(cb, X86_RDX, m);                                // destructive test
+    x86_emit_cmp_r64(cb, X86_RDX, m);                                // (v & qnan) == qnan?
     emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                          // jne skip (untagged)
-    size_t skip_patch = cb->len;                                   // skip jump placeholder
+    size_t skip_patch = cb->len;                                    // skip jump placeholder
     emit_i32(cb, 0);
-    x86_emit_load_r64_rbp(cb, X86_RDI, x86_slot_disp(st->d));      // arg0 = old value (rare path
-    x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&value_decref);  // reloads what the test
-    x86_cache_clear(st->cache);                                    // xmm regs clobbered
+
+    // cold path: the call clobbers every xmm — publish the dirty values
+    for (int i = 0; i < XMM_CACHE_REGS; i++) {                      // spill every dirty slot
+        int s = cache->reg_slot[i];
+        if (s < 0 || !cache->slot_dirty[s]) continue;
+        x86_emit_movsd_store(cb, i, x86_slot_disp(s));
+    }
+#if defined(_WIN32) || defined(_WIN64)
+    x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(st->d));       // win64: rcx = old value
+#else
+    x86_emit_load_r64_rbp(cb, X86_RDI, x86_slot_disp(st->d));       // sysv: rdi = old value
+#endif
+    x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&value_decref);  // release old ref
+    for (int i = 0; i < XMM_CACHE_REGS; i++) {                      // rebuild every mapping
+        int s = cache->reg_slot[i];                                 // from its frame home
+        if (s < 0) continue;
+        x86_emit_movsd_load(cb, i, x86_slot_disp(s));
+    }
     int32_t skip_rel = (int32_t)cb->len - (int32_t)(skip_patch + 4);
     memcpy(cb->buf + skip_patch, &skip_rel, 4);                    // patch skip jump
+
 }
 
 // emits "(v & QNAN) == QNAN ?" from a raw value already in `reg`
@@ -1296,6 +1317,8 @@ void x86_func_emit_basic(X86FuncEmitState* st) {
             break;
         }
         case OP_TABLE_GET_CONST: {                                  // interned key read
+            if (x86_func_emit_table_get_const_inline(st))            // inline tier-0 bucket walk
+                break;                                              // helper call only when cold
             x86_cache_flush(st->cache, cb);
             StringObject* key = (StringObject*)st->chunk->constants[st->b].cached_str;
             emit_lea_frame(cb, BARG0, st->d);                      // arg0 = &frame[d]
@@ -1346,6 +1369,8 @@ void x86_func_emit_basic(X86FuncEmitState* st) {
             break;
         }
         case OP_TABLE_SET_CONST: {                                  // interned key write
+            if (x86_func_emit_table_set_const_inline(st))           // inline tier-0 bucket walk
+                break;                                              // helper call only when cold
             x86_cache_flush(st->cache, cb);
             StringObject* key = (StringObject*)st->chunk->constants[st->a].cached_str;
             emit_load_vm(st, BARG0);                      // arg0 = vm

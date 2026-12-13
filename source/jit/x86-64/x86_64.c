@@ -63,7 +63,7 @@ static bool backend_make_exec(void* p, size_t size) {
 // x86-64 backend dispatch table
 const JitBackend jit_backend_x86_64 = {
     .name = "x86-64",
-    .bytes_per_instruction = 256,
+    .bytes_per_instruction = 320,
     .emit_function = backend_emit_function,
     .emit_loop = backend_emit_loop,
     .emit_loop_slow = backend_emit_loop_slow,

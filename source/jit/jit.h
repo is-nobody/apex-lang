@@ -59,6 +59,9 @@ double jit_call_many(JITContext* ctx, int func_idx, uint64_t* args, int argc);
 // true when the compiled entry consumes raw doubles only (unchecked arithmetic)
 bool jit_strict_pure(JITContext* ctx, int func_idx);
 
+// true when the function may suspend transitively
+bool jit_can_suspend(JITContext* ctx, int func_idx);
+
 // returns the number of functions that were successfully JIT-compiled
 int jit_compiled_count(JITContext* ctx);
 

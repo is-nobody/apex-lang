@@ -329,7 +329,7 @@ static void func_emit_call_1(X86FuncEmitState* st) {
         emit_push_raw_arg(st, X86_RAX);                     // push the tagged value (increfs)
         emit_checked_dispatch(cb, st->ctx, st->a, 1, st->d, st->vm_slot);         // checked call, result in frame[d]
         x86_emit_movsd_load(cb, 0, x86_slot_disp(st->d));            // xmm0 = boxed result bits
-        func_emit_post_call_check_forced(st);                        // callee errors bail to cleanup
+        func_emit_post_call_check_forced(st);                        // checked path may halt the vm
         patch_jump_here(cb, done_patch);                             // both paths converge
     } else {
         if (st->basic_mode && !x86_slot_proved_nonref(st, st->d)) { // raw result store: the old
@@ -401,7 +401,7 @@ static void func_emit_call_2(X86FuncEmitState* st) {
         emit_push_args_from_frame(st, st->b, 2);                     // push both args in one call
         emit_checked_dispatch(cb, st->ctx, st->a, 2, st->d, st->vm_slot);         // checked call, result in frame[d]
         x86_emit_movsd_load(cb, 0, x86_slot_disp(st->d));            // xmm0 = boxed result bits
-        func_emit_post_call_check_forced(st);                        // callee errors bail to cleanup
+        func_emit_post_call_check_forced(st);                        // checked path may halt the vm
         patch_jump_here(cb, done_patch);                             // both paths converge
     } else {
         if (st->basic_mode && !x86_slot_proved_nonref(st, st->d)) { // raw result store: the old
@@ -760,6 +760,14 @@ static void func_emit_post_call_check_forced(X86FuncEmitState* st) {
     emit_i32(cb, 0);                                                // rel32 placeholder
 }
 
+// true when a raw-path callee can never clear vm->running
+static bool callee_cannot_halt(X86FuncEmitState* st, int callee) {
+    if (!st->basic_mode) return false;                              // pure tier keeps its shape
+    JITContext* ctx = st->ctx;
+    if (callee < 0 || callee >= ctx->func_count) return false;      // unknown: stay safe
+    return ctx->pure[callee] && ctx->has_native[callee];           // emitted pure callee
+}
+
 // function body dispatch for the call/return category
 void x86_func_emit_call(X86FuncEmitState* st) {
     switch (st->op) {
@@ -768,19 +776,28 @@ void x86_func_emit_call(X86FuncEmitState* st) {
                 x86_func_emit_call_checked(st, 0);                  // checked coroutine path
                 break;
             }
-            func_emit_call_0(st); func_emit_post_call_check(st); break;
+            func_emit_call_0(st);
+            if (!callee_cannot_halt(st, st->a))                     // pure callee can't halt
+                func_emit_post_call_check(st);
+            break;
         case OP_CALL_1:                                             // one-arg call
             if (st->basic_mode && x86_func_call_needs_check(st)) {  // strict or interpreted callee
                 x86_func_emit_call_checked(st, 1);                  // runtime-checked args
                 break;
             }
-            func_emit_call_1(st); func_emit_post_call_check(st); break;
+            func_emit_call_1(st);
+            if (!callee_cannot_halt(st, st->a))                     // pure callee can't halt
+                func_emit_post_call_check(st);
+            break;
         case OP_CALL_2:                                             // two-arg call
             if (st->basic_mode && x86_func_call_needs_check(st)) {  // strict or interpreted callee
                 x86_func_emit_call_checked(st, 2);                  // runtime-checked args
                 break;
             }
-            func_emit_call_2(st); func_emit_post_call_check(st); break;
+            func_emit_call_2(st);
+            if (!callee_cannot_halt(st, st->a))                     // pure callee can't halt
+                func_emit_post_call_check(st);
+            break;
         case OP_PUSH_ARG: func_emit_push_arg(st); break;             // push arg for builtin call
         case OP_CALL_BUILTIN:                                        // builtin call
         case OP_ASYNC_CALL_BUILTIN:                                  // async builtin call

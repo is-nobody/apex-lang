@@ -331,6 +331,9 @@ typedef struct VM {
     StringInternTable intern_table; // global string interning table for deduplication
     TableConstIC* const_ic;         // per-pc ic, sized to current chunk
     int           const_ic_capacity;// number of slots allocated in const_ic
+    BytecodeChunk* const_ic_chunk;  // chunk the ic was last (re)filled for; entries are
+                                    // only reused when this pointer matches, so the pc-keyed
+                                    // cache never leaks across different bytecode streams
 
     const char* source;             // source code string for error reporting
 
@@ -459,6 +462,9 @@ void vm_schedule_timer(VM* vm, double seconds, FutureObject* fut);
 
 // drives the scheduler until the target future resolves
 bool vm_drive_until(VM* vm, Value target, Value* out_result);
+
+// synchronously interprets functions[func_idx] with the args currently on the vm args stack
+int vm_call_sync(VM* vm, Value* dst, int func_idx, int arg_count);
 
 // pushes a completed background task for the scheduler to resolve
 void vm_push_completion(VM* vm, FutureObject* fut, Value result);

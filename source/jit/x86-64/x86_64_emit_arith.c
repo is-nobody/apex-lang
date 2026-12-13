@@ -813,6 +813,9 @@ static void loop_emit_arith_base(X86LoopBodyState* st) {
         int xa = x86_cache_load(cache, cb, read_reg);                // load first operand
         if (xa < 0) JIT_FATAL("cache full: loop base arith load=%d (pc=%d)", read_reg, st->pc);
 
+        // sysv arg0 shares the register with the loop's frame base
+        x86_cache_flush(cache, cb);                                  // flush dirty slots before the call
+        x86_emit_store_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));  // save frame_reg
         if (st->op == OP_MOD_IMM) {
 #if defined(_WIN32) || defined(_WIN64)
             x86_emit_movq_gpr_xmm(cb, X86_RCX, xa);                  // win64 arg0 = rcx
@@ -835,8 +838,6 @@ static void loop_emit_arith_base(X86LoopBodyState* st) {
 #endif
         }
 
-        x86_cache_flush(cache, cb);                                  // flush dirty slots before the call
-        x86_emit_store_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));  // save frame_reg
         x86_pool_call_fn(cb, st->ctx, helper);                       // call [rip+pool] (fmod in rax)
         x86_emit_load_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));  // restore frame_reg
 

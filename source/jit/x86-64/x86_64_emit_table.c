@@ -661,6 +661,293 @@ static void loop_table_set_const(X86LoopBodyState* st) {
     patch_rel32(cb, jmp_done_from_hit,  done_off);
 }
 
+// basic tier: OP_TABLE_GET_CONST lowered inline
+bool x86_func_emit_table_get_const_inline(X86FuncEmitState* st) {
+    CodeBuf* cb = st->cb;                                            // destination code buffer
+    XmmCache* cache = st->cache;                                     // live register cache
+    if (st->mask_reg < 0) return false;                              // qnan mask not hoisted:
+    if (cb->len + 1024 > cb->cap)                                    // rare tier shape, stay
+        JIT_FATAL("code buffer too small for GET_CONST (func=%d pc=%d)",  // with the helper
+                  st->func_idx, st->pc);
+
+    int d = st->d;                                                   // dest slot
+    int a = st->a;                                                   // table slot
+    StringObject* key = (StringObject*)st->chunk->constants[st->b].cached_str;
+    if (st->pair_slot < 0) return false;                             // scratch staging slot
+
+    x86_cache_flush(cache, cb);                                      // helper paths read memory
+
+    int xt = (a >= 0 && a < JIT_MAX_SLOTS) ? cache->slot_reg[a] : -1;
+    if (xt >= 0) x86_emit_movq_rax_xmm(cb, xt);                      // rax = cached table bits
+    else         x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(a));
+
+    x86_emit_movabs_r64(cb, X86_R11, X86_TAG_MASK);                  // r11 = full tag mask
+    x86_emit_mov_r64_r64(cb, X86_RDX, X86_RAX);                      // rdx = raw value
+    x86_emit_and_r64(cb, X86_RDX, X86_R11);                          // rdx &= mask
+    x86_emit_movabs_r64(cb, X86_R11, X86_TABLE_BITS);                // r11 = table tag bits
+    x86_emit_cmp_r64(cb, X86_RDX, X86_R11);                          // is it a table?
+    size_t jne_not_table = emit_jcc32_placeholder(cb, 0x85);         // jne .not_table
+
+    x86_emit_clear_high16_rax(cb);                                   // rax = Table*
+    x86_emit_movabs_r64(cb, X86_R11, (uint64_t)(uintptr_t)key);      // r11 = interned key
+    x86_emit_movzx_r32_m8(cb, X86_RDX, X86_R11, APEX_SO_HASH_COMPUTED);
+    x86_emit_test_r32(cb, X86_RDX, X86_RDX);                         // hash already computed?
+    size_t jz_slow_hash = emit_jcc32_placeholder(cb, 0x84);          // jz .slow
+    x86_emit_load_r32_base(cb, X86_R8, X86_R11, APEX_SO_HASH);       // r8d = key->hash
+    x86_emit_load_r32_base(cb, X86_RDX, X86_RAX, APEX_TBL_CAPACITY); // edx = capacity
+    emit_u8(cb, 0x8D); emit_u8(cb, 0x72); emit_u8(cb, 0xFF);         // lea esi, [rdx-1]
+    x86_emit_test_r32(cb, X86_RSI, X86_RDX);                         // capacity power-of-two?
+    size_t jnz_slow_cap = emit_jcc32_placeholder(cb, 0x85);          // jnz .slow
+    x86_emit_mov_r64_r64(cb, X86_RDX, X86_R8);                       // rdx = hash
+    x86_emit_and_r32(cb, X86_RDX, X86_RSI);                          // bucket = hash & (cap-1)
+    x86_emit_load_r64_base(cb, X86_R9, X86_RAX, APEX_TBL_ENTRIES);   // r9 = entries
+    x86_emit_test_r64(cb, X86_R9, X86_R9);                           // entries non-null?
+    size_t jz_slow_nohash = emit_jcc32_placeholder(cb, 0x84);        // jz .slow
+    x86_emit_load_r64_idx8(cb, X86_R10, X86_R9, X86_RDX);            // r10 = entries[bucket]
+    x86_emit_test_r64(cb, X86_R10, X86_R10);                         // bucket non-empty?
+    size_t jz_slow_empty = emit_jcc32_placeholder(cb, 0x84);         // jz .slow
+
+    size_t walk_off = cb->len;                                       // .walk label
+    x86_emit_load_r32_base(cb, X86_RDX, X86_R10, APEX_TE_HASH);      // edx = entry->hash
+    x86_emit_cmp_r32(cb, X86_RDX, X86_R8);                           // hash match?
+    size_t jne_next = emit_jcc32_placeholder(cb, 0x85);               // jne .next
+    x86_emit_load_r64_base(cb, X86_RSI, X86_R10, APEX_TE_KEY);       // rsi = entry->key
+    x86_emit_clear_high16_rsi(cb);                                   // strip tag
+    x86_emit_cmp_r64(cb, X86_RSI, X86_R11);                          // pointer match?
+    size_t je_hit = emit_jcc32_placeholder(cb, 0x84);                // je .hit
+
+    patch_rel32(cb, jne_next, cb->len);                              // .next:
+    x86_emit_load_r64_base(cb, X86_R10, X86_R10, APEX_TE_NEXT);      // r10 = entry->next
+    x86_emit_test_r64(cb, X86_R10, X86_R10);                         // next non-null?
+    emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                            // jnz .walk
+    { int32_t rel = (int32_t)walk_off - (int32_t)(cb->len + 4);
+      emit_i32(cb, rel); }
+
+    size_t slow_off = cb->len;                                       // .slow: full helper
+    patch_rel32(cb, jz_slow_hash,   slow_off);
+    patch_rel32(cb, jnz_slow_cap,   slow_off);
+    patch_rel32(cb, jz_slow_nohash, slow_off);
+    patch_rel32(cb, jz_slow_empty,  slow_off);
+#if defined(_WIN32) || defined(_WIN64)
+    x86_emit_lea_r64_base(cb, X86_RCX, X86_RBP, x86_slot_disp(d));    // win64: rcx = &frame[d]
+    x86_emit_load_r64_rbp(cb, X86_RDX, x86_slot_disp(a));            // win64: rdx = table
+    x86_emit_movabs_r64(cb, X86_R8, (uint64_t)(uintptr_t)key);       // win64: r8 = key
+#else
+    x86_emit_lea_r64_base(cb, X86_RDI, X86_RBP, x86_slot_disp(d));    // sysv: rdi = &frame[d]
+    x86_emit_load_r64_rbp(cb, X86_RSI, x86_slot_disp(a));            // sysv: rsi = table
+    x86_emit_movabs_r64(cb, X86_RDX, (uint64_t)(uintptr_t)key);      // sysv: rdx = key
+#endif
+    x86_pool_call_fn(cb, st->ctx,
+                     (uint64_t)(uintptr_t)&jit_op_table_get_const);  // call [rip+pool]
+    size_t jmp_done_from_slow = emit_jmp32_placeholder(cb);          // jmp .done
+
+    // .store: rax = the new value on entry
+    size_t not_table_off = cb->len;                                  // .not_table: none
+    patch_rel32(cb, jne_not_table, not_table_off);
+    x86_emit_movabs_rax(cb, X86_NONE_BITS);                          // rax = none result
+    emit_u8(cb, 0xE9);                                               // jmp .store_rax
+    size_t jmp_store_from_none = cb->len;
+    emit_i32(cb, 0);
+
+    size_t hit_off = cb->len;                                         // .hit:
+    patch_rel32(cb, je_hit, hit_off);
+    x86_emit_load_r64_base(cb, X86_RAX, X86_R10, APEX_TE_VALUE);     // rax = entry->value
+    emit_u8(cb, 0xE9);                                               // jmp .store_rax
+    size_t jmp_store_from_hit = cb->len;
+    emit_i32(cb, 0);
+
+    size_t store_off = cb->len;                                      // .store_rax:
+    { int32_t rel = (int32_t)store_off - (int32_t)(jmp_store_from_none + 4);
+      memcpy(cb->buf + jmp_store_from_none, &rel, 4); }
+    { int32_t rel = (int32_t)store_off - (int32_t)(jmp_store_from_hit + 4);
+      memcpy(cb->buf + jmp_store_from_hit, &rel, 4); }
+    x86_emit_load_r64_rbp(cb, X86_RSI, x86_slot_disp(d));            // rsi = old dest value
+    x86_emit_store_r64_rbp(cb, X86_RSI, x86_slot_disp(st->pair_slot));  // scratch = old
+    x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(d));           // frame[d] = new (early)
+    int m = x86_func_mask_reg(st);                                   // rbx live across calls
+#if defined(_WIN32) || defined(_WIN64)
+    x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(d));            // win64: rcx = new value
+#else
+    x86_emit_load_r64_rbp(cb, X86_RDI, x86_slot_disp(d));            // sysv: rdi = new value
+#endif
+    x86_emit_mov_r64_r64(cb, X86_RDX, X86_RDI);                      // rdx = copy for the
+    x86_emit_and_r64(cb, X86_RDX, m);                                 // destructive test
+    x86_emit_cmp_r64(cb, X86_RDX, m);                                 // (new & qnan) == qnan?
+    emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                            // jne .no_inc (untagged)
+    size_t jne_no_inc = cb->len;
+    emit_i32(cb, 0);
+    x86_pool_call_fn(cb, st->ctx,
+                     (uint64_t)(uintptr_t)&jit_incref_value);        // slot owns the hit ref
+    int32_t no_inc_rel = (int32_t)cb->len - (int32_t)(jne_no_inc + 4);
+    memcpy(cb->buf + jne_no_inc, &no_inc_rel, 4);                    // patch skip jump
+    size_t no_inc_off = cb->len;                                     // .no_inc:
+
+#if defined(_WIN32) || defined(_WIN64)
+    x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(st->pair_slot)); // win64: rcx = old
+#else
+    x86_emit_load_r64_rbp(cb, X86_RDI, x86_slot_disp(st->pair_slot)); // sysv: rdi = old
+#endif
+    x86_emit_mov_r64_r64(cb, X86_RDX, X86_RDI);                      // rdx = copy for the
+    x86_emit_and_r64(cb, X86_RDX, m);                                 // destructive test
+    x86_emit_cmp_r64(cb, X86_RDX, m);                                 // (old & qnan) == qnan?
+    emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                            // jne .done (untagged)
+    size_t jne_done = cb->len;
+    emit_i32(cb, 0);
+    x86_pool_call_fn(cb, st->ctx,
+                     (uint64_t)(uintptr_t)&value_decref);            // release old heap ref
+    int32_t done_rel = (int32_t)cb->len - (int32_t)(jne_done + 4);
+    memcpy(cb->buf + jne_done, &done_rel, 4);                        // patch done jump
+
+    size_t done_off = cb->len;                                       // .done:
+    (void)no_inc_off;
+    patch_rel32(cb, jmp_done_from_slow, done_off);
+    x86_cache_clear(cache);                                          // calls clobbered all xmm
+    st->did_flush = true;                                            // emit loop must not flush
+    return true;                                                     // inline lowering emitted
+}
+
+// basic tier: OP_TABLE_SET_CONST lowered inline; false = emit the legacy helper
+bool x86_func_emit_table_set_const_inline(X86FuncEmitState* st) {
+    CodeBuf* cb = st->cb;                                            // destination code buffer
+    XmmCache* cache = st->cache;                                     // live register cache
+    if (st->mask_reg < 0) return false;                              // qnan mask not hoisted:
+    if (cb->len + 1024 > cb->cap)                                    // rare tier shape, stay
+        JIT_FATAL("code buffer too small for SET_CONST (func=%d pc=%d)",  // with the helper
+                  st->func_idx, st->pc);
+
+    int d = st->d;                                                   // table slot
+    int b = st->b;                                                   // value slot
+    StringObject* key = (StringObject*)st->chunk->constants[st->a].cached_str;
+    if (st->pair_slot < 0) return false;                             // scratch staging slot
+
+    x86_cache_flush(cache, cb);                                      // helper paths read memory
+
+    int xt = (d >= 0 && d < JIT_MAX_SLOTS) ? cache->slot_reg[d] : -1;
+    if (xt >= 0) x86_emit_movq_rax_xmm(cb, xt);                      // rax = cached table bits
+    else         x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(d));
+
+    x86_emit_movabs_r64(cb, X86_R11, X86_TAG_MASK);                  // r11 = full tag mask
+    x86_emit_mov_r64_r64(cb, X86_RDX, X86_RAX);                      // rdx = raw value
+    x86_emit_and_r64(cb, X86_RDX, X86_R11);                          // rdx &= mask
+    x86_emit_movabs_r64(cb, X86_R11, X86_TABLE_BITS);                // r11 = table tag bits
+    x86_emit_cmp_r64(cb, X86_RDX, X86_R11);                          // is it a table?
+    size_t jne_not_table = emit_jcc32_placeholder(cb, 0x85);         // jne .not_table
+
+    x86_emit_clear_high16_rax(cb);                                   // rax = Table*
+    x86_emit_movabs_r64(cb, X86_R11, (uint64_t)(uintptr_t)key);      // r11 = interned key
+    x86_emit_movzx_r32_m8(cb, X86_RDX, X86_R11, APEX_SO_HASH_COMPUTED);
+    x86_emit_test_r32(cb, X86_RDX, X86_RDX);                         // hash already computed?
+    size_t jz_slow_hash = emit_jcc32_placeholder(cb, 0x84);          // jz .slow
+    x86_emit_load_r32_base(cb, X86_R8, X86_R11, APEX_SO_HASH);       // r8d = key->hash
+    x86_emit_load_r32_base(cb, X86_RDX, X86_RAX, APEX_TBL_CAPACITY); // edx = capacity
+    emit_u8(cb, 0x8D); emit_u8(cb, 0x72); emit_u8(cb, 0xFF);         // lea esi, [rdx-1]
+    x86_emit_test_r32(cb, X86_RSI, X86_RDX);                         // capacity power-of-two?
+    size_t jnz_slow_cap = emit_jcc32_placeholder(cb, 0x85);          // jnz .slow
+    x86_emit_mov_r64_r64(cb, X86_RDX, X86_R8);                       // rdx = hash
+    x86_emit_and_r32(cb, X86_RDX, X86_RSI);                          // bucket = hash & (cap-1)
+    x86_emit_load_r64_base(cb, X86_R9, X86_RAX, APEX_TBL_ENTRIES);   // r9 = entries
+    x86_emit_test_r64(cb, X86_R9, X86_R9);                           // entries non-null?
+    size_t jz_slow_nohash = emit_jcc32_placeholder(cb, 0x84);        // jz .slow
+    x86_emit_load_r64_idx8(cb, X86_R10, X86_R9, X86_RDX);            // r10 = entries[bucket]
+    x86_emit_test_r64(cb, X86_R10, X86_R10);                         // bucket non-empty?
+    size_t jz_slow_empty = emit_jcc32_placeholder(cb, 0x84);         // jz .slow
+
+    size_t walk_off = cb->len;                                       // .walk label
+    x86_emit_load_r32_base(cb, X86_RDX, X86_R10, APEX_TE_HASH);      // edx = entry->hash
+    x86_emit_cmp_r32(cb, X86_RDX, X86_R8);                           // hash match?
+    size_t jne_next = emit_jcc32_placeholder(cb, 0x85);               // jne .next
+    x86_emit_load_r64_base(cb, X86_RSI, X86_R10, APEX_TE_KEY);       // rsi = entry->key
+    x86_emit_clear_high16_rsi(cb);                                   // strip tag
+    x86_emit_cmp_r64(cb, X86_RSI, X86_R11);                          // pointer match?
+    size_t je_hit = emit_jcc32_placeholder(cb, 0x84);                // je .hit
+
+    patch_rel32(cb, jne_next, cb->len);                              // .next:
+    x86_emit_load_r64_base(cb, X86_R10, X86_R10, APEX_TE_NEXT);      // r10 = entry->next
+    x86_emit_test_r64(cb, X86_R10, X86_R10);                         // next non-null?
+    emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                            // jnz .walk
+    { int32_t rel = (int32_t)walk_off - (int32_t)(cb->len + 4);
+      emit_i32(cb, rel); }
+
+    size_t slow_off = cb->len;                                       // .slow: insert path
+    patch_rel32(cb, jz_slow_hash,   slow_off);
+    patch_rel32(cb, jnz_slow_cap,   slow_off);
+    patch_rel32(cb, jz_slow_nohash, slow_off);
+    patch_rel32(cb, jz_slow_empty,  slow_off);
+#if defined(_WIN32) || defined(_WIN64)
+    if (st->vm_slot >= 0)
+        x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(st->vm_slot));
+    else
+        x86_pool_load_vm(cb, st->ctx, X86_RCX);                      // win64: rcx = vm
+    x86_emit_load_r64_rbp(cb, X86_RDX, x86_slot_disp(d));            // win64: rdx = table
+    x86_emit_movabs_r64(cb, X86_R8, (uint64_t)(uintptr_t)key);       // win64: r8 = key
+    x86_emit_load_r64_rbp(cb, X86_R9, x86_slot_disp(b));            // win64: r9 = value
+#else
+    if (st->vm_slot >= 0)
+        x86_emit_load_r64_rbp(cb, X86_RDI, x86_slot_disp(st->vm_slot));
+    else
+        x86_pool_load_vm(cb, st->ctx, X86_RDI);                      // sysv: rdi = vm
+    x86_emit_load_r64_rbp(cb, X86_RSI, x86_slot_disp(d));            // sysv: rsi = table
+    x86_emit_movabs_r64(cb, X86_RDX, (uint64_t)(uintptr_t)key);      // sysv: rdx = key
+    x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(b));            // sysv: rcx = value
+#endif
+    x86_pool_call_fn(cb, st->ctx,
+                     (uint64_t)(uintptr_t)&jit_op_table_set_const);  // full insert-or-update
+    size_t jmp_done_from_slow = emit_jmp32_placeholder(cb);          // jmp .done
+
+    size_t not_table_off = cb->len;                                  // .not_table: skip
+    patch_rel32(cb, jne_not_table, not_table_off);
+    size_t jmp_done_from_none = emit_jmp32_placeholder(cb);          // defensive: no store
+
+    size_t hit_off = cb->len;                                        // .hit: update in place
+    patch_rel32(cb, je_hit, hit_off);
+    // the incref/decref calls below clobber every volatile register
+    x86_emit_load_r64_base(cb, X86_RAX, X86_R10, APEX_TE_VALUE);    // rax = old entry value
+    x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(st->pair_slot));  // scratch = old
+    x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(b));            // rax = new (frame[b])
+    x86_emit_store_r64_base(cb, X86_R10, X86_RAX, APEX_TE_VALUE);   // entry->value = new
+    int m = x86_func_mask_reg(st);                                   // rbx lives across calls
+#if defined(_WIN32) || defined(_WIN64)
+    x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(b));            // win64: rcx = new value
+#else
+    x86_emit_load_r64_rbp(cb, X86_RDI, x86_slot_disp(b));            // sysv: rdi = new value
+#endif
+    x86_emit_mov_r64_r64(cb, X86_RDX, X86_RDI);                      // rdx = copy for the
+    x86_emit_and_r64(cb, X86_RDX, m);                                 // destructive test
+    x86_emit_cmp_r64(cb, X86_RDX, m);                                 // (new & qnan) == qnan?
+    emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                            // jne .no_inc (untagged)
+    size_t jne_no_inc = cb->len;
+    emit_i32(cb, 0);
+    x86_pool_call_fn(cb, st->ctx,
+                     (uint64_t)(uintptr_t)&jit_incref_value);        // entry takes a reference
+    int32_t no_inc_rel = (int32_t)cb->len - (int32_t)(jne_no_inc + 4);
+    memcpy(cb->buf + jne_no_inc, &no_inc_rel, 4);                    // patch skip jump
+    size_t no_inc_off = cb->len;                                     // .no_inc:
+
+#if defined(_WIN32) || defined(_WIN64)
+    x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(st->pair_slot)); // win64: rcx = old
+#else
+    x86_emit_load_r64_rbp(cb, X86_RDI, x86_slot_disp(st->pair_slot)); // sysv: rdi = old
+#endif
+    x86_emit_mov_r64_r64(cb, X86_RDX, X86_RDI);                      // rdx = copy for the
+    x86_emit_and_r64(cb, X86_RDX, m);                                 // destructive test
+    x86_emit_cmp_r64(cb, X86_RDX, m);                                 // (old & qnan) == qnan?
+    emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                            // jne .done (untagged)
+    size_t jne_done = cb->len;
+    emit_i32(cb, 0);
+    x86_pool_call_fn(cb, st->ctx,
+                     (uint64_t)(uintptr_t)&value_decref);            // release replaced ref
+    int32_t done_rel = (int32_t)cb->len - (int32_t)(jne_done + 4);
+    memcpy(cb->buf + jne_done, &done_rel, 4);                        // patch done jump
+
+    size_t done_off = cb->len;                                       // .done:
+    (void)no_inc_off;
+    patch_rel32(cb, jmp_done_from_slow, done_off);
+    patch_rel32(cb, jmp_done_from_none, done_off);
+    x86_cache_clear(cache);                                          // calls clobbered all xmm
+    st->did_flush = true;                                            // emit loop must not flush
+    return true;                                                     // inline lowering emitted
+}
+
 // loop body dispatch for the table category
 void x86_loop_emit_table(X86LoopBodyState* st) {
     switch (st->op) {

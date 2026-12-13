@@ -573,9 +573,9 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
         else if (op == OP_NEW_TABLE || op == OP_LOAD_TABLE) has_table_ctor = true;
     }
 
-    if (cb->len + (size_t)range_size * 256 + 512 + 256 + 1024
-        + x86_builtin_site_budget(chunk, start, end) > cb->cap)        // capacity incl. many-arg stub
-        JIT_FATAL("code buffer too small for function %d", func_idx);
+    if (cb->len + (size_t)range_size * 320 + 512 + 256 + 1024
+        + x86_builtin_site_budget(chunk, start, end) > cb->cap)        // capacity incl. many-arg stub;
+        JIT_FATAL("code buffer too small for function %d", func_idx);  // 320/pc covers inline walks
 
     int32_t func_imms[8];                                            // distinct immediates
     int     func_n_imms = 0;                                         // number collected so far
@@ -760,14 +760,29 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
         x86_pool_load_const(cb, ctx, const_regs[i], const_pool[i]);   // live across all calls
 
     if (needs_init) {                                                // unassigned slots read as none
-        // fill the walk-reachable frame slots with NONE using 16-byte stores
+        // fill the walk-reachable frame slots with NONE
         int lo = arity;                                              // first unassigned slot
         int hi = nregs;                                              // one past the last
         if (basic_mode && nonref_masks) {
             int wh = walk_ref_mask ? 63 - __builtin_clzll(walk_ref_mask) : -1;
             if (wh + 1 < hi) hi = wh + 1;                            // above the walk: dead
         }
-        if (lo < hi) {
+        uint64_t sparse_mask = 0;                                    // exact set when sparse
+        bool sparse = false;
+        if (basic_mode && nonref_masks) {                            // init exactly the walk bits:
+            sparse_mask = walk_ref_mask & ~((arity >= 64) ? ~0ULL : ((1ULL << arity) - 1ULL));
+            sparse = sparse_mask && hi - lo >= 2
+                   && (int)__builtin_popcountll(sparse_mask) * 2 < (hi - lo);
+        }
+        if (sparse) {
+            x86_pool_load_const(cb, ctx, X86_RAX, X86_POOL_NONE_BITS);  // rax = none bits
+            uint64_t bits = sparse_mask;
+            while (bits) {                                           // one store per walk bit
+                int s = __builtin_ctzll(bits);
+                bits &= bits - 1;
+                x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(s));  // frame[s] = none
+            }
+        } else if (lo < hi) {
         x86_pool_load_const(cb, ctx, X86_RAX, X86_POOL_NONE_BITS);   // rax = none bits [rip+pool]
         if (hi - lo >= 2) {                                          // pair the leading slots
             x86_emit_movq_xmm_rax(cb, XMM_SCRATCH);                   // xmm15 = none bits

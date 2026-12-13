@@ -131,6 +131,7 @@ JITContext* jit_create(BytecodeChunk* chunk) {
     ctx->basic        = (bool*)calloc(n, sizeof(bool));          // per-fn basic-tier flag
     ctx->strict_pure  = (bool*)calloc(n, sizeof(bool));          // per-fn strict numeric purity
     ctx->has_native   = (bool*)calloc(n, sizeof(bool));          // per-fn: code emitted?
+    ctx->can_suspend  = (bool*)calloc(n, sizeof(bool));           // per-fn: may await transitively
     ctx->range_start  = (int*) calloc(n, sizeof(int));           // per-fn first pc
     ctx->range_end    = (int*) calloc(n, sizeof(int));           // per-fn one past last pc
     ctx->func_table   = (void**)calloc(n, sizeof(void*));        // per-fn runtime entry slot
@@ -138,7 +139,7 @@ JITContext* jit_create(BytecodeChunk* chunk) {
     ctx->return_type  = (JitReturnType*)calloc(n, sizeof(JitReturnType));  // per-fn return kind
 
     if (!ctx->pure || !ctx->basic || !ctx->strict_pure ||        // verify allocations
-        !ctx->has_native ||
+        !ctx->has_native || !ctx->can_suspend ||
         !ctx->range_start || !ctx->range_end || !ctx->func_table ||
         !ctx->many_table || !ctx->return_type) {
         jit_destroy(ctx);                                        // cleanup on failure
@@ -393,6 +394,7 @@ void jit_destroy(JITContext* ctx) {
     free(ctx->basic);                                            // free basic-tier flags
     free(ctx->strict_pure);                                      // free strict-purity flags
     free(ctx->has_native);                                       // free native flags
+    free(ctx->can_suspend);                                      // free await-reachability flags
     free(ctx->range_start);                                      // free range starts
     free(ctx->range_end);                                        // free range ends
     free(ctx->func_table);                                       // free runtime slots
@@ -466,6 +468,12 @@ double jit_call_many(JITContext* ctx, int func_idx, uint64_t* args, int argc) {
 bool jit_strict_pure(JITContext* ctx, int func_idx) {
     if (!ctx || func_idx < 0 || func_idx >= ctx->func_count) return false;  // validate args
     return ctx->strict_pure[func_idx] && ctx->has_native[func_idx];  // emitted and unchecked
+}
+
+// true when the function may suspend transitively
+bool jit_can_suspend(JITContext* ctx, int func_idx) {
+    if (!ctx || func_idx < 0 || func_idx >= ctx->func_count) return true;  // unknown: stay safe
+    return ctx->can_suspend[func_idx];
 }
 
 // re-tags a raw jit return value according to the callee's proven return kind

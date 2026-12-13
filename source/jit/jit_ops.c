@@ -484,6 +484,12 @@ void jit_op_call(VM* vm, Value* dst, int func_idx, int arg_count) {
             return;
         }
     }
+    // interpreted callee that provably never awaits
+    if (vm->jit && func_idx >= 0 && func_idx < vm->chunk->func_count &&
+        !jit_can_suspend(vm->jit, func_idx) &&
+        vm_call_sync(vm, dst, func_idx, arg_count)) {
+        return;                                               // result and refcounts settled
+    }
 #endif
     FutureObject* fut = (FutureObject*)calloc(1, sizeof(FutureObject));
     if (!fut) {                                                    // oom: yield none
