@@ -525,6 +525,16 @@ static void emit_writeback_slot(CodeBuf* cb, const X86_64Abi* abi, JITContext* c
                                      : (uint64_t)(uintptr_t)&jit_store_slot);  // call [rip+pool]
 }
 
+// fills every value slot the prologue did not seed with NONE bits
+static void emit_unseeded_none_fill(CodeBuf* cb, int nregs, uint64_t seeded) {
+    int staged = 0;                                                 // rax loaded yet?
+    for (int s = 0; s < nregs; s++) {                               // every body value slot
+        if (s < 64 && (seeded & (1ULL << s))) continue;            // staged from regs above
+        if (!staged) { x86_emit_movabs_rax(cb, X86_NONE_BITS); staged = 1; }
+        x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(s));     // frame[s] = none
+    }
+}
+
 // emits native code for a numeric loop (with optional table access)
 bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
                                JitLoopInfo* info, int step_sign, bool is_pure,
@@ -909,6 +919,7 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
 
     uint64_t m = info->live_in | (info->live_out & ~info->ref_writes)
                 | info->owned_writes;                               // live-in + survivors + owned
+    uint64_t seeded = m;                                            // slots staged below (kept for the fill)
     while (m) {
         int s = __builtin_ctzll(m);                                  // next slot to seed
         m &= m - 1;
@@ -923,6 +934,7 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
             x86_emit_load_r64_rbp(cb, abi->frame_reg, x86_slot_disp(save_slot));  // restore frame_reg
         }
     }
+    emit_unseeded_none_fill(cb, nregs, seeded);                      // unseeded slots read as none
 
     for (int i = 0; i < info->n_derived_caches; i++) {               // compute derived invariants
         int gpr     = info->derived_gpr[i];
@@ -1127,6 +1139,7 @@ bool x86_64_emit_table_iter_loop(const X86_64Abi* abi, JITContext* ctx,
 
     uint64_t m = info->live_in | (info->live_out & ~info->ref_writes)
                 | info->owned_writes;                               // seed: live-in + survivors + owned
+    uint64_t seeded = m;                                            // staged set for the none fill
     while (m) {
         int s = __builtin_ctzll(m);                                  // next slot to seed
         m &= m - 1;
@@ -1143,6 +1156,9 @@ bool x86_64_emit_table_iter_loop(const X86_64Abi* abi, JITContext* ctx,
             x86_emit_load_r64_rbp(cb, abi->frame_reg, x86_slot_disp(save_slot));  // restore frame_reg
         }
     }
+    emit_unseeded_none_fill(cb, nregs,
+                             seeded & ~((1ULL << table_slot) | (1ULL << var_reg)));
+    // unseeded slots read as none; table/var slots are register-backed above
 
     int loop_top = (int)cb->len;                                     // loop start address
 
@@ -1654,6 +1670,7 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
 
     uint64_t m = info->live_in | (info->live_out & ~info->ref_writes)
                 | info->owned_writes;                               // live-in + survivors + owned
+    uint64_t seeded = m;                                            // staged set for the none fill
     while (m) {
         int s = __builtin_ctzll(m);
         m &= m - 1;
@@ -1668,6 +1685,7 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
             x86_emit_load_r64_rbp(cb, abi->frame_reg, x86_slot_disp(save_slot));  // restore frame_reg
         }
     }
+    emit_unseeded_none_fill(cb, nregs, seeded);                      // unseeded slots read as none
 
     for (int i = 0; i < info->n_derived_caches; i++) {               // compute derived invariants
         int gpr     = info->derived_gpr[i];

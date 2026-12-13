@@ -180,6 +180,83 @@ static void func_emit_incdec(X86FuncEmitState* st) {
     x86_cache_put(cache, xd, st->d);                                 // mark dest dirty
 }
 
+// emits jcc rel8 with a placeholder; returns the offset of the rel8 field
+static inline size_t emit_jcc8(CodeBuf* cb, uint8_t op) {
+    emit_u8(cb, op);                                             // short-jump opcode
+    size_t at = cb->len;                                         // placeholder offset
+    emit_u8(cb, 0);                                              // rel8 placeholder
+    return at;
+}
+
+// patches a jcc rel8 placeholder to the given target offset
+static inline void patch_jcc8(CodeBuf* cb, size_t at, size_t target) {
+    int64_t rel = (int64_t)target - (int64_t)(at + 1);          // rel8 distance
+    if (rel < -128 || rel > 127)
+        JIT_FATAL("nan guard rel8 out of range (rel=%lld)", (long long)rel);
+    cb->buf[at] = (uint8_t)rel;                                 // write rel8
+}
+
+// boxes a real IEEE 754 NaN: xd = TAG_NAN | sign bit
+static void guard_box_real_nan(CodeBuf* cb, JITContext* ctx, int xd) {
+    x86_emit_movq_gpr_xmm(cb, X86_RDX, xd);                      // rdx = raw NaN
+    emit_u8(cb, 0x48); emit_u8(cb, 0xC1); emit_u8(cb, 0xEA);    // shr rdx, 63
+    emit_u8(cb, 0x3F);
+    x86_pool_load_const(cb, ctx, X86_RAX, X86_POOL_NAN_BITS);   // rax = TAG_NAN bits
+    emit_u8(cb, 0x48); emit_u8(cb, 0x09); emit_u8(cb, 0xD0);    // or rax, rdx
+    x86_emit_movq_xmm_rax(cb, xd);                              // xd = boxed NaN
+}
+
+// emits the result guard
+static void emit_nan_guard(X86FuncEmitState* st, int xd, int xa, int xb) {
+    CodeBuf* cb = st->cb;
+    if (st->guard_pend_n >= 256)                                // deferred blocks full:
+        JIT_FATAL("guard block overflow in function %d", st->func_idx);
+    x86_emit_ucomisd_rr(cb, xd, xd);                            // result NaN?
+    emit_u8(cb, 0x0F); emit_u8(cb, 0x8A);                       // jp .cold (hot: not taken)
+    st->guard_pend_at[st->guard_pend_n] = cb->len;              // rel32 placeholder
+    st->guard_pend_xd[st->guard_pend_n] = (int16_t)xd;          // result register
+    st->guard_pend_xa[st->guard_pend_n] = (int16_t)xa;          // operand register
+    st->guard_pend_xb[st->guard_pend_n] = (int16_t)xb;          // right operand
+    st->guard_pend_n++;
+    emit_i32(cb, 0);                                            // rel32 placeholder
+}
+
+// emits every deferred guard cold block
+void x86_func_flush_guard_blocks(X86FuncEmitState* st) {
+    CodeBuf* cb = st->cb;
+    for (int i = 0; i < st->guard_pend_n; i++) {
+        int xd = st->guard_pend_xd[i];                          // result register
+        int xa = st->guard_pend_xa[i];                          // operand register
+        int xb = st->guard_pend_xb[i];                          // right operand
+        size_t at = st->guard_pend_at[i];                       // jp rel32 field
+        size_t done = at + 4;                                   // fall-through target
+        int32_t rel = (int32_t)cb->len - (int32_t)(at + 4);     // .cold:
+        memcpy(cb->buf + at, &rel, 4);                          // patch the branch
+        if (xa >= 0)                                            // operand still live:
+            x86_emit_movq_gpr_xmm(cb, X86_RAX, xa);             // rax = a bits (lazy)
+        if (xb >= 0) {                                          // right operand bits
+            x86_emit_movq_gpr_xmm(cb, X86_RDX, xb);             // rdx = b bits
+            emit_u8(cb, 0x48); emit_u8(cb, 0x09); emit_u8(cb, 0xD0);// or rax, rdx
+        }
+        int m = x86_func_mask_reg(st);                          // rbx or r11 once
+        x86_emit_and_r64(cb, X86_RAX, m);                       // rax &= qnan mask
+        x86_emit_cmp_r64(cb, X86_RAX, m);                       // (a|b) & qnan == qnan?
+        size_t rn_at = emit_jcc8(cb, 0x75);                     // jne .real_nan (short form)
+        x86_pool_load_const(cb, st->ctx, X86_RAX, X86_POOL_NONE_BITS);// none propagates
+        x86_emit_movq_xmm_rax(cb, xd);                          // xd = NONE
+        emit_u8(cb, 0xE9);                                      // jmp .done (backward rel32)
+        int32_t drel = (int32_t)done - (int32_t)(cb->len + 4);  // back to the body
+        emit_i32(cb, drel);
+        size_t real_nan_off = cb->len;                          // .real_nan:
+        patch_jcc8(cb, rn_at, real_nan_off);                    // plain operands
+        guard_box_real_nan(cb, st->ctx, xd);                    // box raw NaN
+        emit_u8(cb, 0xE9);                                      // jmp .done (backward rel32)
+        int32_t drel2 = (int32_t)done - (int32_t)(cb->len + 4); // back to the body
+        emit_i32(cb, drel2);
+    }
+    st->guard_pend_n = 0;                                       // blocks are spent
+}
+
 // base-path emit for arithmetic when !is_pure
 static void func_emit_arith_base(X86FuncEmitState* st) {
     CodeBuf* cb = st->cb;                                            // destination code buffer
@@ -257,64 +334,8 @@ static void func_emit_arith_base(X86FuncEmitState* st) {
     }
 
     // inline path: ADD/SUB/MUL/DIV, *_IMM, NEG/INC/DEC
-#define EMIT_NAN_GUARD_TWO(cb, xd, xb) do {                          \
-        x86_emit_ucomisd_rr(cb, xd, xd);                             /* ucomisd xd, xd */      \
-        emit_u8(cb, 0x0F); emit_u8(cb, 0x8B);                        /* jnp .done */           \
-        size_t _done = cb->len; emit_i32(cb, 0);                                               \
-        x86_emit_movq_gpr_xmm(cb, X86_RDX, xb);                      /* rdx = b bits */         \
-        emit_u8(cb, 0x48); emit_u8(cb, 0x09); emit_u8(cb, 0xD0);     /* or rax, rdx */          \
-        x86_pool_load_const(cb, st->ctx, X86_R11, X86_POOL_QNAN_MASK); /* r11 = tag mask [rip+pool] */ \
-        x86_emit_and_r64(cb, X86_RAX, X86_R11);                      /* rax &= mask */          \
-        x86_emit_cmp_r64(cb, X86_RAX, X86_R11);                      /* all operands plain? */  \
-        emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                        /* jne .real_nan */        \
-        size_t _rn = cb->len; emit_i32(cb, 0);                                                 \
-        x86_pool_load_const(cb, st->ctx, X86_RAX, X86_POOL_NONE_BITS); /* rax = NONE bits [rip+pool] */ \
-        x86_emit_movq_xmm_rax(cb, xd);                               /* xd = NONE */            \
-        emit_u8(cb, 0xE9);                                           /* jmp .done */            \
-        size_t _jmp = cb->len; emit_i32(cb, 0);                                                 \
-        int32_t _rn_rel = (int32_t)cb->len - (int32_t)(_rn + 4);                                \
-        memcpy(cb->buf + _rn, &_rn_rel, 4);                          /* .real_nan: */           \
-        x86_emit_movq_gpr_xmm(cb, X86_RDX, xd);                      /* rdx = raw NaN */        \
-        emit_u8(cb, 0x48); emit_u8(cb, 0xC1); emit_u8(cb, 0xEA);     /* shr rdx, 63 */          \
-        emit_u8(cb, 0x3F);                                                                      \
-        x86_pool_load_const(cb, st->ctx, X86_RAX, X86_POOL_NAN_BITS);  /* rax = TAG_NAN bits [rip+pool] */ \
-        emit_u8(cb, 0x48); emit_u8(cb, 0x09); emit_u8(cb, 0xD0);     /* or rax, rdx */          \
-        x86_emit_movq_xmm_rax(cb, xd);                               /* xd = boxed NaN */       \
-        int32_t _jmp_rel = (int32_t)cb->len - (int32_t)(_jmp + 4);                              \
-        memcpy(cb->buf + _jmp, &_jmp_rel, 4);                                                  \
-        int32_t _done_rel = (int32_t)cb->len - (int32_t)(_done + 4);                            \
-        memcpy(cb->buf + _done, &_done_rel, 4);                       /* .done: */              \
-    } while (0)
-
-#define EMIT_NAN_GUARD_ONE(cb, xd) do {                              \
-        x86_emit_ucomisd_rr(cb, xd, xd);                             /* ucomisd xd, xd */      \
-        emit_u8(cb, 0x0F); emit_u8(cb, 0x8B);                        /* jnp .done */           \
-        size_t _done = cb->len; emit_i32(cb, 0);                                               \
-        x86_pool_load_const(cb, st->ctx, X86_R11, X86_POOL_QNAN_MASK); /* r11 = tag mask [rip+pool] */ \
-        x86_emit_and_r64(cb, X86_RAX, X86_R11);                      /* rax &= mask */          \
-        x86_emit_cmp_r64(cb, X86_RAX, X86_R11);                      /* operand plain? */      \
-        emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                        /* jne .real_nan */        \
-        size_t _rn = cb->len; emit_i32(cb, 0);                                                 \
-        x86_pool_load_const(cb, st->ctx, X86_RAX, X86_POOL_NONE_BITS); /* rax = NONE bits [rip+pool] */ \
-        x86_emit_movq_xmm_rax(cb, xd);                               /* xd = NONE */            \
-        emit_u8(cb, 0xE9);                                           /* jmp .done */            \
-        size_t _jmp = cb->len; emit_i32(cb, 0);                                                 \
-        int32_t _rn_rel = (int32_t)cb->len - (int32_t)(_rn + 4);                                \
-        memcpy(cb->buf + _rn, &_rn_rel, 4);                          /* .real_nan: */           \
-        x86_emit_movq_gpr_xmm(cb, X86_RDX, xd);                      /* rdx = raw NaN */        \
-        emit_u8(cb, 0x48); emit_u8(cb, 0xC1); emit_u8(cb, 0xEA);     /* shr rdx, 63 */          \
-        emit_u8(cb, 0x3F);                                                                      \
-        x86_pool_load_const(cb, st->ctx, X86_RAX, X86_POOL_NAN_BITS);  /* rax = TAG_NAN bits [rip+pool] */ \
-        emit_u8(cb, 0x48); emit_u8(cb, 0x09); emit_u8(cb, 0xD0);     /* or rax, rdx */          \
-        x86_emit_movq_xmm_rax(cb, xd);                               /* xd = boxed NaN */       \
-        int32_t _jmp_rel = (int32_t)cb->len - (int32_t)(_jmp + 4);                              \
-        memcpy(cb->buf + _jmp, &_jmp_rel, 4);                                                  \
-        int32_t _done_rel = (int32_t)cb->len - (int32_t)(_done + 4);                            \
-        memcpy(cb->buf + _done, &_done_rel, 4);                       /* .done: */              \
-    } while (0)
-
-    if (st->op == OP_NEG || st->op == OP_INC || st->op == OP_DEC) {  // one-operand forms
-        int xd = x86_cache_load(cache, cb, read_reg);                // load (or reuse) operand
+    if (st->op == OP_NEG || st->op == OP_INC || st->op == OP_DEC) {
+        int xd = x86_cache_load(cache, cb, read_reg);                // operand's home
         if (xd < 0) JIT_FATAL("cache full: base arith 1op=%d (func=%d pc=%d)",
                               read_reg, st->func_idx, st->pc);
         if (st->d != read_reg && cache->slot_dirty[read_reg] &&
@@ -323,21 +344,29 @@ static void func_emit_arith_base(X86FuncEmitState* st) {
             cache->slot_dirty[read_reg] = false;
         }
         if (st->op == OP_NEG) {
-            x86_emit_movq_rax_xmm(cb, xd);                           // rax = operand bits
+            x86_emit_movq_rax_xmm(cb, xd);                          // rax = operand bits
             x86_emit_sse66_rr(cb, 0x57, XMM_SCRATCH, XMM_SCRATCH);   // xorpd scratch, scratch
             x86_emit_sse_arith_rr(cb, 0x5C, XMM_SCRATCH, xd);       // subsd scratch, xd (0 - a)
-            x86_emit_sse66_rr(cb, 0x28, xd, XMM_SCRATCH);            // xd = -a
+            x86_emit_sse66_rr(cb, 0x28, xd, XMM_SCRATCH);           // xd = -a
         } else {
-            // INC/DEC: the guard's operand test would read a plain 1.0 from rax,
-            // which matches the semantics (a plain operand can never produce
-            // NaN here), so the operand-bits move is simply not needed
-            x86_emit_movabs_rax(cb, 0x3FF0000000000000ULL);          // rax = 1.0 bits
-            x86_emit_movq_xmm_rax(cb, XMM_SCRATCH);                  // scratch = 1.0
-            uint8_t aop = (st->op == OP_INC) ? 0x58 : 0x5C;          // addsd / subsd
-            x86_emit_sse_arith_rr(cb, aop, xd, XMM_SCRATCH);         // xd += / -= 1.0
+            uint8_t aop = (st->op == OP_INC) ? 0x58 : 0x5C;         // addsd / subsd
+            int imm_idx = -1;                                       // pooled 1.0 constant
+            if (!st->is_pure && !st->basic_mode)                    // pure tier only
+                for (int i = 0; i < st->func_n_imms; i++)
+                    if (st->func_imms[i] == 1) { imm_idx = i; break; }
+            if (imm_idx >= 0) {                                     // rip-relative 1.0
+                x86_emit_movq_rax_xmm(cb, xd);                      // rax = operand bits
+                size_t at = x86_emit_sse_arith_rip(cb, aop, xd);    // xd += / -= [rip+pool]
+                x86_func_rip_fixup(st, at, imm_idx);
+            } else {
+                x86_emit_movabs_rax(cb, 0x3FF0000000000000ULL);      // rax = 1.0 bits
+                x86_emit_movq_xmm_rax(cb, XMM_SCRATCH);              // scratch = 1.0
+                x86_emit_movq_rax_xmm(cb, xd);                      // rax = operand bits
+                x86_emit_sse_arith_rr(cb, aop, xd, XMM_SCRATCH);    // xd += / -= 1.0
+            }
         }
-        EMIT_NAN_GUARD_ONE(cb, xd);                                  // NaN -> NONE / TAG_NAN
-        x86_cache_put(cache, xd, st->d);                             // xd now holds the result
+        emit_nan_guard(st, xd, -1, -1);                             // NaN -> NONE / TAG_NAN
+        x86_cache_put(cache, xd, st->d);
         return;
     }
 
@@ -354,34 +383,39 @@ static void func_emit_arith_base(X86FuncEmitState* st) {
                           read_reg, st->func_idx, st->pc, st->op);
 
     if (is_imm) {
-        x86_emit_movq_rax_xmm(cb, xa);                               // rax = original a bits
+        // the immediate is provably a plain number
         int imm_idx = -1;                                            // index into the rip pool
         for (int i = 0; i < st->func_n_imms; i++)
             if (st->func_imms[i] == st->b) { imm_idx = i; break; }
-        int xd = xa;                                                 // compute in place by default
-        if (st->d != st->a) {
-            bool preserve = slot_read_before_write(st->chunk, st->pc + 1, st->end, st->a);
-            if (preserve) {
-                xd = x86_cache_alloc_excl(cache, cb, xa, -1);        // separate dest register
-                if (xd >= 0) {
-                    x86_emit_sse66_rr(cb, 0x28, xd, xa);             // movapd xd, xa
-                } else {
-                    if (cache->slot_dirty[st->a]) {                  // no room: spill a
-                        x86_emit_movsd_store(cb, xa, x86_slot_disp(st->a));
-                        cache->slot_dirty[st->a] = false;
-                    }
-                    xd = xa;
+        // compute into a register distinct from the operand whenever one is free
+        int xd;                                                      // destination register
+        if (st->d == st->a) {                                        // in-place shape:
+            xd = x86_cache_alloc_excl(cache, cb, xa, -1);           // try to keep a alive
+            if (xd >= 0) x86_emit_sse66_rr(cb, 0x28, xd, xa);       // movapd xd, xa
+            else xd = xa;                                            // fallback: destroy a
+        } else {
+            xd = x86_cache_dest_reg(cache, cb, st->d, xa, -1);      // prefer d's own home
+            if (xd >= 0) {
+                x86_emit_sse66_rr(cb, 0x28, xd, xa);                // movapd xd, xa
+            } else {                                                 // no register at all:
+                if (cache->slot_dirty[st->a]) {                      // spill a, reuse xa
+                    x86_emit_movsd_store(cb, xa, x86_slot_disp(st->a));
+                    cache->slot_dirty[st->a] = false;
                 }
+                xd = xa;
             }
         }
         if (imm_idx >= 0) {                                          // pooled: rip-relative op
-            size_t at = x86_emit_sse_arith_rip(cb, arith_op, xd);
+            if (xd == xa) x86_emit_movq_rax_xmm(cb, xa);            // capture before in-place arith
+            size_t at = x86_emit_sse_arith_rip(cb, arith_op, xd);    // xd op= [rip+pool]
             x86_func_rip_fixup(st, at, imm_idx);
         } else {
-            x86_emit_load_double_imm(cb, XMM_SCRATCH, st->b);        // not pooled: build imm
-            x86_emit_sse_arith_rr(cb, arith_op, xd, XMM_SCRATCH);
+            x86_emit_load_double_imm(cb, XMM_SCRATCH, st->b);        // build imm (clobbers rax)
+            if (xd == xa) x86_emit_movq_rax_xmm(cb, xa);            // capture after the clobber
+            x86_emit_sse_arith_rr(cb, arith_op, xd, XMM_SCRATCH);    // xd op= imm
         }
-        EMIT_NAN_GUARD_ONE(cb, xd);                                  // NaN -> NONE / TAG_NAN
+        if (xd == xa) emit_nan_guard(st, xd, -1, -1);                // one-operand bit test
+        else          emit_nan_guard(st, xd, xa, -1);                // lazy operand bits
         x86_cache_put(cache, xd, st->d);
         return;
     }
@@ -390,25 +424,28 @@ static void func_emit_arith_base(X86FuncEmitState* st) {
     int xb = x86_cache_load_excl(cache, cb, st->b, xa, -1);          // load right, avoid xa
     if (xb < 0) JIT_FATAL("cache full: base arith b=%d (func=%d pc=%d)",
                           st->b, st->func_idx, st->pc);
-    x86_emit_movq_rax_xmm(cb, xa);                                   // rax = original a bits
-    int xd = xa;                                                     // compute in place by default
-    if (st->d != st->a) {
-        bool preserve = slot_read_before_write(st->chunk, st->pc + 1, st->end, st->a);
-        if (preserve) {
-            xd = x86_cache_alloc_excl(cache, cb, xa, xb);            // separate dest register
-            if (xd >= 0) {
-                x86_emit_sse66_rr(cb, 0x28, xd, xa);                 // movapd xd, xa
-            } else {
-                if (cache->slot_dirty[st->a]) {                      // no room: spill a
-                    x86_emit_movsd_store(cb, xa, x86_slot_disp(st->a));
-                    cache->slot_dirty[st->a] = false;
-                }
-                xd = xa;
+    // same shape policy as the immediate path
+    int xd;                                                          // destination register
+    if (st->d == st->a) {                                            // in-place shape
+        xd = x86_cache_alloc_excl(cache, cb, xa, xb);               // try to keep a alive
+        if (xd >= 0) x86_emit_sse66_rr(cb, 0x28, xd, xa);           // movapd xd, xa
+        else xd = xa;                                                // fallback: destroy a
+    } else {
+        xd = x86_cache_dest_reg(cache, cb, st->d, xa, xb);          // prefer d's own home
+        if (xd >= 0) {
+            x86_emit_sse66_rr(cb, 0x28, xd, xa);                     // movapd xd, xa
+        } else {                                                     // no register: spill a
+            if (cache->slot_dirty[st->a]) {
+                x86_emit_movsd_store(cb, xa, x86_slot_disp(st->a));
+                cache->slot_dirty[st->a] = false;
             }
+            xd = xa;
         }
     }
+    if (xd == xa) x86_emit_movq_rax_xmm(cb, xa);                     // capture a bits (in-place)
     x86_emit_sse_arith_rr(cb, arith_op, xd, xb);                     // xd = a op b
-    EMIT_NAN_GUARD_TWO(cb, xd, xb);                                  // NaN -> NONE / TAG_NAN
+    if (xd == xa) emit_nan_guard(st, xd, -1, xb);                    // exact bit test
+    else          emit_nan_guard(st, xd, xa, xb);                    // lazy bits + bit test
     x86_cache_put(cache, xd, st->d);                                 // xd now holds the result
 }
 
@@ -777,6 +814,63 @@ static void loop_emit_incdec(X86LoopBodyState* st) {
     if (nan_boxed) loop_nan_guard_after(st, xd, tagged_ops);
 }
 
+// loop-tier guard macros (loop slow-path arith; unchanged semantics)
+#define LOOP_NAN_GUARD_TWO(cb, xd, xb) do {                          \
+        x86_emit_ucomisd_rr(cb, xd, xd);                             /* ucomisd xd, xd */      \
+        emit_u8(cb, 0x0F); emit_u8(cb, 0x8B);                        /* jnp .done */           \
+        size_t _done = cb->len; emit_i32(cb, 0);                                               \
+        x86_emit_movq_gpr_xmm(cb, X86_RDX, xb);                      /* rdx = b bits */         \
+        emit_u8(cb, 0x48); emit_u8(cb, 0x09); emit_u8(cb, 0xD0);     /* or rax, rdx */          \
+        x86_pool_load_const(cb, st->ctx, X86_R11, X86_POOL_QNAN_MASK); /* r11 = tag mask [rip+pool] */ \
+        x86_emit_and_r64(cb, X86_RAX, X86_R11);                      /* rax &= mask */          \
+        x86_emit_cmp_r64(cb, X86_RAX, X86_R11);                      /* all operands plain? */  \
+        emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                        /* jne .real_nan */        \
+        size_t _rn = cb->len; emit_i32(cb, 0);                                                 \
+        x86_pool_load_const(cb, st->ctx, X86_RAX, X86_POOL_NONE_BITS); /* rax = NONE bits [rip+pool] */ \
+        x86_emit_movq_xmm_rax(cb, xd);                               /* xd = NONE */            \
+        emit_u8(cb, 0xE9);                                           /* jmp .done */            \
+        size_t _jmp = cb->len; emit_i32(cb, 0);                                                 \
+        int32_t _rn_rel = (int32_t)cb->len - (int32_t)(_rn + 4);                                \
+        memcpy(cb->buf + _rn, &_rn_rel, 4);                          /* .real_nan: */           \
+        x86_emit_movq_gpr_xmm(cb, X86_RDX, xd);                      /* rdx = raw NaN */        \
+        emit_u8(cb, 0x48); emit_u8(cb, 0xC1); emit_u8(cb, 0xEA);     /* shr rdx, 63 */          \
+        emit_u8(cb, 0x3F);                                                                      \
+        x86_pool_load_const(cb, st->ctx, X86_RAX, X86_POOL_NAN_BITS);  /* rax = TAG_NAN bits [rip+pool] */ \
+        emit_u8(cb, 0x48); emit_u8(cb, 0x09); emit_u8(cb, 0xD0);     /* or rax, rdx */          \
+        x86_emit_movq_xmm_rax(cb, xd);                               /* xd = boxed NaN */       \
+        int32_t _jmp_rel = (int32_t)cb->len - (int32_t)(_jmp + 4);                              \
+        memcpy(cb->buf + _jmp, &_jmp_rel, 4);                                                  \
+        int32_t _done_rel = (int32_t)cb->len - (int32_t)(_done + 4);                            \
+        memcpy(cb->buf + _done, &_done_rel, 4);                       /* .done: */              \
+    } while (0)
+
+#define LOOP_NAN_GUARD_ONE(cb, xd) do {                              \
+        x86_emit_ucomisd_rr(cb, xd, xd);                             /* ucomisd xd, xd */      \
+        emit_u8(cb, 0x0F); emit_u8(cb, 0x8B);                        /* jnp .done */           \
+        size_t _done = cb->len; emit_i32(cb, 0);                                               \
+        x86_pool_load_const(cb, st->ctx, X86_R11, X86_POOL_QNAN_MASK); /* r11 = tag mask [rip+pool] */ \
+        x86_emit_and_r64(cb, X86_RAX, X86_R11);                      /* rax &= mask */          \
+        x86_emit_cmp_r64(cb, X86_RAX, X86_R11);                      /* operand plain? */      \
+        emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                        /* jne .real_nan */        \
+        size_t _rn = cb->len; emit_i32(cb, 0);                                                 \
+        x86_pool_load_const(cb, st->ctx, X86_RAX, X86_POOL_NONE_BITS); /* rax = NONE bits [rip+pool] */ \
+        x86_emit_movq_xmm_rax(cb, xd);                               /* xd = NONE */            \
+        emit_u8(cb, 0xE9);                                           /* jmp .done */            \
+        size_t _jmp = cb->len; emit_i32(cb, 0);                                                 \
+        int32_t _rn_rel = (int32_t)cb->len - (int32_t)(_rn + 4);                                \
+        memcpy(cb->buf + _rn, &_rn_rel, 4);                          /* .real_nan: */           \
+        x86_emit_movq_gpr_xmm(cb, X86_RDX, xd);                      /* rdx = raw NaN */        \
+        emit_u8(cb, 0x48); emit_u8(cb, 0xC1); emit_u8(cb, 0xEA);     /* shr rdx, 63 */          \
+        emit_u8(cb, 0x3F);                                                                      \
+        x86_pool_load_const(cb, st->ctx, X86_RAX, X86_POOL_NAN_BITS);  /* rax = TAG_NAN bits [rip+pool] */ \
+        emit_u8(cb, 0x48); emit_u8(cb, 0x09); emit_u8(cb, 0xD0);     /* or rax, rdx */          \
+        x86_emit_movq_xmm_rax(cb, xd);                               /* xd = boxed NaN */       \
+        int32_t _jmp_rel = (int32_t)cb->len - (int32_t)(_jmp + 4);                              \
+        memcpy(cb->buf + _jmp, &_jmp_rel, 4);                                                  \
+        int32_t _done_rel = (int32_t)cb->len - (int32_t)(_done + 4);                            \
+        memcpy(cb->buf + _done, &_done_rel, 4);                       /* .done: */              \
+    } while (0)
+
 // base-path emit for a loop body arithmetic instruction
 static void loop_emit_arith_base(X86LoopBodyState* st) {
     CodeBuf* cb = st->cb;                                            // destination code buffer
@@ -885,15 +979,15 @@ static void loop_emit_arith_base(X86LoopBodyState* st) {
             x86_emit_load_double_imm(cb, XMM_SCRATCH, imm_val);      // not pooled: build imm
             x86_emit_sse_arith_rr(cb, arith_op, xd, XMM_SCRATCH);
         }
-        EMIT_NAN_GUARD_ONE(cb, xd);                                  // imm is plain: test a only
+        LOOP_NAN_GUARD_ONE(cb, xd);                                  // imm is plain: test a only
     } else {                                                         // two-operand ADD/SUB/MUL/DIV
         int xb = x86_cache_load_excl(cache, cb, st->b, xd, -1);      // load right, avoid xd
         if (xb < 0) JIT_FATAL("cache full: loop base arith b=%d (pc=%d)", st->b, st->pc);
         x86_emit_sse_arith_rr(cb, arith_op, xd, xb);                 // xd = a op b
-        EMIT_NAN_GUARD_TWO(cb, xd, xb);                              // helper's tagging rule
+        LOOP_NAN_GUARD_TWO(cb, xd, xb);                              // helper's tagging rule
     }
     if (is_one_arg || st->op == OP_NEG)
-        EMIT_NAN_GUARD_ONE(cb, xd);                                  // single-operand tagging rule
+        LOOP_NAN_GUARD_ONE(cb, xd);                                  // single-operand tagging rule
 
     x86_cache_put(cache, xd, st->d);                                 // xd now holds the result
     (void)0;                                                       // NaN handled in-emitter now

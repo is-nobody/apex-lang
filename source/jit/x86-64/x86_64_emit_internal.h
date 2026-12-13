@@ -212,10 +212,21 @@ typedef struct X86FuncEmitState {
 
     size_t           rip_fixup_at[256];                              // rip-relative disp32 offsets awaiting patch
     int              rip_fixup_imm[256];                             // which pool immediate each fixup refers to
+    bool             rip_fixup_dbl[256];                             // fixup targets a pooled double constant
     int              rip_fixup_count;                                // pending rip fixups
 
-    int32_t          func_imms[8];                                   // distinct immediates precomputed for this fn
+    int32_t          func_imms[16];                                  // distinct immediates precomputed for this fn
     int              func_n_imms;                                    // number of pooled immediates
+
+    double           func_dbls[16];                                 // distinct double constants (pure tier)
+    int              func_n_dbls;                                   // number of pooled doubles
+
+    // deferred pure-tier guard slow paths
+    size_t           guard_pend_at[256];                            // jp rel32 placeholder offsets
+    int16_t          guard_pend_xd[256];                            // result register per guard
+    int16_t          guard_pend_xa[256];                            // operand register (-1: rax staged)
+    int16_t          guard_pend_xb[256];                            // right operand (-1: none)
+    int              guard_pend_n;                                  // pending guard blocks
 
     size_t           tab_fixup_at[256];                              // inline jump-table slots awaiting patch
     int              tab_fixup_pc[256];                              // bytecode pc each slot must point at
@@ -323,6 +334,20 @@ static inline void x86_func_rip_fixup(X86FuncEmitState* st, size_t at, int imm_i
         JIT_FATAL("rip fixup overflow in function %d", st->func_idx);
     st->rip_fixup_at[st->rip_fixup_count]  = at;                     // record disp32 field offset
     st->rip_fixup_imm[st->rip_fixup_count] = imm_idx;                // remember which pool entry
+    st->rip_fixup_dbl[st->rip_fixup_count] = false;                  // int32-immediate pool slot
+    st->rip_fixup_count++;
+}
+
+// emits the deferred guard cold blocks after the body; patches each jp
+void x86_func_flush_guard_blocks(X86FuncEmitState* st);
+
+// records a rip-relative fixup against a pooled double constant
+static inline void x86_func_dbl_fixup(X86FuncEmitState* st, size_t at, int dbl_idx) {
+    if (st->rip_fixup_count >= 256)                                  // pending rip fixups full?
+        JIT_FATAL("rip fixup overflow in function %d", st->func_idx);
+    st->rip_fixup_at[st->rip_fixup_count]  = at;                     // record disp32 field offset
+    st->rip_fixup_imm[st->rip_fixup_count] = dbl_idx;                 // which double entry
+    st->rip_fixup_dbl[st->rip_fixup_count] = true;                   // double-constant pool slot
     st->rip_fixup_count++;
 }
 

@@ -577,9 +577,11 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
         + x86_builtin_site_budget(chunk, start, end) > cb->cap)        // capacity incl. many-arg stub;
         JIT_FATAL("code buffer too small for function %d", func_idx);  // 320/pc covers inline walks
 
-    int32_t func_imms[8];                                            // distinct immediates
+    int32_t func_imms[16];                                           // distinct immediates
     int     func_n_imms = 0;                                         // number collected so far
     bool    func_imm_ok = true;                                      // all fit in the pool?
+    bool    pure_tier_fn = !ctx->strict_pure[func_idx] && !basic_mode;// pure tier only below
+    int     imm_cap = pure_tier_fn ? 16 : 8;                         // pool rows: pure tier doubles it
     for (int pc = start; pc < end; pc++) {
         Instruction* inst = &chunk->code[pc];                        // current instruction
         int32_t imm;                                                 // immediate operand
@@ -592,16 +594,46 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
             case OP_JUMP_IF_LT_IMM: case OP_JUMP_IF_GT_IMM:
             case OP_JUMP_IF_LTE_IMM: case OP_JUMP_IF_GTE_IMM:
                 imm = inst->operands[2]; break;
+            case OP_INC: case OP_DEC:
+                // pure tier: INC/DEC pool 1.0 so the emit can read it as one
+                // rip-relative memory operand instead of movabs+movq
+                if (!pure_tier_fn) continue;
+                imm = 1; break;
             default: continue;
         }
         bool found = false;                                          // already pooled?
         for (int i = 0; i < func_n_imms; i++)
             if (func_imms[i] == imm) { found = true; break; }
         if (found) continue;
-        if (func_n_imms >= 8) { func_imm_ok = false; break; }        // pool full
+        if (func_n_imms >= imm_cap) { func_imm_ok = false; break; } // pool full
         func_imms[func_n_imms++] = imm;
     }
     if (!func_imm_ok) func_n_imms = 0;                               // give up on pooling
+
+    // pure tier: distinct non-integer double constants (OP_LOAD_NUM) get a pooled rip-relative materialization
+    double  func_dbls[16];                                           // pooled double constants
+    int     func_n_dbls = 0;                                          // distinct doubles so far
+    bool    func_dbl_ok = true;                                       // all fit in the pool?
+    if (pure_tier_fn) {
+        for (int pc = start; pc < end; pc++) {
+            Instruction* inst = &chunk->code[pc];                    // current instruction
+            if (inst->opcode != OP_LOAD_NUM) continue;              // only numeric loads
+            int idx = inst->operands[1];                             // constant pool index
+            if (idx < 0 || idx >= chunk->const_count) continue;     // out of range
+            if (chunk->constants[idx].type != CONST_NUMBER) continue;
+            double v = chunk->constants[idx].number_value;           // constant value
+            uint64_t bits; memcpy(&bits, &v, 8);                    // bit pattern key
+            bool found = false;                                      // already pooled?
+            for (int i = 0; i < func_n_dbls; i++) {
+                uint64_t b2; memcpy(&b2, &func_dbls[i], 8);
+                if (b2 == bits) { found = true; break; }
+            }
+            if (found) continue;
+            if (func_n_dbls >= 16) { func_dbl_ok = false; break; } // pool full
+            func_dbls[func_n_dbls++] = v;
+        }
+    }
+    if (!func_dbl_ok) func_n_dbls = 0;                               // give up on pooling
 
     int slot_pocket_gpr[JIT_MAX_SLOTS];                              // slot -> pocket gpr index, or -1
     int slot_to_pocket[X86_N_GPR_POCKETS];                           // pocket gpr index -> slot, or -1
@@ -726,9 +758,28 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
     int const_regs[4];                                                // hoisted register numbers
     int const_pool[4];                                                // pool slot feeding each reg
     int n_const_regs = 0;                                             // count actually hoisted
+    bool rbx_hoisted = false;                                        // qnan mask hoisted into rbx?
     if (needs_cleanup) {                                             // tag tests exist in this body
-        const_regs[n_const_regs] = X86_RBX;                           // qnan tag mask, always live
-        const_pool[n_const_regs++] = X86_POOL_QNAN_MASK;
+        // pure tier: the tag mask feeds only the eq ladder, the return
+        // incref test and the rare NaN guard slow paths
+        bool hoist_mask = true;                                       // default: keep rbx live
+        if (pure_tier_fn) {
+            int mask_uses = 0;                                       // per-call mask sites
+            for (int pc = start; pc < end; pc++) {
+                Opcode op = chunk->code[pc].opcode;
+                if (op == OP_CMP_EQ || op == OP_CMP_NEQ ||            // eq ladder
+                    op == OP_CMP_EQ_NUM || op == OP_CMP_NEQ_NUM)
+                    mask_uses++;
+                else if (op == OP_RETURN)                              // incref test
+                    mask_uses++;
+            }
+            hoist_mask = mask_uses >= 3;                              // pays for its cost
+        }
+        if (hoist_mask) {
+            const_regs[n_const_regs] = X86_RBX;                       // qnan tag mask, always live
+            const_pool[n_const_regs++] = X86_POOL_QNAN_MASK;
+            rbx_hoisted = true;                                     // mask lives in rbx
+        }
         if (has_concat) {                                            // concat inline pair
             const_regs[n_const_regs] = X86_R12;                       // full tag mask
             const_pool[n_const_regs++] = X86_POOL_TAG_MASK;
@@ -773,14 +824,22 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
             sparse_mask = walk_ref_mask & ~((arity >= 64) ? ~0ULL : ((1ULL << arity) - 1ULL));
             sparse = sparse_mask && hi - lo >= 2
                    && (int)__builtin_popcountll(sparse_mask) * 2 < (hi - lo);
+        } else if (pure_tier_fn && nregs <= 64 && !needs_cleanup) {
+            // pure tier without any cleanup-relevant body
+            for (int s = arity; s < nregs; s++)
+                if (slot_read_before_write(chunk, start, end, s))
+                    sparse_mask |= 1ULL << s;
+            sparse = true;                                          // exact set (may be empty)
         }
         if (sparse) {
-            x86_pool_load_const(cb, ctx, X86_RAX, X86_POOL_NONE_BITS);  // rax = none bits
-            uint64_t bits = sparse_mask;
-            while (bits) {                                           // one store per walk bit
-                int s = __builtin_ctzll(bits);
-                bits &= bits - 1;
-                x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(s));  // frame[s] = none
+            if (sparse_mask != 0) {
+                x86_pool_load_const(cb, ctx, X86_RAX, X86_POOL_NONE_BITS);  // rax = none bits
+                uint64_t bits = sparse_mask;
+                while (bits) {                                           // one store per walk bit
+                    int s = __builtin_ctzll(bits);
+                    bits &= bits - 1;
+                    x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(s));  // frame[s] = none
+                }
             }
         } else if (lo < hi) {
         x86_pool_load_const(cb, ctx, X86_RAX, X86_POOL_NONE_BITS);   // rax = none bits [rip+pool]
@@ -843,14 +902,16 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
     st.needs_flush = needs_flush;  st.use_snap = use_snap;  st.jump_snap = jump_snap;
     st.func_n_imms = func_n_imms;
     memcpy(st.func_imms, func_imms, sizeof(st.func_imms));
-    st.rip_fixup_count = 0;  st.tab_fixup_count = 0;
+    st.func_n_dbls = func_n_dbls;                                   // pooled double constants
+    memcpy(st.func_dbls, func_dbls, sizeof(st.func_dbls));
+    st.rip_fixup_count = 0;  st.tab_fixup_count = 0;  st.guard_pend_n = 0;
     st.cache = cache;
     st.slot_pocket_gpr = slot_pocket_gpr;  st.slot_to_pocket = slot_to_pocket;
     st.n_pockets = n_pockets;
     st.pocket_slot_base = pocket_slot_base;  st.base_frame = base_frame;
     st.func_has_backward_jump = func_has_backward_jump;
     st.nonref_masks = nonref_masks;                                   // per-pc NONREF proofs
-    st.mask_reg = (n_const_regs > 0) ? X86_RBX : -1;                // qnan mask home
+    st.mask_reg = rbx_hoisted ? X86_RBX : -1;                       // qnan mask home
     st.tagmask_reg = (has_concat && needs_cleanup) ? X86_R12 : -1;  // concat tag mask
     st.strtag_reg = (has_concat && needs_cleanup) ? X86_R13 : -1;    // string tag bits
     st.tabletag_reg = (has_table_ctor && needs_cleanup) ? X86_R14 : -1; // table tag bits
@@ -1042,6 +1103,8 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
         emit_return_zero(abi, cb, base_frame);                       // safety fallthrough
     }
 
+    x86_func_flush_guard_blocks(&st);                                // emit deferred guard blocks
+
     size_t pool_off = cb->len;                                       // constant pool starts here
     for (int i = 0; i < func_n_imms; i++) {                          // append double constants
         double dv = (double)func_imms[i];
@@ -1050,9 +1113,18 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
     }
     for (int i = 0; i < st.func_addr_count; i++)                     // append call-site literals
         emit_u64(cb, st.func_addr_literal[i]);                       // &ctx->func_table[idx]
+    for (int i = 0; i < func_n_dbls; i++) {                          // append pooled doubles
+        uint64_t bits; memcpy(&bits, &func_dbls[i], 8);
+        emit_u64(cb, bits);
+    }
     for (int i = 0; i < st.rip_fixup_count; i++) {                   // patch rip-relative disp32s
         size_t patch_at = st.rip_fixup_at[i];
-        size_t imm_at   = pool_off + 8 * (size_t)st.rip_fixup_imm[i];
+        size_t imm_at;                                              // pool row to target
+        if (st.rip_fixup_dbl[i])                                    // pooled double constant:
+            imm_at = pool_off + 8 * (size_t)(func_n_imms
+                        + st.func_addr_count + st.rip_fixup_imm[i]);
+        else                                                        // int32-immediate row
+            imm_at = pool_off + 8 * (size_t)st.rip_fixup_imm[i];
         int32_t rel = (int32_t)imm_at - (int32_t)(patch_at + 4);
         memcpy(cb->buf + patch_at, &rel, 4);
     }

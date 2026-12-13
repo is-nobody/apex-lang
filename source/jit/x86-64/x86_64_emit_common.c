@@ -629,6 +629,7 @@ bool slot_read_before_write(BytecodeChunk* chunk, int pc_after, int end, int s) 
                 reads = (a == s);
                 break;
             case OP_JUMP_IF_FALSE:                               // reads a
+            case OP_JUMP_IF_NONE: case OP_JUMP_IF_NOT_NONE:       // none-bit tests read a
                 reads = (a == s);
                 break;
             case OP_JUMP_MATCH_NUM: case OP_JUMP_MATCH_STR:      // reads subject in a

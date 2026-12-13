@@ -61,6 +61,17 @@ void x86_func_emit_move(X86FuncEmitState* st) {
                                   st->d, st->func_idx, st->pc);
             double v = st->chunk->constants[st->a].number_value;     // fetch constant
             uint64_t bits; memcpy(&bits, &v, 8);                     // reinterpret as u64
+            // pure tier: constants in the trailing double pool load with a single rip-relative movsd
+            if (!st->is_pure && !st->basic_mode) {                   // pure tier only
+                for (int i = 0; i < st->func_n_dbls; i++) {          // pooled?
+                    uint64_t p; memcpy(&p, &st->func_dbls[i], 8);
+                    if (p != bits) continue;
+                    size_t at = x86_emit_movsd_load_rip(cb, x);        // movsd x, [rip+pool]
+                    x86_func_dbl_fixup(st, at, i);                    // patch after pool exists
+                    x86_cache_put(cache, x, st->d);
+                    return;                                         // done: one instruction
+                }
+            }
             x86_emit_movabs_rax(cb, bits);                           // rax = bit pattern
             x86_emit_movq_xmm_rax(cb, x);                            // xmmX = rax
             x86_cache_put(cache, x, st->d);
