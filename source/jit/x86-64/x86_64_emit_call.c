@@ -455,6 +455,9 @@ static void func_emit_return(X86FuncEmitState* st) {
                 if (st->op == OP_RETURN) {                           // any type may be tagged
                     x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(st->ret_slot)); // stage first
                     if (x86_slot_proved_nonref(st, st->d)) break;    // plain value: no incref
+                    if (st->ret_transfer_mask && st->d >= 0 &&
+                        st->d < 64 && (st->ret_transfer_mask >> st->d) & 1ULL)
+                        break;                                       // ref transfers to caller
                     // inline tag test: plain numbers skip the incref call
                     int m = x86_func_mask_reg(st);                  // mask reg: rbx or r11
                     x86_emit_and_r64(cb, X86_RAX, m);                 // rax = v & mask

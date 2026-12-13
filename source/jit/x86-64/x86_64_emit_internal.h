@@ -263,6 +263,7 @@ typedef struct X86FuncEmitState {
     bool             func_has_backward_jump;                         // any jump present (disables dead-store elim)
 
     const uint64_t*  nonref_masks;                                  // per-pc NONREF bitmask, NULL when untracked
+    uint64_t         ret_transfer_mask;                             // returned slot whose ref transfers to the caller
 
     int              pc;                                             // current bytecode pc
     Instruction*     inst;                                           // current instruction

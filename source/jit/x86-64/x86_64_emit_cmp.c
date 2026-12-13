@@ -25,18 +25,17 @@ void x86_func_emit_eq_ladder(X86FuncEmitState* st, int xa, int xb) {
 
     x86_emit_movq_gpr_xmm(cb, X86_RAX, xa);                          // rax = left bits
     x86_emit_movq_gpr_xmm(cb, X86_RDX, xb);                          // rdx = right bits
-    x86_emit_mov_r64_r64(cb, X86_R8, X86_RAX);                       // r8 = left copy
-    x86_emit_mov_r64_r64(cb, X86_R9, X86_RDX);                       // r9 = right copy
 
     x86_emit_cmp_r64(cb, X86_RAX, X86_RDX);                          // bits fully equal?
     size_t p_bits_eq = x86_func_emit_jcc32(cb, 0x84);                // je .equal
-    x86_emit_and_r64(cb, X86_R8, m);                                 // r8 &= qnan mask
-    x86_emit_cmp_r64(cb, X86_R8, m);                                 // left tagged?
+    // rax/rdx are dead past the bit compare
+    x86_emit_and_r64(cb, X86_RAX, m);                                 // rax &= qnan mask
+    x86_emit_cmp_r64(cb, X86_RAX, m);                                 // left tagged?
     size_t p_l_num = x86_func_emit_jcc32(cb, 0x85);                  // jne .num (untagged)
-    x86_emit_and_r64(cb, X86_R9, m);                                 // r9 &= qnan mask
-    x86_emit_cmp_r64(cb, X86_R9, m);                                 // right tagged?
+    x86_emit_and_r64(cb, X86_RDX, m);                                 // rdx &= qnan mask
+    x86_emit_cmp_r64(cb, X86_RDX, m);                                 // right tagged?
     size_t p_r_num = x86_func_emit_jcc32(cb, 0x85);                  // jne .num (untagged)
-    x86_emit_cmp_r64(cb, X86_R8, X86_R9);                            // same tag?
+    x86_emit_cmp_r64(cb, X86_RAX, X86_RDX);                           // same tag?
     size_t p_tag_neq = x86_func_emit_jcc32(cb, 0x85);                // jne .neq
     size_t p_helper = x86_func_emit_jmp32(cb);                       // jmp .helper
 

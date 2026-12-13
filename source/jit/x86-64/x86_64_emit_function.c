@@ -732,6 +732,29 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
         walk_ref_mask &= slot_mask;                                   // walk range
     }
 
+    // slots whose returned reference transfers to the caller
+    uint64_t ret_transfer_mask = 0;                                  // slots transferring to caller
+    if (nonref_masks && needs_cleanup) {
+        int ret_sites = 0;                                           // return sites seen
+        int pass_slot = -1;                                          // the slot they all pass
+        bool ret_uniform = true;                                     // one slot everywhere?
+        for (int pc = start; pc < end; pc++) {
+            Opcode op = chunk->code[pc].opcode;
+            if (op != OP_RETURN && op != OP_RETURN_NUM && op != OP_RETURN_BOOL &&
+                op != OP_RETURN_NUM_IMM && op != OP_RETURN_NONE)
+                continue;                                            // not a return site
+            ret_sites++;
+            if (op != OP_RETURN) { ret_uniform = false; break; }     // only the pass-through form
+            int slot = chunk->code[pc].operands[0];                  // slot passed at this site
+            if (pass_slot < 0) pass_slot = slot;                     // first site fixes it
+            else if (pass_slot != slot) { ret_uniform = false; break; }
+        }
+        if (ret_uniform && ret_sites > 0 && pass_slot >= 0 &&
+            pass_slot < nregs && pass_slot < 64 &&
+            ((exit_ref_mask >> pass_slot) & 1ULL))                   // a release exists to drop
+            ret_transfer_mask |= 1ULL << pass_slot;                  // transfer instead of pair
+    }
+
     XmmCache cache_local;
     XmmCache* cache = &cache_local;
     x86_cache_clear(cache);                                          // start empty
@@ -911,6 +934,7 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
     st.pocket_slot_base = pocket_slot_base;  st.base_frame = base_frame;
     st.func_has_backward_jump = func_has_backward_jump;
     st.nonref_masks = nonref_masks;                                   // per-pc NONREF proofs
+    st.ret_transfer_mask = ret_transfer_mask;                         // returned refs transferring to caller
     st.mask_reg = rbx_hoisted ? X86_RBX : -1;                       // qnan mask home
     st.tagmask_reg = (has_concat && needs_cleanup) ? X86_R12 : -1;  // concat tag mask
     st.strtag_reg = (has_concat && needs_cleanup) ? X86_R13 : -1;    // string tag bits
@@ -993,12 +1017,14 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
             // slots PROVEN tagged at every return site
             for (int s = 0; s < nregs && s < 64; s++) {
                 if (!((exit_must_mask >> s) & 1ULL)) continue;         // not proven tagged
+                if ((ret_transfer_mask >> s) & 1ULL) continue;         // ref moved to the caller
                 x86_emit_load_r64_rbp(cb, X86_RDI, x86_slot_disp(s));  // arg0 = value
                 x86_pool_call_fn(cb, ctx, (uint64_t)(uintptr_t)&value_decref);  // unconditional
             }
             // unknown slots: the runtime tag test still guards the rare call
             for (int s = 0; s < nregs && s < 64; s++) {
                 if (!(((exit_ref_mask & ~exit_must_mask) >> s) & 1ULL)) continue;
+                if ((ret_transfer_mask >> s) & 1ULL) continue;         // ref moved to the caller
                 x86_emit_load_r64_rbp(cb, X86_RDI, x86_slot_disp(s));  // arg0 = value (single load:
                 x86_emit_mov_r64_r64(cb, X86_RAX, X86_RDI);             // rax = copy for the
                 x86_emit_and_r64(cb, X86_RAX, m);                     // destructive and/cmp pair)
