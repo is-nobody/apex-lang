@@ -313,7 +313,8 @@ static void func_emit_call_1(X86FuncEmitState* st) {
         else        x86_emit_movsd_load(cb, 0, x86_slot_disp(st->b));
     }
     x86_cache_clear(cache);                                          // xmm regs clobbered by callee
-    x86_emit_movq_rax_xmm(cb, 0);                                   // rax = raw arg bits
+    if (!st->is_pure)                                                // strict: args are proven plain
+        x86_emit_movq_rax_xmm(cb, 0);                               // rax = raw arg bits
 
     if (call_targets_strict(st, st->a)) {                            // strict callee wants plain doubles
         size_t slow_patch = emit_plain_number_test(st);                      // tagged arg -> checked dispatch
@@ -337,7 +338,8 @@ static void func_emit_call_1(X86FuncEmitState* st) {
             x86_emit_movsd_load(cb, 0, x86_slot_disp(st->b));      // clobbers args, re-stage from memory
             x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(st->b));  // rax = arg bits again
         }
-        emit_arg_incref(st, X86_RAX);                                         // callee owns its arg copy
+        if (!st->is_pure)                                            // strict: arg is proven plain
+            emit_arg_incref(st, X86_RAX);                 // callee owns its arg copy
         emit_call_or_self(st, st->a);   // direct self-call or via table
     }
     x86_cache_put(cache, 0, st->d);                                  // xmm0 = result
@@ -409,10 +411,12 @@ static void func_emit_call_2(X86FuncEmitState* st) {
             x86_emit_movsd_load(cb, 0, x86_slot_disp(st->b));      // clobbers args, re-stage both
             x86_emit_movsd_load(cb, 1, x86_slot_disp(st->b + 1));  // from memory (spilled above)
         }
-        x86_emit_movq_rax_xmm(cb, 0);                                // rax = raw arg0 bits
-        emit_arg_incref(st, X86_RAX);                                         // callee owns its arg0 copy
-        x86_emit_movq_rax_xmm(cb, 1);                                // rax = raw arg1 bits
-        emit_arg_incref(st, X86_RAX);                                         // callee owns its arg1 copy
+        if (!st->is_pure) {                                          // strict: args are proven plain
+            x86_emit_movq_rax_xmm(cb, 0);                            // rax = raw arg0 bits
+            emit_arg_incref(st, X86_RAX);                            // callee owns its arg0 copy
+            x86_emit_movq_rax_xmm(cb, 1);                            // rax = raw arg1 bits
+            emit_arg_incref(st, X86_RAX);                            // callee owns its arg1 copy
+        }
         emit_call_or_self(st, st->a);   // direct self-call or via table
     }
     x86_cache_put(cache, 0, st->d);                                  // xmm0 = result

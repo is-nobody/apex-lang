@@ -182,10 +182,8 @@ static void func_emit_incdec(X86FuncEmitState* st) {
     int xd = x86_cache_load(cache, cb, st->d);                       // load dest
     if (xd < 0) JIT_FATAL("cache full: INC/DEC dst=%d (func=%d pc=%d)",
                           st->d, st->func_idx, st->pc);
-    x86_emit_movabs_rax(cb, 0x3FF0000000000000ULL);                  // rax = 1.0 bits
-    x86_emit_movq_xmm_rax(cb, XMM_SCRATCH);                          // scratch = 1.0
     uint8_t arith_op = (st->op == OP_INC) ? 0x58 : 0x5C;             // addsd / subsd
-    x86_emit_sse_arith_rr(cb, arith_op, xd, XMM_SCRATCH);            // xd op= 1.0
+    x86_pool_arith_one(cb, st->ctx, arith_op, xd);                  // xd += / -= 1.0 [rip+pool]
     x86_cache_put(cache, xd, st->d);                                 // mark dest dirty
 }
 

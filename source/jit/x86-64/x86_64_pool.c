@@ -78,6 +78,7 @@ static uint64_t x86_pool_slot_value(int slot) {
         case X86_POOL_STR_BITS:            return X86_QNAN_MASK | (TAG_STRING << 48);
         case X86_POOL_TABLE_BITS:          return X86_TABLE_BITS;
         case X86_POOL_SIGN_BITS:           return 0x8000000000000000ULL;  // double sign mask
+        case X86_POOL_ONE_BITS:           return 0x3FF0000000000000ULL;  // 1.0 bits
         default:                           return 0;
     }
 }
@@ -186,4 +187,27 @@ void x86_pool_load_vm(CodeBuf* cb, JITContext* ctx, int dst) {
     }
     x86_pool_load_slot(cb, ctx, dst, X86_POOL_VM_ADDR);     // dst = &ctx->vm
     x86_emit_load_r64_base(cb, dst, dst, 0);                // dst = ctx->vm
+}
+
+// emits <op>sd dst, [rip+pool one bits] — the strict-tier INC/DEC unit step
+void x86_pool_arith_one(CodeBuf* cb, JITContext* ctx, uint8_t sse_op, int dst) {
+    if (!x86_pool_reachable(ctx, cb)) {                     // scratch buffer: stage via gpr
+        x86_emit_movabs_rax(cb, 0x3FF0000000000000ULL);      // rax = 1.0 bits
+        x86_emit_movq_xmm_rax(cb, XMM_SCRATCH);              // scratch = 1.0
+        x86_emit_sse_arith_rr(cb, sse_op, dst, XMM_SCRATCH); // dst += / -= scratch
+        return;
+    }
+    // encode <op>sd dst, [rip+disp32] (9 bytes with rex), then patch disp32
+    emit_u8(cb, 0xF2);                                        // scalar-double prefix
+    if (dst >= 8) emit_u8(cb, 0x44);                          // rex.r for xmm8-xmm15
+    emit_u8(cb, 0x0F); emit_u8(cb, sse_op);                   // <op>sd dst, m64
+    emit_u8(cb, 0x05 | ((dst & 7) << 3));                     // modrm: mod=00, rm=101 (rip)
+    size_t at = cb->len;                                       // disp32 field offset
+    emit_i32(cb, 0);                                           // placeholder
+    uint64_t target = ctx->pool_off + (size_t)X86_POOL_ONE_BITS * 8;  // pool qword offset
+    uint64_t next = cb->len;                                   // rip == end of instruction
+    int64_t disp = (int64_t)(ctx->code + target) - (int64_t)(cb->buf + next);
+    if (disp < INT32_MIN || disp > INT32_MAX)
+        JIT_FATAL("pool one arith out of range in x86-64 backend");
+    memcpy(cb->buf + at, &disp, 4);                           // patch disp32
 }
