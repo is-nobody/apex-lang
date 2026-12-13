@@ -1114,11 +1114,12 @@ static void tls12_prf_master(unsigned char master[48],
                              const unsigned char client_random[32],
                              const unsigned char server_random[32]) {
     // seed = "master secret" label + client_random + server_random
-    const unsigned char label[13] = "master secret";            // 13 ascii chars
-    unsigned char seed[13 + 64];                                 // label + randoms
-    memcpy(seed, label, 13);                                     // label first
-    memcpy(seed + 13, client_random, 32);                       // first half
-    memcpy(seed + 13 + 32, server_random, 32);                   // second half
+    static const unsigned char label[] = "master secret";       // trailing NUL is not part of the TLS label
+    enum { LABEL_LEN = sizeof(label) - 1 };
+    unsigned char seed[LABEL_LEN + 64];                           // label + randoms
+    memcpy(seed, label, LABEL_LEN);                               // label first
+    memcpy(seed + LABEL_LEN, client_random, 32);                  // first half
+    memcpy(seed + LABEL_LEN + 32, server_random, 32);             // second half
     // P_hash: A(1) = hmac(secret, seed); P(i) = hmac(secret, A(i) || seed)
     unsigned char a[32];                                        // running A value
     hmac_sha256(pre, 32, seed, sizeof(seed), a);                // A(1)
@@ -1153,10 +1154,11 @@ static void tls12_keys_from_master(unsigned char client_key[16],
     unsigned char block[2*16 + 2*4];                           // 40 bytes needed
     unsigned char a[32], p[32];                                 // expansion state
     size_t done = 0;                                            // bytes produced
-    const unsigned char label[13] = "key expansion";            // 13 ascii chars
-    unsigned char kseed[13 + 64];                               // label + randoms
-    memcpy(kseed, label, 13);                                   // label first
-    memcpy(kseed + 13, seed, 64);                               // server + client
+    static const unsigned char label[] = "key expansion";       // trailing NUL is not part of the TLS label
+    enum { LABEL_LEN = sizeof(label) - 1 };
+    unsigned char kseed[LABEL_LEN + 64];                         // label + randoms
+    memcpy(kseed, label, LABEL_LEN);                             // label first
+    memcpy(kseed + LABEL_LEN, seed, 64);                         // server + client
     // A(1) = hmac(master, label + seed); P(i) = hmac(master, A(i) || kseed)
     hmac_sha256(master, 48, kseed, sizeof(kseed), a);           // A(1)
     unsigned char input[32 + sizeof(kseed)];                     // A(i) || kseed
