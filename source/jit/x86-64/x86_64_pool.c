@@ -77,6 +77,7 @@ static uint64_t x86_pool_slot_value(int slot) {
         case X86_POOL_TAG_MASK:            return X86_TAG_MASK;
         case X86_POOL_STR_BITS:            return X86_QNAN_MASK | (TAG_STRING << 48);
         case X86_POOL_TABLE_BITS:          return X86_TABLE_BITS;
+        case X86_POOL_SIGN_BITS:           return 0x8000000000000000ULL;  // double sign mask
         default:                           return 0;
     }
 }
@@ -148,6 +149,32 @@ void x86_pool_load_const(CodeBuf* cb, JITContext* ctx, int dst, int pool_const) 
         return;
     }
     x86_pool_load_slot(cb, ctx, dst, pool_const);
+}
+
+// emits xorpd dst, [rip+pool sign mask] — the pure-tier sign flip (1 instruction, 10 bytes)
+void x86_pool_xor_sign_mask(CodeBuf* cb, JITContext* ctx, int dst) {
+    if (!x86_pool_reachable(ctx, cb)) {                     // scratch buffer: stage via gpr
+        x86_emit_movabs_r11(cb, 0x8000000000000000ULL);      // r11 = sign mask
+        emit_u8(cb, 0x66);                                   // packed prefix
+        emit_u8(cb, 0x44);                                   // rex.r for XMM_SCRATCH
+        emit_u8(cb, 0x0F); emit_u8(cb, 0x6E);                // movq xmm15, r11
+        emit_u8(cb, 0xC3);                                   // modrm: xmm15, r11
+        x86_emit_sse66_rr(cb, 0x57, dst, XMM_SCRATCH);       // xorpd dst, xmm15
+        return;
+    }
+    // encode first (8 bytes with rex, 9 without measured below), then patch disp32
+    emit_u8(cb, 0x66);                                        // packed-double prefix
+    if (dst >= 8) emit_u8(cb, 0x44);                          // rex.r for xmm8-xmm15
+    emit_u8(cb, 0x0F); emit_u8(cb, 0x57);                     // xorpd dst, m128
+    emit_u8(cb, 0x05 | ((dst & 7) << 3));                     // modrm: mod=00, rm=101 (rip)
+    size_t at = cb->len;                                       // disp32 field offset
+    emit_i32(cb, 0);                                           // placeholder
+    uint64_t target = ctx->pool_off + (size_t)X86_POOL_SIGN_BITS * 8;  // pool qword offset
+    uint64_t next = cb->len;                                   // rip == end of instruction
+    int64_t disp = (int64_t)(ctx->code + target) - (int64_t)(cb->buf + next);
+    if (disp < INT32_MIN || disp > INT32_MAX)
+        JIT_FATAL("pool xor sign out of range in x86-64 backend");
+    memcpy(cb->buf + at, &disp, 4);                            // patch disp32
 }
 
 // emits the two-instruction vm load without a hoisted slot

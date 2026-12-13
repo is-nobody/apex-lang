@@ -97,6 +97,7 @@ enum {
     X86_POOL_TAG_MASK,         // X86_TAG_MASK bits
     X86_POOL_STR_BITS,         // QNAN | TAG_STRING<<48 bits
     X86_POOL_TABLE_BITS,       // X86_TABLE_BITS bits
+    X86_POOL_SIGN_BITS,        // 0x8000000000000000 sign mask (pure-tier NEG flip)
     X86_POOL__COUNT
 };
 
@@ -108,6 +109,8 @@ void x86_pool_call_fn(CodeBuf* cb, JITContext* ctx, uint64_t fn);
 void x86_pool_load_const(CodeBuf* cb, JITContext* ctx, int dst, int pool_const);
 // emits mov dst, [&ctx->vm]; mov dst, [dst] — two-instruction vm load without a hoisted slot
 void x86_pool_load_vm(CodeBuf* cb, JITContext* ctx, int dst);
+// emits xorpd dst, [rip+sign mask] — one-instruction double sign flip (pure-tier NEG)
+void x86_pool_xor_sign_mask(CodeBuf* cb, JITContext* ctx, int dst);
 
 int  align16(int n);                                                 // rounds n up to the next multiple of 16
 bool op_is_terminator(Opcode op);                                    // true if op ends a basic block

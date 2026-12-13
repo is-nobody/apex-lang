@@ -155,15 +155,24 @@ static void func_emit_neg(X86FuncEmitState* st) {
     int xa = x86_cache_load(cache, cb, st->a);                       // load operand
     if (xa < 0) JIT_FATAL("cache full: NEG a=%d (func=%d pc=%d)",
                           st->a, st->func_idx, st->pc);
-    x86_emit_sse66_rr(cb, 0x57, XMM_SCRATCH, XMM_SCRATCH);           // xorpd scratch, scratch
-    x86_emit_sse_arith_rr(cb, 0x5C, XMM_SCRATCH, xa);                // subsd scratch, a
-    if (st->d != st->a && cache->slot_dirty[st->a] &&
-        slot_read_before_write(st->chunk, st->pc + 1, st->end, st->a)) {
-        x86_emit_movsd_store(cb, xa, x86_slot_disp(st->a));          // preserve a's value
-        cache->slot_dirty[st->a] = false;
+    int xd;                                                          // destination register
+    if (st->d == st->a) {
+        xd = xa;                                                     // in-place: flip directly
+    } else {
+        xd = x86_cache_dest_reg(cache, cb, st->d, xa, -1);           // separate dest
+        if (xd < 0) {                                                // no room: spill a
+            if (cache->slot_dirty[st->a]) {
+                x86_emit_movsd_store(cb, xa, x86_slot_disp(st->a));  // preserve a's value
+                cache->slot_dirty[st->a] = false;
+            }
+            xd = xa;                                                 // reuse xa
+        } else if (xd != xa) {
+            x86_emit_sse66_rr(cb, 0x28, xd, xa);                     // movapd xd, xa
+        }
     }
-    x86_emit_sse66_rr(cb, 0x28, xa, XMM_SCRATCH);                    // movapd a, scratch
-    x86_cache_put(cache, xa, st->d);
+    // sign flip via xorpd with the pooled 0x8000.. mask
+    x86_pool_xor_sign_mask(cb, st->ctx, xd);
+    x86_cache_put(cache, xd, st->d);
 }
 
 // emits OP_INC / OP_DEC
@@ -206,9 +215,17 @@ static void guard_box_real_nan(CodeBuf* cb, JITContext* ctx, int xd) {
     x86_emit_movq_xmm_rax(cb, xd);                              // xd = boxed NaN
 }
 
+// true when the guard's dest slot is dead: overwritten before any read, no back jumps
+static bool guard_dest_dead(X86FuncEmitState* st) {
+    if (st->func_has_backward_jump) return false;                    // a back edge may re-read it
+    return !slot_read_before_write(st->chunk, st->pc + 1, st->end, st->d);
+}
+
 // emits the result guard
 static void emit_nan_guard(X86FuncEmitState* st, int xd, int xa, int xb) {
     CodeBuf* cb = st->cb;
+    if (guard_dest_dead(st)) return;                                  // dead dest: skip the
+                                                                      // ucomisd/jp + cold block
     if (st->guard_pend_n >= 256)                                // deferred blocks full:
         JIT_FATAL("guard block overflow in function %d", st->func_idx);
     x86_emit_ucomisd_rr(cb, xd, xd);                            // result NaN?
@@ -406,12 +423,14 @@ static void func_emit_arith_base(X86FuncEmitState* st) {
             }
         }
         if (imm_idx >= 0) {                                          // pooled: rip-relative op
-            if (xd == xa) x86_emit_movq_rax_xmm(cb, xa);            // capture before in-place arith
+            if (xd == xa && !guard_dest_dead(st))                    // capture only when
+                x86_emit_movq_rax_xmm(cb, xa);                       // the guard needs it
             size_t at = x86_emit_sse_arith_rip(cb, arith_op, xd);    // xd op= [rip+pool]
             x86_func_rip_fixup(st, at, imm_idx);
         } else {
             x86_emit_load_double_imm(cb, XMM_SCRATCH, st->b);        // build imm (clobbers rax)
-            if (xd == xa) x86_emit_movq_rax_xmm(cb, xa);            // capture after the clobber
+            if (xd == xa && !guard_dest_dead(st))                    // capture only when
+                x86_emit_movq_rax_xmm(cb, xa);                       // the guard needs it
             x86_emit_sse_arith_rr(cb, arith_op, xd, XMM_SCRATCH);    // xd op= imm
         }
         if (xd == xa) emit_nan_guard(st, xd, -1, -1);                // one-operand bit test
@@ -442,9 +461,10 @@ static void func_emit_arith_base(X86FuncEmitState* st) {
             xd = xa;
         }
     }
-    if (xd == xa) x86_emit_movq_rax_xmm(cb, xa);                     // capture a bits (in-place)
+    if (xd == xa && !guard_dest_dead(st))                           // guard needs a's bits:
+        x86_emit_movq_rax_xmm(cb, xa);                              // capture only when guarded
     x86_emit_sse_arith_rr(cb, arith_op, xd, xb);                     // xd = a op b
-    if (xd == xa) emit_nan_guard(st, xd, -1, xb);                    // exact bit test
+    if (xd == xa) emit_nan_guard(st, xd, -1, xb);                    // exact bit test (no-op when dead)
     else          emit_nan_guard(st, xd, xa, xb);                    // lazy bits + bit test
     x86_cache_put(cache, xd, st->d);                                 // xd now holds the result
 }
@@ -776,27 +796,25 @@ static void loop_emit_neg(X86LoopBodyState* st) {
     bool nan_boxed = ((st->info->escape_slots >> st->d) & 1) != 0;   // result leaves the register world
     bool tagged_ops = nan_boxed && loop_nan_any_tagged(st, st->a, -1);
     if (tagged_ops) loop_nan_capture(st, st->a, -1, xa, -1);
-    x86_emit_sse66_rr(cb, 0x57, XMM_SCRATCH, XMM_SCRATCH);           // scratch = 0
-    x86_emit_sse_arith_rr(cb, 0x5C, XMM_SCRATCH, xa);                // scratch = 0 - a
+    int xd;                                                          // destination register
     if (st->d == st->a) {                                            // dest == source
-        x86_emit_sse66_rr(cb, 0x28, xa, XMM_SCRATCH);                // a = -a
-        x86_cache_put(cache, xa, st->d);
-        if (nan_boxed) loop_nan_guard_after(st, xa, tagged_ops);
+        xd = xa;                                                     // flip in place
     } else {                                                         // dest != source
-        int xd = x86_cache_dest_reg(cache, cb, st->d, xa, -1);
+        xd = x86_cache_dest_reg(cache, cb, st->d, xa, -1);
         if (xd < 0) {                                                // no room: spill a
             if (cache->slot_dirty[st->a]) {
                 x86_emit_movsd_store(cb, xa, x86_slot_disp(st->a));
                 cache->slot_dirty[st->a] = false;
             }
             xd = xa;
+        } else if (xd != xa) {
+            x86_emit_sse66_rr(cb, 0x28, xd, xa);                     // movapd xd, xa
         }
-        x86_emit_sse66_rr(cb, 0x28, xd, XMM_SCRATCH);                // xd = -a
-        x86_cache_put(cache, xd, st->d);
-        if (nan_boxed) loop_nan_guard_after(st, xd, tagged_ops);
-        return;
     }
-    if (nan_boxed) loop_nan_guard_after(st, xa, tagged_ops);
+    // one-instruction sign flip: bit-exact -(x) incl. -0.0 and NaN payloads
+    x86_pool_xor_sign_mask(cb, st->ctx, xd);
+    x86_cache_put(cache, xd, st->d);
+    if (nan_boxed) loop_nan_guard_after(st, xd, tagged_ops);         // NaN -> none / TAG_NAN
 }
 
 // emits OP_INC / OP_DEC for a loop body instruction
