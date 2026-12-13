@@ -5,6 +5,18 @@
 
 #include "x86_64_emit_internal.h"
 
+// basic tier: pooled raw-bits literal load (number/bool/none/string constants)
+static bool func_emit_raw_pool_load(X86FuncEmitState* st, CodeBuf* cb, int x, uint64_t bits) {
+    if (!st->basic_mode) return false;                              // basic tier only
+    for (int i = 0; i < st->func_n_raws; i++)                        // already pooled?
+        if (st->func_raws[i] == bits) {
+            size_t at = x86_emit_movsd_load_rip(cb, x);              // movsd x, [rip+pool]
+            x86_func_raw_fixup(st, at, i);                           // patch once the pool exists
+            return true;
+        }
+    return false;                                                   // pool full: keep movabs
+}
+
 // basic tier: raw copy for OP_MOVE when both the old destination value and the source value are proven non-refcounted
 void x86_func_emit_move_plain(X86FuncEmitState* st) {
     CodeBuf* cb = st->cb;                                            // destination code buffer
@@ -72,6 +84,10 @@ void x86_func_emit_move(X86FuncEmitState* st) {
                     return;                                         // done: one instruction
                 }
             }
+            if (func_emit_raw_pool_load(st, cb, x, bits)) {           // basic tier: pooled qword
+                x86_cache_put(cache, x, st->d);
+                break;
+            }
             x86_emit_movabs_rax(cb, bits);                           // rax = bit pattern
             x86_emit_movq_xmm_rax(cb, x);                            // xmmX = rax
             x86_cache_put(cache, x, st->d);
@@ -82,6 +98,10 @@ void x86_func_emit_move(X86FuncEmitState* st) {
             if (x < 0) JIT_FATAL("cache full: LOAD_BOOL dst=%d (func=%d pc=%d)",
                                   st->d, st->func_idx, st->pc);
             uint64_t bits = X86_BOOL_BITS | (st->a ? 1ULL : 0ULL);   // bit 0 carries the value
+            if (func_emit_raw_pool_load(st, cb, x, bits)) {           // basic tier: pooled qword
+                x86_cache_put(cache, x, st->d);
+                break;
+            }
             x86_emit_movabs_rax(cb, bits);                           // rax = nan-boxed bool
             x86_emit_movq_xmm_rax(cb, x);
             x86_cache_put(cache, x, st->d);
@@ -91,6 +111,10 @@ void x86_func_emit_move(X86FuncEmitState* st) {
             int x = x86_cache_alloc_excl(cache, cb, -1, -1);
             if (x < 0) JIT_FATAL("cache full: LOAD_NONE dst=%d (func=%d pc=%d)",
                                   st->d, st->func_idx, st->pc);
+            if (func_emit_raw_pool_load(st, cb, x, X86_NONE_BITS)) {   // basic tier: pooled qword
+                x86_cache_put(cache, x, st->d);
+                break;
+            }
             x86_emit_movabs_rax(cb, X86_NONE_BITS);                  // rax = NONE bit pattern
             x86_emit_movq_xmm_rax(cb, x);
             x86_cache_put(cache, x, st->d);
@@ -123,6 +147,10 @@ void x86_func_emit_move(X86FuncEmitState* st) {
                 default:
                     JIT_FATAL("LOAD_CONST with unsupported type %d (func=%d pc=%d)",
                               c->type, st->func_idx, st->pc);
+            }
+            if (func_emit_raw_pool_load(st, cb, x, bits)) {           // basic tier: pooled qword
+                x86_cache_put(cache, x, st->d);
+                break;
             }
             x86_emit_movabs_rax(cb, bits);                           // rax = nan-boxed payload
             x86_emit_movq_xmm_rax(cb, x);                            // xmmX = rax

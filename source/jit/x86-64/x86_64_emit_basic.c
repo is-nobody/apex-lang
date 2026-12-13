@@ -94,7 +94,6 @@ static void func_emit_for_next_inline(X86FuncEmitState* st, int var_slot,
     x86_emit_movsd_load_base(cb, X86_RDX, 0, (int32_t)offsetof(ForIter, index));  // xmm0 = c
     x86_emit_movsd_load_base(cb, X86_RDX, 1, (int32_t)offsetof(ForIter, end));    // xmm1 = e
     x86_emit_movsd_load_base(cb, X86_RDX, 2, (int32_t)offsetof(ForIter, step));   // xmm2 = s
-    x86_emit_sse66_rr(cb, 0x57, 3, 3);                             // xorpd xmm3, xmm3 (0.0)
 
     // pending internal rel32 patch sites
     size_t jp_step_nan, ja_pos, jb_neg, jmp_zero;
@@ -102,7 +101,12 @@ static void func_emit_for_next_inline(X86FuncEmitState* st, int var_slot,
     size_t jp_neg_nan, jae_body, jmp_neg_miss;
     size_t jmp_done = 0;                                           // 0: no .done jump emitted
 
-    x86_emit_ucomisd_rr(cb, 2, 3);                                 // compare s against 0.0
+    if (x86_pool_ucomisd_zero(cb, st->ctx, 2)) {                   // ucomisd xmm2, [rip+0.0]
+        // pooled compare: no zeroed scratch register needed
+    } else {
+        x86_emit_sse66_rr(cb, 0x57, 3, 3);                         // xorpd xmm3, xmm3 (0.0)
+        x86_emit_ucomisd_rr(cb, 2, 3);                             // compare s against 0.0
+    }
     emit_u8(cb, 0x0F); emit_u8(cb, 0x8A);                          // jp .exit (NaN step)
     jp_step_nan = cb->len; emit_i32(cb, 0);
     emit_u8(cb, 0x0F); emit_u8(cb, 0x87);                          // ja .pos (s > 0)
@@ -228,9 +232,9 @@ void x86_func_emit_pre_decref(X86FuncEmitState* st) {
         x86_emit_movsd_store(cb, i, x86_slot_disp(s));
     }
 #if defined(_WIN32) || defined(_WIN64)
-    x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(st->d));       // win64: rcx = old value
+    x86_emit_mov_r64_r64(cb, X86_RCX, X86_RAX);                      // win64: rcx = old value
 #else
-    x86_emit_load_r64_rbp(cb, X86_RDI, x86_slot_disp(st->d));       // sysv: rdi = old value
+    x86_emit_mov_r64_r64(cb, X86_RDI, X86_RAX);                      // sysv: rdi = old value
 #endif
     x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&value_decref);  // release old ref
     for (int i = 0; i < XMM_CACHE_REGS; i++) {                      // rebuild every mapping
@@ -518,21 +522,10 @@ static void func_emit_concat_inline(X86FuncEmitState* st) {
                 X86_QNAN_MASK | (TAG_STRING << 48));                 // rcx = string tag bits
             emit_u8(cb, 0x48); emit_u8(cb, 0x09); emit_u8(cb, 0xC8); // or rax, rcx -> boxed string
         }
-        // store_transfer: stage the old value, publish the owned result, then
-        // release the old one (r9 is caller-saved: the call would clobber it)
-        x86_emit_mov_r64_r64(cb, X86_R9, X86_RAX);                    // r9 = boxed result
+        // store_transfer: publish the owned result, then release the old one
         x86_emit_load_r64_rbp(cb, BARG0, x86_slot_disp(st->d));      // arg0 = old dst value
-        x86_emit_mov_r64_r64(cb, X86_RDX, BARG0);                    // rdx = copy for the tag test
-        x86_emit_store_r64_rbp(cb, X86_R9, x86_slot_disp(st->d));    // publish BEFORE branching
-        int m = x86_func_mask_reg(st);                               // mask reg: rbx or r11
-        x86_emit_and_r64(cb, X86_RDX, m);                            // rdx &= mask
-        x86_emit_cmp_r64(cb, X86_RDX, m);                            // old value tagged?
-        emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                        // jne skip (old plain)
-        size_t old_skip = cb->len;
-        emit_i32(cb, 0);
+        x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(st->d));   // publish BEFORE the call
         x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&value_decref);  // release old
-        int32_t rel = (int32_t)cb->len - (int32_t)(old_skip + 4);    // .skip:
-        memcpy(cb->buf + old_skip, &rel, 4);                          // patch skip jump
         emit_u8(cb, 0xE9);                                           // jmp done (skip helper)
         size_t store_jmp = cb->len;
         emit_i32(cb, 0);
@@ -543,7 +536,7 @@ static void func_emit_concat_inline(X86FuncEmitState* st) {
         emit_lea_frame(cb, BARG2, st->b);                             // arg2 = &frame[b]
         emit_call_helper(st, (uint64_t)(uintptr_t)&jit_op_concat);    // full type dispatch
         size_t done_at = cb->len;                                    // .done: past the helper
-        rel = (int32_t)done_at - (int32_t)(store_jmp + 4);           // store path -> done
+        int32_t rel = (int32_t)done_at - (int32_t)(store_jmp + 4);   // store path -> done
         memcpy(cb->buf + store_jmp, &rel, 4);
         rel = (int32_t)done_at - (int32_t)(done + 4);                // accumulator -> done
         memcpy(cb->buf + done, &rel, 4);
@@ -588,10 +581,9 @@ static void func_emit_concat_inline(X86FuncEmitState* st) {
             X86_QNAN_MASK | (TAG_STRING << 48));                     // rcx = string tag bits
         emit_u8(cb, 0x48); emit_u8(cb, 0x09); emit_u8(cb, 0xC8);     // or rax, rcx -> boxed string
     }
-    x86_emit_mov_r64_r64(cb, X86_R9, X86_RAX);                         // r9 = boxed result
     x86_emit_load_r64_rbp(cb, BARG0, x86_slot_disp(st->d));           // arg0 = old dst value
     x86_emit_mov_r64_r64(cb, X86_RDX, BARG0);                          // rdx = copy for the tag test
-    x86_emit_store_r64_rbp(cb, X86_R9, x86_slot_disp(st->d));         // publish BEFORE branching
+    x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(st->d));        // publish BEFORE branching
     int m = x86_func_mask_reg(st);                                   // mask reg: rbx or r11
     x86_emit_and_r64(cb, X86_RDX, m);                                // rdx &= mask
     x86_emit_cmp_r64(cb, X86_RDX, m);                                // old value tagged?
@@ -625,12 +617,13 @@ static void func_emit_concat_inline(X86FuncEmitState* st) {
     st->did_flush = true;                                           // emit loop must not flush
 }
 
-// basic tier: inline tag test used by the iterator-op emitters (r11 loaded fresh)
-static size_t func_emit_is_number_branch(X86FuncEmitState* st, int reg, uint8_t jcc) {
+// basic tier: inline tag test used by the iterator-op emitters
+static size_t func_emit_is_number_branch(X86FuncEmitState* st, int reg, int m,
+                                         uint8_t jcc) {
     CodeBuf* cb = st->cb;
-    int m = x86_func_mask_reg(st);                                  // rbx live, or r11 loaded
-    x86_emit_and_r64(cb, reg, m);                                    // reg &= qnan mask
-    x86_emit_cmp_r64(cb, reg, m);                                    // plain number?
+    x86_emit_mov_r64_r64(cb, X86_RAX, reg);                          // rax = value copy
+    x86_emit_and_r64(cb, X86_RAX, m);                                // rax &= qnan mask
+    x86_emit_cmp_r64(cb, X86_RAX, m);                                // plain number?
     emit_u8(cb, 0x0F); emit_u8(cb, jcc);                             // jcc rel32
     size_t at = cb->len;
     emit_i32(cb, 0);
@@ -667,16 +660,20 @@ static void func_emit_for_init_inline(X86FuncEmitState* st) {
     emit_u8(cb, 24);
     emit_u8(cb, 0x49); emit_u8(cb, 0x01); emit_u8(cb, 0xCA);       // add r10, rcx
 
-    size_t s_not_num = func_emit_is_number_branch(st, X86_R8, 0x85); // jne zero
-    size_t e_not_num = func_emit_is_number_branch(st, X86_R9, 0x85); // jne zero
-    size_t p_not_num = func_emit_is_number_branch(st, X86_RDX, 0x85); // jne zero
+    int m = st->mask_reg;                                            // qnan mask hoisted in rbx?
+    if (m < 0) {                                                     // not hoisted: stage once
+        x86_pool_load_const(cb, st->ctx, X86_R11, X86_POOL_QNAN_MASK);
+        m = X86_R11;                                                 // r11 free: start is in r8
+    }
+    size_t s_not_num = func_emit_is_number_branch(st, X86_R8, m, 0x84); // je zero (tagged start)
+    size_t e_not_num = func_emit_is_number_branch(st, X86_R9, m, 0x84); // je zero (tagged end)
+    size_t p_not_num = func_emit_is_number_branch(st, X86_RDX, m, 0x84); // je zero (tagged step)
 
     x86_emit_movq_xmm_gpr(cb, 0, X86_R8);                            // xmm0 = start
     x86_emit_movsd_store_base(cb, X86_R10, 0, (int32_t)offsetof(ForIter, index));
     x86_emit_movq_xmm_gpr(cb, 0, X86_R9);                           // xmm0 = end
     x86_emit_movsd_store_base(cb, X86_R10, 0, (int32_t)offsetof(ForIter, end));
-    x86_emit_load_r64_rbp(cb, X86_RDX, x86_slot_disp(st->b));       // rdx = step (reload)
-    x86_emit_movq_xmm_gpr(cb, 0, X86_RDX);                          // xmm0 = step
+    x86_emit_movq_xmm_gpr(cb, 0, X86_RDX);                          // xmm0 = step (survived test)
     x86_emit_movsd_store_base(cb, X86_R10, 0, (int32_t)offsetof(ForIter, step));
     emit_u8(cb, 0xE9);                                               // jmp done
     size_t num_done = cb->len;
@@ -956,7 +953,8 @@ static void func_emit_table_get_int_inline(X86FuncEmitState* st) {
 static void func_emit_table_set_int_inline(X86FuncEmitState* st) {
     CodeBuf* cb = st->cb;
     int64_t disp = ((int64_t)st->a - 1) * 8;                         // byte offset of the array slot
-    size_t cold1, cold2, cold3, cold4;                               // rel32 patch sites
+    size_t cold1, cold2, cold3;                                     // rel32 patch sites
+    size_t cold4 = 0;                                               // 0: new value proven plain
 
     x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(st->d));        // rax = table value
     emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xC1);         // mov rcx, rax
@@ -990,10 +988,12 @@ static void func_emit_table_set_int_inline(X86FuncEmitState* st) {
     emit_u8(cb, 0x0F); emit_u8(cb, 0x84);                            // je cold (must decref)
     cold3 = cb->len; emit_i32(cb, 0);
     emit_u8(cb, 0x4D); emit_u8(cb, 0x89); emit_u8(cb, 0xD1);         // mov r9, r10
-    x86_emit_and_r64(cb, X86_R9, m);                                 // r9 &= mask
-    x86_emit_cmp_r64(cb, X86_R9, m);                                 // new value tagged?
-    emit_u8(cb, 0x0F); emit_u8(cb, 0x84);                            // je cold (must incref)
-    cold4 = cb->len; emit_i32(cb, 0);
+    if (!x86_slot_proved_nonref(st, st->b)) {                        // new may be tagged:
+        x86_emit_and_r64(cb, X86_R9, m);                             // r9 &= mask
+        x86_emit_cmp_r64(cb, X86_R9, m);                             // new value tagged?
+        emit_u8(cb, 0x0F); emit_u8(cb, 0x84);                        // je cold (must incref)
+        cold4 = cb->len; emit_i32(cb, 0);
+    }                                                                // proven plain: store now
     x86_emit_store_r64_base(cb, X86_RDX, X86_R10, (int32_t)disp);    // t[idx] = new value
     x86_emit_load_r32_base(cb, X86_R9, X86_RAX,
                            (int32_t)offsetof(Table, array_count));  // r9d = array_count
@@ -1028,8 +1028,10 @@ static void func_emit_table_set_int_inline(X86FuncEmitState* st) {
     memcpy(cb->buf + cold2, &rel, 4);
     rel = (int32_t)cold - (int32_t)(cold3 + 4);
     memcpy(cb->buf + cold3, &rel, 4);
-    rel = (int32_t)cold - (int32_t)(cold4 + 4);
-    memcpy(cb->buf + cold4, &rel, 4);
+    if (cold4) {                                                     // new value maybe tagged
+        rel = (int32_t)cold - (int32_t)(cold4 + 4);
+        memcpy(cb->buf + cold4, &rel, 4);
+    }
     rel = (int32_t)cb->len - (int32_t)(done + 4);                    // and the done jump
     memcpy(cb->buf + done, &rel, 4);
 }
@@ -1128,7 +1130,8 @@ static void func_emit_table_get_dyn_inline(X86FuncEmitState* st, uint64_t fn) {
 // basic tier: inline fast path for OP_TABLE_SET / OP_TABLE_SET_NUM
 static void func_emit_table_set_dyn_inline(X86FuncEmitState* st, uint64_t fn) {
     CodeBuf* cb = st->cb;
-    size_t tagged_k, frac_at, neg_at, big_at, not_table, grow, old_n, new_t, skip_count;
+    size_t tagged_k, frac_at, neg_at, big_at, not_table, grow, old_n, skip_count;
+    size_t new_t = 0;                                               // 0: new value proven plain
     x86_cache_flush(st->cache, cb);                                  // operands read memory
     st->did_flush = true;
 
@@ -1158,11 +1161,13 @@ static void func_emit_table_set_dyn_inline(X86FuncEmitState* st, uint64_t fn) {
     int32_t pon_rel = (int32_t)plain_or_none - (int32_t)(old_tagged + 4);
     memcpy(cb->buf + old_tagged, &pon_rel, 4);                       // patch the jne above
 
-    x86_emit_mov_r64_r64(cb, X86_RCX, X86_R10);                      // rcx = new value
-    x86_emit_and_r64(cb, X86_RCX, m);                                // new &= mask
-    x86_emit_cmp_r64(cb, X86_RCX, m);                                // new tagged?
-    emit_u8(cb, 0x0F); emit_u8(cb, 0x84);                            // je cold (tagged new)
-    new_t = cb->len; emit_i32(cb, 0);
+    if (!x86_slot_proved_nonref(st, st->b)) {                        // new may be tagged:
+        x86_emit_mov_r64_r64(cb, X86_RCX, X86_R10);                  // rcx = new value
+        x86_emit_and_r64(cb, X86_RCX, m);                            // new &= mask
+        x86_emit_cmp_r64(cb, X86_RCX, m);                            // new tagged?
+        emit_u8(cb, 0x0F); emit_u8(cb, 0x84);                        // je cold (tagged new)
+        new_t = cb->len; emit_i32(cb, 0);
+    }                                                                // proven plain: store now
     x86_emit_store_r64_idx8(cb, X86_RDX, X86_R8, X86_R10);          // t[idx] = new value
     x86_emit_load_r32_base(cb, X86_R9, X86_RAX,
                           (int32_t)offsetof(Table, array_count));  // r9d = array_count
@@ -1200,8 +1205,10 @@ static void func_emit_table_set_dyn_inline(X86FuncEmitState* st, uint64_t fn) {
     memcpy(cb->buf + grow, &rel, 4);
     rel = (int32_t)cold - (int32_t)(old_n + 4);
     memcpy(cb->buf + old_n, &rel, 4);
-    rel = (int32_t)cold - (int32_t)(new_t + 4);
-    memcpy(cb->buf + new_t, &rel, 4);
+    if (new_t) {                                                     // new value maybe tagged
+        rel = (int32_t)cold - (int32_t)(new_t + 4);
+        memcpy(cb->buf + new_t, &rel, 4);
+    }
     rel = (int32_t)cb->len - (int32_t)(done + 4);                    // and the done jump
     memcpy(cb->buf + done, &rel, 4);
 }
@@ -1209,7 +1216,8 @@ static void func_emit_table_set_dyn_inline(X86FuncEmitState* st, uint64_t fn) {
 // basic tier: inline fast path for OP_TABLE_APPEND
 static void func_emit_table_append_inline(X86FuncEmitState* st) {
     CodeBuf* cb = st->cb;
-    size_t not_table, full, old_n, new_t;
+    size_t not_table, full, old_n;
+    size_t new_t = 0;                                               // 0: new value proven plain
     x86_cache_flush(st->cache, cb);                                  // operands read memory
     st->did_flush = true;
 
@@ -1241,11 +1249,13 @@ static void func_emit_table_append_inline(X86FuncEmitState* st) {
     memcpy(cb->buf + old_tagged, &pon_rel, 4);                      // patch the jne above
 
     x86_emit_load_r64_rbp(cb, X86_R10, x86_slot_disp(st->a));       // r10 = new value
-    x86_emit_mov_r64_r64(cb, X86_RCX, X86_R10);                      // rcx = new value
-    x86_emit_and_r64(cb, X86_RCX, m);                                // new &= mask
-    x86_emit_cmp_r64(cb, X86_RCX, m);                                // new tagged?
-    emit_u8(cb, 0x0F); emit_u8(cb, 0x84);                            // je cold (tagged new)
-    new_t = cb->len; emit_i32(cb, 0);
+    if (!x86_slot_proved_nonref(st, st->a)) {                        // new may be tagged:
+        x86_emit_mov_r64_r64(cb, X86_RCX, X86_R10);                  // rcx = new value
+        x86_emit_and_r64(cb, X86_RCX, m);                            // new &= mask
+        x86_emit_cmp_r64(cb, X86_RCX, m);                            // new tagged?
+        emit_u8(cb, 0x0F); emit_u8(cb, 0x84);                        // je cold (tagged new)
+        new_t = cb->len; emit_i32(cb, 0);
+    }                                                                // proven plain: store now
     x86_emit_store_r64_idx8(cb, X86_RDX, X86_R8, X86_R10);          // t[count] = value
     emit_u8(cb, 0x41); emit_u8(cb, 0xFF); emit_u8(cb, 0xC1);         // inc r9d (count + 1)
     emit_u8(cb, 0x44); emit_u8(cb, 0x89); emit_u8(cb, 0x88);         // mov [rax+disp32], r9d
@@ -1266,8 +1276,10 @@ static void func_emit_table_append_inline(X86FuncEmitState* st) {
     memcpy(cb->buf + full, &rel, 4);
     rel = (int32_t)cold - (int32_t)(old_n + 4);
     memcpy(cb->buf + old_n, &rel, 4);
-    rel = (int32_t)cold - (int32_t)(new_t + 4);
-    memcpy(cb->buf + new_t, &rel, 4);
+    if (new_t) {                                                     // new value maybe tagged
+        rel = (int32_t)cold - (int32_t)(new_t + 4);
+        memcpy(cb->buf + new_t, &rel, 4);
+    }
     rel = (int32_t)cb->len - (int32_t)(done + 4);                    // and the done jump
     memcpy(cb->buf + done, &rel, 4);
 }
@@ -1415,14 +1427,7 @@ void x86_func_emit_basic(X86FuncEmitState* st) {
             break;
         }
         case OP_FOR_INIT: {                                         // push iterator frame
-            x86_cache_flush(st->cache, cb);
-            emit_load_vm(st, BARG0);                      // arg0 = vm
-            x86_emit_load_r64_rbp(cb, BARG1, x86_slot_disp(st->d)); // arg1 = start
-            x86_emit_load_r64_rbp(cb, BARG2, x86_slot_disp(st->a)); // arg2 = end
-            x86_emit_load_r64_rbp(cb, BARG3, x86_slot_disp(st->b)); // arg3 = step
-            emit_call_helper(st, (uint64_t)(uintptr_t)&jit_op_for_init);
-            x86_cache_clear(st->cache);
-            func_emit_running_check(st);                           // overflow stops the vm
+            func_emit_for_init_inline(st);                         // native branch-shaped init
             break;
         }
         case OP_FOR_NEXT: {                                         // advance, exit on end

@@ -635,6 +635,65 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
     }
     if (!func_dbl_ok) func_n_dbls = 0;                               // give up on pooling
 
+    // basic tier: distinct raw-bits literals (LOAD_NUM/LOAD_CONST/LOAD_BOOL/LOAD_NONE)
+    // get a pooled rip-relative movsd instead of a movabs rax + movq xmm pair
+    uint64_t func_raws[16];                                          // pooled raw qwords
+    int      func_n_raws = 0;                                        // distinct raws so far
+    if (basic_mode) {
+        for (int pc = start; pc < end; pc++) {
+            Instruction* inst = &chunk->code[pc];                    // current instruction
+            uint64_t bits;                                           // literal bit pattern
+            switch (inst->opcode) {
+                case OP_LOAD_NUM: {                                  // full double constant
+                    int idx = inst->operands[1];                      // constant pool index
+                    if (idx < 0 || idx >= chunk->const_count) continue;
+                    if (chunk->constants[idx].type != CONST_NUMBER) continue;
+                    double v = chunk->constants[idx].number_value;   // constant value
+                    memcpy(&bits, &v, 8);                             // bit pattern key
+                    break;
+                }
+                case OP_LOAD_BOOL:                                   // boolean literal
+                    bits = X86_BOOL_BITS | (inst->operands[1] ? 1ULL : 0ULL);
+                    break;
+                case OP_LOAD_NONE:                                   // none literal
+                    bits = X86_NONE_BITS;
+                    break;
+                case OP_LOAD_CONST: {                                // scalar constant
+                    int idx = inst->operands[1];                      // constant pool index
+                    if (idx < 0 || idx >= chunk->const_count) continue;
+                    Constant* c = &chunk->constants[idx];            // fetch constant entry
+                    switch (c->type) {
+                        case CONST_NUMBER: {                          // numeric constant
+                            double v = c->number_value;
+                            memcpy(&bits, &v, 8);
+                            break;
+                        }
+                        case CONST_BOOL:                              // bool constant
+                            bits = X86_BOOL_BITS | (c->bool_value ? 1ULL : 0ULL);
+                            break;
+                        case CONST_NONE:                              // none constant
+                            bits = X86_NONE_BITS;
+                            break;
+                        case CONST_STRING:                            // interned string pointer
+                            bits = MAKE_STRING((StringObject*)c->cached_str);
+                            break;
+                        default:
+                            continue;                                 // function refs stay movabs
+                    }
+                    break;
+                }
+                default:
+                    continue;                                         // not a literal load
+            }
+            bool found = false;                                      // already pooled?
+            for (int i = 0; i < func_n_raws; i++)
+                if (func_raws[i] == bits) { found = true; break; }
+            if (found) continue;
+            if (func_n_raws >= 16) break;                            // pool full: rest stay movabs
+            func_raws[func_n_raws++] = bits;
+        }
+    }
+
     int slot_pocket_gpr[JIT_MAX_SLOTS];                              // slot -> pocket gpr index, or -1
     int slot_to_pocket[X86_N_GPR_POCKETS];                           // pocket gpr index -> slot, or -1
     int n_pockets = 0;                                               // number of assigned pockets
@@ -927,6 +986,8 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
     memcpy(st.func_imms, func_imms, sizeof(st.func_imms));
     st.func_n_dbls = func_n_dbls;                                   // pooled double constants
     memcpy(st.func_dbls, func_dbls, sizeof(st.func_dbls));
+    st.func_n_raws = func_n_raws;                                   // pooled raw qwords
+    memcpy(st.func_raws, func_raws, sizeof(st.func_raws));
     st.rip_fixup_count = 0;  st.tab_fixup_count = 0;  st.guard_pend_n = 0;
     st.cache = cache;
     st.slot_pocket_gpr = slot_pocket_gpr;  st.slot_to_pocket = slot_to_pocket;
@@ -1143,12 +1204,17 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
         uint64_t bits; memcpy(&bits, &func_dbls[i], 8);
         emit_u64(cb, bits);
     }
+    for (int i = 0; i < func_n_raws; i++)                            // append pooled raw qwords
+        emit_u64(cb, func_raws[i]);
     for (int i = 0; i < st.rip_fixup_count; i++) {                   // patch rip-relative disp32s
         size_t patch_at = st.rip_fixup_at[i];
         size_t imm_at;                                              // pool row to target
         if (st.rip_fixup_dbl[i])                                    // pooled double constant:
             imm_at = pool_off + 8 * (size_t)(func_n_imms
                         + st.func_addr_count + st.rip_fixup_imm[i]);
+        else if (st.rip_fixup_raw[i])                                // pooled raw qword constant:
+            imm_at = pool_off + 8 * (size_t)(func_n_imms
+                        + st.func_addr_count + func_n_dbls + st.rip_fixup_imm[i]);
         else                                                        // int32-immediate row
             imm_at = pool_off + 8 * (size_t)st.rip_fixup_imm[i];
         int32_t rel = (int32_t)imm_at - (int32_t)(patch_at + 4);

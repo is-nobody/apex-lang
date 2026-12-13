@@ -37,8 +37,11 @@ size_t x86_builtin_site_budget(BytecodeChunk* chunk, int start, int end) {
                 extra += 384;                                        // + mapping spill/reload loops
                 break;
             case OP_CALL_BUILTIN:                                    // fast + fail + wrapper paths
-            case OP_ASYNC_CALL_BUILTIN:
-                extra += 512;                                        // + per-arg tag tests
+            case OP_ASYNC_CALL_BUILTIN:                              // + per-arg pop decrefs
+                extra += 512 + 64 * (size_t)chunk->code[pc].operands[2];
+                break;
+            case OP_FOR_INIT:                                        // inline tag tests + zero path
+                extra += 384;                                        // + transient mask loads
                 break;
             default:
                 break;

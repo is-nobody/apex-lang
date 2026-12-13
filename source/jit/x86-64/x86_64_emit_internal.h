@@ -99,6 +99,7 @@ enum {
     X86_POOL_TABLE_BITS,       // X86_TABLE_BITS bits
     X86_POOL_SIGN_BITS,        // 0x8000000000000000 sign mask (pure-tier NEG flip)
     X86_POOL_ONE_BITS,         // 0x3FF0000000000000 1.0 bits (strict-tier INC/DEC)
+    X86_POOL_ZERO,             // 0.0 bits (for_next step sign test)
     X86_POOL__COUNT
 };
 
@@ -114,6 +115,8 @@ void x86_pool_load_vm(CodeBuf* cb, JITContext* ctx, int dst);
 void x86_pool_xor_sign_mask(CodeBuf* cb, JITContext* ctx, int dst);
 // emits <op>sd dst, [rip+one bits] — one-instruction unit add/sub (strict-tier INC/DEC)
 void x86_pool_arith_one(CodeBuf* cb, JITContext* ctx, uint8_t sse_op, int dst);
+// emits ucomisd xmm_a, [rip+pool zero slot]; true when the pooled form was emitted
+bool x86_pool_ucomisd_zero(CodeBuf* cb, JITContext* ctx, int xmm_a);
 
 int  align16(int n);                                                 // rounds n up to the next multiple of 16
 bool op_is_terminator(Opcode op);                                    // true if op ends a basic block
@@ -219,6 +222,7 @@ typedef struct X86FuncEmitState {
     size_t           rip_fixup_at[256];                              // rip-relative disp32 offsets awaiting patch
     int              rip_fixup_imm[256];                             // which pool immediate each fixup refers to
     bool             rip_fixup_dbl[256];                             // fixup targets a pooled double constant
+    bool             rip_fixup_raw[256];                             // fixup targets a pooled raw qword constant
     int              rip_fixup_count;                                // pending rip fixups
 
     int32_t          func_imms[16];                                  // distinct immediates precomputed for this fn
@@ -226,6 +230,9 @@ typedef struct X86FuncEmitState {
 
     double           func_dbls[16];                                 // distinct double constants (pure tier)
     int              func_n_dbls;                                   // number of pooled doubles
+
+    uint64_t         func_raws[16];                                  // distinct raw-bits constants (basic tier)
+    int              func_n_raws;                                   // number of pooled raw qwords
 
     // deferred pure-tier guard slow paths
     size_t           guard_pend_at[256];                            // jp rel32 placeholder offsets
@@ -342,6 +349,7 @@ static inline void x86_func_rip_fixup(X86FuncEmitState* st, size_t at, int imm_i
     st->rip_fixup_at[st->rip_fixup_count]  = at;                     // record disp32 field offset
     st->rip_fixup_imm[st->rip_fixup_count] = imm_idx;                // remember which pool entry
     st->rip_fixup_dbl[st->rip_fixup_count] = false;                  // int32-immediate pool slot
+    st->rip_fixup_raw[st->rip_fixup_count] = false;                  // not a raw-bits pool slot
     st->rip_fixup_count++;
 }
 
@@ -355,6 +363,18 @@ static inline void x86_func_dbl_fixup(X86FuncEmitState* st, size_t at, int dbl_i
     st->rip_fixup_at[st->rip_fixup_count]  = at;                     // record disp32 field offset
     st->rip_fixup_imm[st->rip_fixup_count] = dbl_idx;                 // which double entry
     st->rip_fixup_dbl[st->rip_fixup_count] = true;                   // double-constant pool slot
+    st->rip_fixup_raw[st->rip_fixup_count] = false;                  // not a raw-bits pool slot
+    st->rip_fixup_count++;
+}
+
+// records a rip-relative fixup against a pooled raw-bits constant
+static inline void x86_func_raw_fixup(X86FuncEmitState* st, size_t at, int raw_idx) {
+    if (st->rip_fixup_count >= 256)                                  // pending rip fixups full?
+        JIT_FATAL("rip fixup overflow in function %d", st->func_idx);
+    st->rip_fixup_at[st->rip_fixup_count]  = at;                     // record disp32 field offset
+    st->rip_fixup_imm[st->rip_fixup_count] = raw_idx;                 // which raw-bits entry
+    st->rip_fixup_dbl[st->rip_fixup_count] = false;                  // not a double pool slot
+    st->rip_fixup_raw[st->rip_fixup_count] = true;                   // raw-bits constant pool slot
     st->rip_fixup_count++;
 }
 

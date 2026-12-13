@@ -79,6 +79,7 @@ static uint64_t x86_pool_slot_value(int slot) {
         case X86_POOL_TABLE_BITS:          return X86_TABLE_BITS;
         case X86_POOL_SIGN_BITS:           return 0x8000000000000000ULL;  // double sign mask
         case X86_POOL_ONE_BITS:           return 0x3FF0000000000000ULL;  // 1.0 bits
+        case X86_POOL_ZERO:                return 0;                 // 0.0 bit pattern
         default:                           return 0;
     }
 }
@@ -210,4 +211,19 @@ void x86_pool_arith_one(CodeBuf* cb, JITContext* ctx, uint8_t sse_op, int dst) {
     if (disp < INT32_MIN || disp > INT32_MAX)
         JIT_FATAL("pool one arith out of range in x86-64 backend");
     memcpy(cb->buf + at, &disp, 4);                           // patch disp32
+}
+
+// emits ucomisd xmm_a, [rip+pool zero slot]; false when the pool is unreachable
+bool x86_pool_ucomisd_zero(CodeBuf* cb, JITContext* ctx, int xmm_a) {
+    if (!x86_pool_reachable(ctx, cb))                     // scratch buffer: caller falls back
+        return false;
+    size_t at = x86_emit_ucomisd_rip(cb, xmm_a);            // ucomisd xmm, [rip+disp32]
+    uint64_t target = ctx->pool_off + (size_t)X86_POOL_ZERO * 8;  // zero slot address
+    uint64_t next = at + 4;                                // rip lands right after disp32
+    int64_t disp = (int64_t)(ctx->code + target) - (int64_t)(cb->buf + next);
+    if (disp < INT32_MIN || disp > INT32_MAX)              // cannot happen on one page
+        JIT_FATAL("pool ucomisd out of range in x86-64 backend");
+    int32_t d = (int32_t)disp;
+    memcpy(cb->buf + at, &d, 4);                           // patch immediately
+    return true;
 }

@@ -586,6 +586,40 @@ static void func_emit_push_arg(X86FuncEmitState* st) {
     patch_jump_here(cb, done_at);                                     // .done: hot state intact
 }
 
+// emits the args_stack pop after a direct builtin call
+static void emit_builtin_pop_decrefs(X86FuncEmitState* st, CodeBuf* cb,
+                                     const int* arg_slot, bool known_args) {
+    JITContext* ctx = st->ctx;                                       // jit context with the pool
+#if defined(_WIN32) || defined(_WIN64)
+    int arg0 = X86_RCX;                                              // win64: value_decref arg
+#else
+    int arg0 = X86_RDI;                                              // sysv: value_decref arg
+#endif
+    for (int i = 0; i < st->b; i++) {                                // release every arg:
+        if (known_args && arg_slot[i] >= 0 && arg_slot[i] < JIT_MAX_SLOTS &&
+            x86_slot_proved_nonref(st, arg_slot[i]))                 // proven plain:
+            continue;                                                // took no reference
+        emit_inline_vm_load(cb, ctx, st->vm_slot, X86_RAX);          // rax = vm (call clobbered)
+        emit_load_r32_base(cb, X86_RCX, X86_RAX,                      // ecx = args_top
+                           (int32_t)offsetof(VM, args_top));
+        emit_mov_r64_sib_disp(cb, X86_RDX, X86_RAX, X86_RCX,          // rdx = arg i
+                              (int32_t)offsetof(VM, args_stack) - 8 * st->b + 8 * i);
+        x86_emit_mov_r64_r64(cb, arg0, X86_RDX);                      // stage for the call
+        int m = x86_func_mask_reg(st);                               // rbx (or r11 reloaded)
+        x86_emit_and_r64(cb, X86_RDX, m);                            // rdx &= mask
+        x86_emit_cmp_r64(cb, X86_RDX, m);                            // tagged?
+        size_t skip_at = emit_jcc32(cb, 0x85);                        // jne .skip (plain)
+        x86_pool_call_fn(cb, ctx, (uint64_t)(uintptr_t)&value_decref);  // release arg
+        patch_jump_here(cb, skip_at);                                 // .skip:
+    }
+    emit_inline_vm_load(cb, ctx, st->vm_slot, X86_RAX);               // rax = vm
+    emit_load_r32_base(cb, X86_RCX, X86_RAX,                         // ecx = args_top
+                       (int32_t)offsetof(VM, args_top));
+    emit_sub_r32_imm8(cb, X86_RCX, (uint8_t)st->b);                  // ecx -= argc
+    emit_store_r32_base(cb, X86_RAX, X86_RCX,                        // [vm+top] = ecx
+                        (int32_t)offsetof(VM, args_top));
+}
+
 // emits OP_CALL_BUILTIN / OP_ASYNC_CALL_BUILTIN for a non-strict-pure function body instruction
 static void func_emit_builtin_call(X86FuncEmitState* st) {
     CodeBuf* cb = st->cb;                                            // destination code buffer
@@ -607,6 +641,19 @@ static void func_emit_builtin_call(X86FuncEmitState* st) {
         goto reload_dest;                                            // shared result tail
     }
 
+    // source slots of the st->b PUSH_ARG instructions that must precede this call
+    int  arg_slot[8];                                                // PUSH_ARG source slots
+    bool known_args = true;                                         // defensive: all must be PUSH_ARG
+    for (int i = 0; i < st->b; i++) {
+        int ppc = st->pc - st->b + i;                                // candidate push pc
+        if (ppc < st->start || ppc >= st->end ||
+            st->chunk->code[ppc].opcode != OP_PUSH_ARG) {
+            known_args = false;                                     // shape mismatch: test all
+            break;
+        }
+        arg_slot[i] = st->chunk->code[ppc].operands[0];              // pushed value's slot
+    }
+
 #if defined(_WIN32) || defined(_WIN64)
     // win64: the fifth argument would land on the stack
     JitBuiltinEntryFn fast_fn = &jit_call_builtin_inplace;
@@ -616,19 +663,7 @@ static void func_emit_builtin_call(X86FuncEmitState* st) {
 #endif
 
     emit_inline_vm_load(cb, ctx, st->vm_slot, X86_RAX);              // rax = vm
-    emit_load_r32_base(cb, X86_RCX, X86_RAX,                         // ecx = args_top
-                       (int32_t)offsetof(VM, args_top));
     int m = x86_func_mask_reg(st);                                 // mask reg: rbx or r11
-
-    // fast path contract: every pushed argument must be a plain number
-    size_t slow_at[8];                                               // one branch per argument
-    for (int i = 0; i < st->b; i++) {                                // test args[0..argc)
-        emit_mov_r64_sib_disp(cb, X86_RDX, X86_RAX, X86_RCX,         // rdx = arg i
-                              (int32_t)offsetof(VM, args_stack) - 8 * st->b + 8 * i);
-        x86_emit_and_r64(cb, X86_RDX, m);                            // rdx &= mask
-        x86_emit_cmp_r64(cb, X86_RDX, m);                            // (v & qnan) == qnan?
-        slow_at[i] = emit_jcc32(cb, 0x84);                          // je .slow (tagged arg)
-    }
 
     // module-direct dispatch must still honour an installed host hook
     size_t hook_at = 0;                                              // hook branch placeholder
@@ -681,29 +716,17 @@ static void func_emit_builtin_call(X86FuncEmitState* st) {
     emit_u8(cb, 0x85); emit_u8(cb, 0xC0);                            // test eax, eax
     size_t fail_at = emit_jcc32(cb, 0x84);                           // jz .fail
 
-    // pop the argument region (plain args took no references, so no decrefs)
-    emit_inline_vm_load(cb, ctx, st->vm_slot, X86_RAX);              // rax = vm (call clobbered)
-    emit_load_r32_base(cb, X86_RCX, X86_RAX,                         // ecx = args_top
-                       (int32_t)offsetof(VM, args_top));
-    emit_sub_r32_imm8(cb, X86_RCX, (uint8_t)st->b);                  // ecx -= argc
-    emit_store_r32_base(cb, X86_RAX, X86_RCX,                        // [vm+top] = ecx
-                        (int32_t)offsetof(VM, args_top));
+    // pop the argument region: tagged args release their pushed references
+    emit_builtin_pop_decrefs(st, cb, arg_slot, known_args);
     size_t done_at = emit_jmp32(cb);                                 // jmp .done
 
     patch_jump_here(cb, fail_at);                                    // .fail starts here
-    emit_inline_vm_load(cb, ctx, st->vm_slot, X86_RAX);              // rax = vm
-    emit_load_r32_base(cb, X86_RCX, X86_RAX,                         // ecx = args_top
-                       (int32_t)offsetof(VM, args_top));
-    emit_sub_r32_imm8(cb, X86_RCX, (uint8_t)st->b);                  // ecx -= argc
-    emit_store_r32_base(cb, X86_RAX, X86_RCX,                        // [vm+top] = ecx
-                        (int32_t)offsetof(VM, args_top));
+    emit_builtin_pop_decrefs(st, cb, arg_slot, known_args);          // release args too
     x86_emit_movabs_rax(cb, X86_NONE_BITS);                          // rax = none bit pattern
     x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(st->d));       // frame[d] = none
     size_t done2_at = emit_jmp32(cb);                                 // jmp .done
 
-    // .slow: the original wrapper helper handles tagged args
-    for (int i = 0; i < st->b; i++)                                  // patch every arg branch
-        patch_jump_here(cb, slow_at[i]);
+    // .slow: the original wrapper helper handles host hooks and async shapes
     if (entry)                                                       // patch the hook branch
         patch_jump_here(cb, hook_at);
     emit_legacy_builtin_helper(st, async);                           // original emission body
@@ -867,6 +890,38 @@ static void loop_call_running_check(X86LoopBodyState* st) {
     emit_i32(cb, 0);                                                // rel32 placeholder
 }
 
+// loop tier: emits the args_stack pop after a direct builtin call
+static void emit_loop_builtin_pop_decrefs(X86LoopBodyState* st, CodeBuf* cb) {
+#if defined(_WIN32) || defined(_WIN64)
+    int arg0 = X86_RCX;                                              // win64: value_decref arg
+#else
+    int arg0 = X86_RDI;                                              // sysv: value_decref arg
+#endif
+    // the decref calls clobber the frame register: bracket the whole pop
+    x86_emit_store_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));
+    for (int i = 0; i < st->b; i++) {                                // release every arg
+        x86_pool_load_vm(cb, st->ctx, X86_RAX);                      // rax = vm (call clobbered)
+        emit_load_r32_base(cb, X86_RCX, X86_RAX,                    // ecx = args_top
+                           (int32_t)offsetof(VM, args_top));
+        emit_mov_r64_sib_disp(cb, X86_RDX, X86_RAX, X86_RCX,          // rdx = arg i
+                              (int32_t)offsetof(VM, args_stack) - 8 * st->b + 8 * i);
+        x86_emit_mov_r64_r64(cb, arg0, X86_RDX);                      // stage for the call
+        x86_pool_load_const(cb, st->ctx, X86_R11, X86_POOL_QNAN_MASK);  // r11 = tag mask
+        x86_emit_and_r64(cb, X86_RDX, X86_R11);                      // rdx &= mask
+        x86_emit_cmp_r64(cb, X86_RDX, X86_R11);                      // tagged?
+        size_t skip_at = emit_jcc32(cb, 0x85);                        // jne .skip (plain)
+        x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&value_decref);  // release arg
+        patch_jump_here(cb, skip_at);                                 // .skip:
+    }
+    x86_pool_load_vm(cb, st->ctx, X86_RAX);                          // rax = vm
+    emit_load_r32_base(cb, X86_RCX, X86_RAX,                         // ecx = args_top
+                       (int32_t)offsetof(VM, args_top));
+    emit_sub_r32_imm8(cb, X86_RCX, (uint8_t)st->b);                  // ecx -= argc
+    emit_store_r32_base(cb, X86_RAX, X86_RCX,                        // [vm+top] = ecx
+                        (int32_t)offsetof(VM, args_top));
+    x86_emit_load_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));
+}
+
 // loop body dispatch for call opcodes
 void x86_loop_emit_call(X86LoopBodyState* st) {
     if (st->save_slot < 0)                                           // helper needs a spill slot
@@ -940,17 +995,7 @@ void x86_loop_emit_call(X86LoopBodyState* st) {
             JitBuiltinEntryFn fast_fn = entry ? entry : &vm_call_builtin;  // sysv direct
 #endif
             x86_pool_load_vm(cb, st->ctx, X86_RAX);                 // rax = vm (pool double load)
-            emit_load_r32_base(cb, X86_RCX, X86_RAX,                 // ecx = args_top
-                               (int32_t)offsetof(VM, args_top));
             x86_pool_load_const(cb, st->ctx, X86_R11, X86_POOL_QNAN_MASK);  // r11 = tag mask
-
-            for (int i = 0; i < st->b; i++) {                        // test args[0..argc)
-                emit_mov_r64_sib_disp(cb, X86_RDX, X86_RAX, X86_RCX, // rdx = arg i
-                                      (int32_t)offsetof(VM, args_stack) - 8 * st->b + 8 * i);
-                x86_emit_and_r64(cb, X86_RDX, X86_R11);              // rdx &= mask
-                x86_emit_cmp_r64(cb, X86_RDX, X86_R11);              // (v & qnan) == qnan?
-                slow_at[n_slow++] = emit_jcc32(cb, 0x84);            // je .slow (tagged arg)
-            }
 
             if (entry) {                                             // direct module call?
                 x86_emit_load_r64_base(cb, X86_RDX, X86_RAX,         // rdx = c_function_dispatch
@@ -1003,22 +1048,12 @@ void x86_loop_emit_call(X86LoopBodyState* st) {
             emit_u8(cb, 0x85); emit_u8(cb, 0xC0);                    // test eax, eax
             size_t fail_at = emit_jcc32(cb, 0x84);                   // jz .fail
 
-            // pop the argument region (plain args took no references)
-            x86_pool_load_vm(cb, st->ctx, X86_RAX);                  // rax = vm (clobbered)
-            emit_load_r32_base(cb, X86_RCX, X86_RAX,                 // ecx = args_top
-                               (int32_t)offsetof(VM, args_top));
-            emit_sub_r32_imm8(cb, X86_RCX, (uint8_t)st->b);          // ecx -= argc
-            emit_store_r32_base(cb, X86_RAX, X86_RCX,                // [vm+top] = ecx
-                                (int32_t)offsetof(VM, args_top));
+            // pop the argument region: tagged args release their pushed references
+            emit_loop_builtin_pop_decrefs(st, cb);
             size_t done_at = emit_jmp32(cb);                          // jmp .done
 
             patch_jump_here(cb, fail_at);                              // .fail starts here
-            x86_pool_load_vm(cb, st->ctx, X86_RAX);                  // rax = vm
-            emit_load_r32_base(cb, X86_RCX, X86_RAX,                 // ecx = args_top
-                               (int32_t)offsetof(VM, args_top));
-            emit_sub_r32_imm8(cb, X86_RCX, (uint8_t)st->b);          // ecx -= argc
-            emit_store_r32_base(cb, X86_RAX, X86_RCX,                // [vm+top] = ecx
-                                (int32_t)offsetof(VM, args_top));
+            emit_loop_builtin_pop_decrefs(st, cb);                    // release args too
             x86_emit_movabs_rax(cb, X86_NONE_BITS);                  // rax = none bits
             x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(st->d)); // frame[d] = none
             size_t done2_at = emit_jmp32(cb);                          // jmp .done
