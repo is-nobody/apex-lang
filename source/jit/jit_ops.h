@@ -47,6 +47,7 @@ bool jit_op_values_equal(Value a, Value b);                                     
 void jit_incref_value(Value v);                               // value_incref wrapper
 void jit_decref_value(Value v);                               // value_decref wrapper
 void jit_writeback_owned(Value* pool_slot, Value frame_val);  // transfer an owned ref to the pool
+void jit_store_numeric_slot(Value* dst, Value new_val);  // normalize a numeric writeback, including NaN
 
 // leaf string primitives for the inline CONCAT lowering
 StringObject* jit_str_append_uniq(StringObject* a, StringObject* b);  // a owns 1 ref: grow in place

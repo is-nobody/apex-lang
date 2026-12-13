@@ -224,6 +224,11 @@ void jit_store_slot(Value* dst, Value new_val) {
     *dst = new_val;
 }
 
+// numeric-only loop outputs stay as raw doubles in the xmm cache
+void jit_store_numeric_slot(Value* dst, Value new_val) {
+    jit_store_slot(dst, MAKE_NUMBER(AS_NUMBER(new_val)));
+}
+
 // tbl["field"] with an interned key
 Value jit_table_get_const(Table* t, StringObject* key) {
     if (!t || !key) return MAKE_NONE();

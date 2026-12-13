@@ -93,7 +93,7 @@ typedef struct {
     uint64_t written_slots;  // every slot written inside the loop (pre-narrowing)
     uint64_t ref_writes;  // slots whose last in-loop write came from TABLE_GET/_INT
     uint64_t tagged_slots;  // slots that may hold tagged (non-number) values in-body
-    uint64_t escape_slots;  // slots whose raw bits cross into helpers/tables/vm registers
+    uint64_t escape_slots;  // slots whose raw bits cross an in-loop helper/table boundary
 
     JitSlotKind live_in_kind[JIT_MAX_SLOTS];  // per-slot validation kind
     bool        touches_tables;               // any table op seen -> NaN checks on arithmetic

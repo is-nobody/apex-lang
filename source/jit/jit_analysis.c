@@ -1343,9 +1343,9 @@ static void analyze_loop_regs(JITContext* ctx, JitLoopInfo* info,
         info->live_out = written_mask & needed;
     }
 
-    // slots whose raw bits cross a helper, table-store, or writeback boundary
+    // slots whose raw bits cross an in-loop helper or table-store boundary
     {
-        uint64_t escape = info->live_out;                           // exit writeback reads them
+        uint64_t escape = 0;
         for (int pc = info->entry_pc; pc <= info->back_edge_pc; pc++) {
             Instruction* inst = &chunk->code[pc];
             int d = inst->operands[0], a = inst->operands[1], b = inst->operands[2];
@@ -1354,7 +1354,10 @@ static void analyze_loop_regs(JITContext* ctx, JitLoopInfo* info,
                 case OP_TABLE_SET_INT:
                     if (b >= 0 && b < 64) escape |= 1ULL << b;
                     break;
-                case OP_TABLE_SET_CONST: case OP_TABLE_SET_KEY_STR:  // value in a
+                case OP_TABLE_SET_CONST:                             // value in b
+                    if (b >= 0 && b < 64) escape |= 1ULL << b;
+                    break;
+                case OP_TABLE_SET_KEY_STR:                            // value in a
                     if (a >= 0 && a < 64) escape |= 1ULL << a;
                     break;
                 case OP_TABLE_APPEND: case OP_CONCAT:                // helper reads
@@ -1380,13 +1383,13 @@ static void analyze_loop_regs(JITContext* ctx, JitLoopInfo* info,
     {
         uint64_t tagged = info->ref_writes | info->str_slots |
                           info->owned_writes;                     // helper-produced refs
-        for (int s = 0; s < JIT_MAX_SLOTS; s++)                   // live-in values the fast
+        for (int s = 0; s < 64; s++)                              // live-in values the fast
             if ((info->live_in & (1ULL << s)) &&                  // guards cannot prove numeric
                 (info->live_in_kind[s] == JIT_SLOT_ANY ||
                  info->live_in_kind[s] == JIT_SLOT_TABLE ||
                  info->live_in_kind[s] == JIT_SLOT_TABLE_ANY))
                 tagged |= 1ULL << s;
-        for (int pass = 0; pass < 4; pass++) {                     // union fixpoint over the body
+        for (int pass = 0; pass < 64; pass++) {                   // at most 64 tracked slots can change
             bool changed = false;
             for (int pc = info->entry_pc; pc <= info->back_edge_pc; pc++) {
                 Instruction* inst = &chunk->code[pc];
@@ -1397,6 +1400,13 @@ static void analyze_loop_regs(JITContext* ctx, JitLoopInfo* info,
                     case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV:
                         src_tagged = (a >= 0 && a < 64 && (tagged >> a) & 1) ||
                                      (b >= 0 && b < 64 && (tagged >> b) & 1);
+                        break;
+                    case OP_AND: case OP_OR:
+                    case OP_CMP_EQ: case OP_CMP_NEQ:
+                    case OP_CMP_EQ_NUM: case OP_CMP_NEQ_NUM:
+                    case OP_CMP_LT: case OP_CMP_GT:
+                    case OP_CMP_LTE: case OP_CMP_GTE:
+                        src_tagged = true;                           // booleans are NaN-boxed
                         break;
                     case OP_NEG: case OP_MOVE:
                         src_tagged = (a >= 0 && a < 64 && (tagged >> a) & 1);
@@ -1416,6 +1426,15 @@ static void analyze_loop_regs(JITContext* ctx, JitLoopInfo* info,
                     case OP_LOAD_BOOL: case OP_LOAD_NONE:          // tagged-bit producers
                         src_tagged = true;
                         break;
+                    case OP_LOAD_CONST: {                           // number or tagged scalar
+                        int idx = inst->operands[1];
+                        if (idx < 0 || idx >= chunk->const_count ||
+                            chunk->constants[idx].type != CONST_NUMBER)
+                            src_tagged = true;
+                        else
+                            continue;
+                        break;
+                    }
                     case OP_LOAD_NUM_IMM: case OP_LOAD_NUM:      // plain producers
                         continue;
                     default:

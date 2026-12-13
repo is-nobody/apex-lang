@@ -521,8 +521,13 @@ static void emit_writeback_slot(CodeBuf* cb, const X86_64Abi* abi, JITContext* c
 #else
     x86_emit_load_r64_rbp(cb, X86_RSI, x86_slot_disp(s));             // sysv arg1: rsi = value
 #endif
-    x86_pool_call_fn(cb, ctx, owned ? (uint64_t)(uintptr_t)&jit_writeback_owned
-                                     : (uint64_t)(uintptr_t)&jit_store_slot);  // call [rip+pool]
+    uint64_t bit = 1ULL << s;
+    bool numeric_only = !owned && (info->live_out & bit) &&
+                        !(info->tagged_slots & bit);
+    uint64_t helper = owned ? (uint64_t)(uintptr_t)&jit_writeback_owned :
+                      numeric_only ? (uint64_t)(uintptr_t)&jit_store_numeric_slot :
+                                     (uint64_t)(uintptr_t)&jit_store_slot;
+    x86_pool_call_fn(cb, ctx, helper);                               // call [rip+pool]
 }
 
 // fills every value slot the prologue did not seed with NONE bits

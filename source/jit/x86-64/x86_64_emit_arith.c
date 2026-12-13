@@ -555,6 +555,15 @@ static bool loop_nan_any_tagged(X86LoopBodyState* st, int a_slot, int b_slot) {
     return ta || tb;
 }
 
+// box immediately only when a raw result crosses a boundary inside the loop
+static bool loop_nan_boxed_result(X86LoopBodyState* st) {
+    if (st->d < 0 || st->d >= 64) return false;
+    uint64_t bit = 1ULL << st->d;
+    return (st->info->escape_slots & bit) != 0 ||
+           ((st->info->live_out & bit) != 0 &&
+            (st->info->tagged_slots & bit) != 0);
+}
+
 static void loop_nan_capture(X86LoopBodyState* st, int a_slot, int b_slot,
                               int xa, int xb) {
     CodeBuf* cb = st->cb;
@@ -633,7 +642,7 @@ static void loop_emit_bin_arith(X86LoopBodyState* st) {
             x86_emit_sse66_rr(cb, 0x28, xd, xa);                     // movapd xd, xa
         }
     }
-    bool nan_boxed = ((st->info->escape_slots >> st->d) & 1) != 0;   // result leaves the register world
+    bool nan_boxed = loop_nan_boxed_result(st);               // result crosses a boxing boundary
     bool tagged_ops = nan_boxed && loop_nan_any_tagged(st, st->a, st->b);
     if (tagged_ops) loop_nan_capture(st, st->a, st->b, xa, xb);       // bits before the arith
     x86_emit_sse_arith_rr(cb, op, xd, xb);                           // xd op= xb
@@ -672,7 +681,7 @@ static void loop_emit_imm_arith(X86LoopBodyState* st) {
             x86_emit_sse66_rr(cb, 0x28, xd, xa);                     // movapd xd, xa
         }
     }
-    bool nan_boxed = ((st->info->escape_slots >> st->d) & 1) != 0;   // result leaves the register world
+    bool nan_boxed = loop_nan_boxed_result(st);               // result crosses a boxing boundary
     bool tagged_ops = nan_boxed && loop_nan_any_tagged(st, st->a, -1);
     if (tagged_ops) loop_nan_capture(st, st->a, -1, xa, -1);
     if (slot >= 0) {                                                 // pooled: memory operand
@@ -721,7 +730,7 @@ static void loop_emit_mod_imm(X86LoopBodyState* st) {
         emit_u8(cb, 0x03);
         x86_emit_sse_arith_rr(cb, 0x59, xt, XMM_SCRATCH);
     }
-    bool nan_boxed = ((st->info->escape_slots >> st->d) & 1) != 0;   // result leaves the register world
+    bool nan_boxed = loop_nan_boxed_result(st);               // result crosses a boxing boundary
     bool tagged_ops = nan_boxed && loop_nan_any_tagged(st, st->a, -1);
     if (tagged_ops) loop_nan_capture(st, st->a, -1, xa, -1);
     if (st->d == st->a) {                                            // dest == source
@@ -761,7 +770,7 @@ static void loop_emit_mod(X86LoopBodyState* st) {
     emit_u8(cb, 0xC0 | ((XMM_SCRATCH & 7) << 3) | (XMM_SCRATCH & 7));
     emit_u8(cb, 0x03);
     x86_emit_sse_arith_rr(cb, 0x59, XMM_SCRATCH, xb);                // scratch = trunc(a/b) * b
-    bool nan_boxed = ((st->info->escape_slots >> st->d) & 1) != 0;   // result leaves the register world
+    bool nan_boxed = loop_nan_boxed_result(st);               // result crosses a boxing boundary
     bool tagged_ops = nan_boxed && loop_nan_any_tagged(st, st->a, st->b);
     if (tagged_ops) loop_nan_capture(st, st->a, st->b, xa, xb);       // bits before the arith
     if (st->d == st->a) {                                            // dest == source
@@ -791,7 +800,7 @@ static void loop_emit_neg(X86LoopBodyState* st) {
     XmmCache* cache = st->cache;                                     // live register cache
     int xa = x86_cache_load(cache, cb, st->a);                       // load operand
     if (xa < 0) JIT_FATAL("cache full: NEG a=%d (pc=%d)", st->a, st->pc);
-    bool nan_boxed = ((st->info->escape_slots >> st->d) & 1) != 0;   // result leaves the register world
+    bool nan_boxed = loop_nan_boxed_result(st);               // result crosses a boxing boundary
     bool tagged_ops = nan_boxed && loop_nan_any_tagged(st, st->a, -1);
     if (tagged_ops) loop_nan_capture(st, st->a, -1, xa, -1);
     int xd;                                                          // destination register
@@ -822,7 +831,7 @@ static void loop_emit_incdec(X86LoopBodyState* st) {
     int xd = x86_cache_load(cache, cb, st->d);                       // load dest
     if (xd < 0) JIT_FATAL("cache full: INC/DEC dst=%d (pc=%d)", st->d, st->pc);
     uint8_t op = (st->op == OP_INC) ? 0x58 : 0x5C;                   // addsd / subsd
-    bool nan_boxed = ((st->info->escape_slots >> st->d) & 1) != 0;   // result leaves the register world
+    bool nan_boxed = loop_nan_boxed_result(st);               // result crosses a boxing boundary
     bool tagged_ops = nan_boxed && loop_nan_any_tagged(st, st->d, -1);
     if (tagged_ops) loop_nan_capture(st, st->d, -1, xd, -1);
     x86_emit_sse_arith_mem(cb, op, xd, x86_slot_disp(st->const_slot));  // xd op= 1.0 (from slot)
