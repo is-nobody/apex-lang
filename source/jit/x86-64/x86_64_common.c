@@ -42,7 +42,10 @@ int x86_cache_alloc_excl(XmmCache* c, CodeBuf* cb, int excl1, int excl2) {
     int victim = -1;                                        // otherwise evict
     for (int i = 0; i < XMM_CACHE_REGS; i++) {
         if (i == excl1 || i == excl2) continue;
-        if (victim < 0 || c->reg_slot[i] < c->reg_slot[victim]) victim = i;
+        if (victim < 0) { victim = i; continue; }
+        // prefer a clean occupant: eviction needs no spill store
+        if (c->slot_dirty[c->reg_slot[victim]] && !c->slot_dirty[c->reg_slot[i]])
+            victim = i;
     }
     if (victim < 0) return -1;                              // all excluded
     int s = c->reg_slot[victim];
@@ -59,7 +62,16 @@ int x86_cache_alloc_for(XmmCache* c, CodeBuf* cb, int slot, int excl1, int excl2
     if (pref >= 0 && pref != excl1 && pref != excl2) {                 // preferred reg available?
         int s = c->reg_slot[pref];
         if (s == -1) return pref;                                       // free, use directly
-        if (c->slot_dirty[s]) x86_emit_movsd_store(cb, pref, x86_slot_disp(s));  // spill occupant
+        if (!c->slot_dirty[s]) {                                        // clean occupant: evict without a store
+            c->reg_slot[pref] = -1;
+            c->slot_reg[s] = -1;
+            return pref;
+        }
+        for (int i = 0; i < XMM_CACHE_REGS; i++) {                      // dirty occupant: prefer any free reg
+            if (i == excl1 || i == excl2 || i == pref) continue;       // over emitting a spill store
+            if (c->reg_slot[i] == -1) return i;
+        }
+        x86_emit_movsd_store(cb, pref, x86_slot_disp(s));  // spill occupant
         c->reg_slot[pref] = -1;                                         // clear old mapping
         c->slot_reg[s] = -1;
         c->slot_dirty[s] = false;
