@@ -213,8 +213,11 @@ static void guard_box_real_nan(CodeBuf* cb, JITContext* ctx, int xd) {
     x86_emit_movq_xmm_rax(cb, xd);                              // xd = boxed NaN
 }
 
-// true when the guard's dest slot is dead: overwritten before any read, no back jumps
+// true when the guard's dest slot is dead: overwritten before any read
 static bool guard_dest_dead(X86FuncEmitState* st) {
+    if (st->live_out_masks)                                         // cfg-accurate liveness
+        return st->d >= 0 && st->d < 64 &&
+               !x86_slot_live_after(st, st->pc, st->d);
     if (st->func_has_backward_jump) return false;                    // a back edge may re-read it
     return !slot_read_before_write(st->chunk, st->pc + 1, st->end, st->d);
 }
@@ -232,6 +235,24 @@ static void emit_nan_guard(X86FuncEmitState* st, int xd, int xa, int xb) {
     st->guard_pend_xd[st->guard_pend_n] = (int16_t)xd;          // result register
     st->guard_pend_xa[st->guard_pend_n] = (int16_t)xa;          // operand register
     st->guard_pend_xb[st->guard_pend_n] = (int16_t)xb;          // right operand
+    st->guard_pend_mem[st->guard_pend_n] = -1;                  // no memory operand
+    st->guard_pend_n++;
+    emit_i32(cb, 0);                                            // rel32 placeholder
+}
+
+// guard flavour for in-place arithmetic
+static void emit_nan_guard_mem(X86FuncEmitState* st, int xd, int a_slot, int xb) {
+    CodeBuf* cb = st->cb;
+    if (guard_dest_dead(st)) return;                                  // dead dest: skip
+    if (st->guard_pend_n >= 256)
+        JIT_FATAL("guard block overflow in function %d", st->func_idx);
+    x86_emit_ucomisd_rr(cb, xd, xd);                            // result NaN?
+    emit_u8(cb, 0x0F); emit_u8(cb, 0x8A);                       // jp .cold (hot: not taken)
+    st->guard_pend_at[st->guard_pend_n] = cb->len;              // rel32 placeholder
+    st->guard_pend_xd[st->guard_pend_n] = (int16_t)xd;          // result register
+    st->guard_pend_xa[st->guard_pend_n] = -1;                   // bits come from memory
+    st->guard_pend_xb[st->guard_pend_n] = (int16_t)xb;          // right operand
+    st->guard_pend_mem[st->guard_pend_n] = (int16_t)a_slot;     // frame slot of the operand
     st->guard_pend_n++;
     emit_i32(cb, 0);                                            // rel32 placeholder
 }
@@ -243,12 +264,16 @@ void x86_func_flush_guard_blocks(X86FuncEmitState* st) {
         int xd = st->guard_pend_xd[i];                          // result register
         int xa = st->guard_pend_xa[i];                          // operand register
         int xb = st->guard_pend_xb[i];                          // right operand
+        int amem = st->guard_pend_mem[i];                       // memory operand slot
         size_t at = st->guard_pend_at[i];                       // jp rel32 field
         size_t done = at + 4;                                   // fall-through target
         int32_t rel = (int32_t)cb->len - (int32_t)(at + 4);     // .cold:
         memcpy(cb->buf + at, &rel, 4);                          // patch the branch
         if (xa >= 0)                                            // operand still live:
             x86_emit_movq_gpr_xmm(cb, X86_RAX, xa);             // rax = a bits (lazy)
+        else if (amem >= 0)                                     // in-place flavour:
+            x86_emit_load_r64_rbp(cb, X86_RAX,                   // rax = a bits from the
+                                   x86_slot_disp(amem));        // frame copy (lazy, cold only)
         if (xb >= 0) {                                          // right operand bits
             x86_emit_movq_gpr_xmm(cb, X86_RDX, xb);             // rdx = b bits
             emit_u8(cb, 0x48); emit_u8(cb, 0x09); emit_u8(cb, 0xD0);// or rax, rdx
@@ -337,7 +362,7 @@ static void func_emit_arith_base(X86FuncEmitState* st) {
 #endif
         }
 
-        x86_cache_flush(cache, cb);                                  // flush dirty slots before the call
+        x86_func_flush_live(st);                                  // flush live slots before the call
         x86_pool_call_fn(cb, st->ctx, helper);                       // call [rip+pool] (result in rax)
 
         int xd = x86_cache_dest_reg(cache, cb, st->d, -1, -1);        // pick a destination xmm
@@ -354,12 +379,16 @@ static void func_emit_arith_base(X86FuncEmitState* st) {
         if (xd < 0) JIT_FATAL("cache full: base arith 1op=%d (func=%d pc=%d)",
                               read_reg, st->func_idx, st->pc);
         if (st->d != read_reg && cache->slot_dirty[read_reg] &&
-            slot_read_before_write(st->chunk, st->pc + 1, st->end, read_reg)) {
+            x86_slot_live_after(st, st->pc, read_reg)) {
             x86_emit_movsd_store(cb, xd, x86_slot_disp(read_reg));  // preserve operand's value
             cache->slot_dirty[read_reg] = false;
         }
+        // frame copy current (clean, or just preserved)? the guard can then
+        // read the operand bits lazily from memory
+        bool opnd_mem_current = !cache->slot_dirty[read_reg];
         if (st->op == OP_NEG) {
-            x86_emit_movq_rax_xmm(cb, xd);                          // rax = operand bits
+            if (!opnd_mem_current)
+                x86_emit_movq_rax_xmm(cb, xd);                      // rax = operand bits (hot)
             x86_emit_sse66_rr(cb, 0x57, XMM_SCRATCH, XMM_SCRATCH);   // xorpd scratch, scratch
             x86_emit_sse_arith_rr(cb, 0x5C, XMM_SCRATCH, xd);       // subsd scratch, xd (0 - a)
             x86_emit_sse66_rr(cb, 0x28, xd, XMM_SCRATCH);           // xd = -a
@@ -370,17 +399,22 @@ static void func_emit_arith_base(X86FuncEmitState* st) {
                 for (int i = 0; i < st->func_n_imms; i++)
                     if (st->func_imms[i] == 1) { imm_idx = i; break; }
             if (imm_idx >= 0) {                                     // rip-relative 1.0
-                x86_emit_movq_rax_xmm(cb, xd);                      // rax = operand bits
+                if (!opnd_mem_current)
+                    x86_emit_movq_rax_xmm(cb, xd);                  // rax = operand bits (hot)
                 size_t at = x86_emit_sse_arith_rip(cb, aop, xd);    // xd += / -= [rip+pool]
                 x86_func_rip_fixup(st, at, imm_idx);
             } else {
                 x86_emit_movabs_rax(cb, 0x3FF0000000000000ULL);      // rax = 1.0 bits
                 x86_emit_movq_xmm_rax(cb, XMM_SCRATCH);              // scratch = 1.0
-                x86_emit_movq_rax_xmm(cb, xd);                      // rax = operand bits
+                if (!opnd_mem_current)
+                    x86_emit_movq_rax_xmm(cb, xd);                  // rax = operand bits (hot)
                 x86_emit_sse_arith_rr(cb, aop, xd, XMM_SCRATCH);    // xd += / -= 1.0
             }
         }
-        emit_nan_guard(st, xd, -1, -1);                             // NaN -> NONE / TAG_NAN
+        if (opnd_mem_current)                                      // cold block: [rbp+operand]
+            emit_nan_guard_mem(st, xd, read_reg, -1);               // NaN -> NONE / TAG_NAN
+        else                                                       // rax staged eagerly
+            emit_nan_guard(st, xd, -1, -1);                        // NaN -> NONE / TAG_NAN
         x86_cache_put(cache, xd, st->d);
         return;
     }
@@ -402,6 +436,23 @@ static void func_emit_arith_base(X86FuncEmitState* st) {
         int imm_idx = -1;                                            // index into the rip pool
         for (int i = 0; i < st->func_n_imms; i++)
             if (st->func_imms[i] == st->b) { imm_idx = i; break; }
+
+        // pure tier: operand whose frame copy is current and that nobody reads again
+        if (st->live_out_masks && st->a >= 0 && st->a < 64 &&
+            !cache->slot_dirty[st->a] &&
+            (st->d == st->a || !x86_slot_live_after(st, st->pc, st->a))) {
+            if (imm_idx >= 0) {                                      // pooled: memory operand form
+                size_t at = x86_emit_sse_arith_rip(cb, arith_op, xa);
+                x86_func_rip_fixup(st, at, imm_idx);
+            } else {                                                 // unpooled: build on scratch
+                x86_emit_load_double_imm(cb, XMM_SCRATCH, st->b);
+                x86_emit_sse_arith_rr(cb, arith_op, xa, XMM_SCRATCH);
+            }
+            emit_nan_guard_mem(st, xa, st->a, -1);                   // cold: bits from [rbp+a]
+            x86_cache_put(cache, xa, st->d);                         // relabel: a's copy is dead
+            return;
+        }
+
         // compute into a register distinct from the operand whenever one is free
         int xd;                                                      // destination register
         if (st->d == st->a) {                                        // in-place shape:
@@ -441,6 +492,17 @@ static void func_emit_arith_base(X86FuncEmitState* st) {
     int xb = x86_cache_load_excl(cache, cb, st->b, xa, -1);          // load right, avoid xa
     if (xb < 0) JIT_FATAL("cache full: base arith b=%d (func=%d pc=%d)",
                           st->b, st->func_idx, st->pc);
+
+    // pure tier: operand with a current frame copy that nobody reads again computes in place
+    if (st->live_out_masks && st->a >= 0 && st->a < 64 &&
+        !cache->slot_dirty[st->a] &&
+        (st->d == st->a || !x86_slot_live_after(st, st->pc, st->a))) {
+        x86_emit_sse_arith_rr(cb, arith_op, xa, xb);                 // xa op= xb, in place
+        emit_nan_guard_mem(st, xa, st->a, xb);                       // cold: bits from [rbp+a]
+        x86_cache_put(cache, xa, st->d);                             // relabel: a's copy is dead
+        return;
+    }
+
     // same shape policy as the immediate path
     int xd;                                                          // destination register
     if (st->d == st->a) {                                            // in-place shape

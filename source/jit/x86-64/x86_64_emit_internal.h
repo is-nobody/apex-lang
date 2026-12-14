@@ -239,6 +239,7 @@ typedef struct X86FuncEmitState {
     int16_t          guard_pend_xd[256];                            // result register per guard
     int16_t          guard_pend_xa[256];                            // operand register (-1: rax staged)
     int16_t          guard_pend_xb[256];                            // right operand (-1: none)
+    int16_t          guard_pend_mem[256];                           // operand slot read from [rbp+slot] (-1: off)
     int              guard_pend_n;                                  // pending guard blocks
 
     size_t           tab_fixup_at[256];                              // inline jump-table slots awaiting patch
@@ -276,6 +277,8 @@ typedef struct X86FuncEmitState {
     bool             func_has_backward_jump;                         // any jump present (disables dead-store elim)
 
     const uint64_t*  nonref_masks;                                  // per-pc NONREF bitmask, NULL when untracked
+    const uint64_t*  live_out_masks;                               // per-pc LIVE-OUT bitmask, NULL when untracked
+    uint64_t         cleanup_keep_mask;                            // slots the exit walk/cleanup still reads
     uint64_t         ret_transfer_mask;                             // returned slot whose ref transfers to the caller
 
     int              pc;                                             // current bytecode pc
@@ -435,6 +438,17 @@ void x86_func_emit_call_checked(X86FuncEmitState* st, int argc);     // checked 
 bool x86_func_emit_table_get_const_inline(X86FuncEmitState* st);      // basic tier: inline tier-0 walk
 bool x86_func_emit_table_set_const_inline(X86FuncEmitState* st);     // basic tier: inline tier-0 walk
 void x86_func_emit_eq_ladder(X86FuncEmitState* st, int xa, int xb);  // basic tier: inline == test
+
+// pure-tier liveness gate: true when `slot` is read before its next write on some path out of `pc`
+static inline bool x86_slot_live_after(const X86FuncEmitState* st, int pc, int slot) {
+    if (slot < 0 || slot >= 64) return true;                        // untracked slots stay live
+    if (st->live_out_masks)                                         // cfg fixpoint available
+        return (st->live_out_masks[pc - st->start] >> slot) & 1ULL;
+    return slot_read_before_write(st->chunk, pc + 1, st->end, slot); // linear fallback
+}
+
+// merge/call-site flush that stores only slots still needed downstream
+void x86_func_flush_live(X86FuncEmitState* st);
 
 // loop body category entry points
 void x86_loop_emit_move (X86LoopBodyState* st);                      // OP_MOVE, OP_LOAD_*, OP_LOAD/STORE_GLOBAL

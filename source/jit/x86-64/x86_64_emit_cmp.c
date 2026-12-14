@@ -111,7 +111,7 @@ static void func_emit_cmp_base(X86FuncEmitState* st) {
     int xb = x86_cache_load_excl(cache, cb, st->b, xa, -1);          // load right, avoid xa
     if (xb < 0) JIT_FATAL("cache full: base cmp load b=%d (func=%d pc=%d)",
                           st->b, st->func_idx, st->pc);
-    x86_cache_flush(cache, cb);                                      // ladder helper may call
+    x86_func_flush_live(st);                                       // ladder helper may call
     x86_func_emit_eq_ladder(st, xa, xb);                             // al = (a == b)
     int xd = x86_cache_dest_reg(cache, cb, st->d, -1, -1);           // pick a destination xmm
     if (xd < 0) JIT_FATAL("cache full: base cmp dest=%d (func=%d pc=%d)",

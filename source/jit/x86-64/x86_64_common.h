@@ -639,6 +639,9 @@ void x86_cache_put(XmmCache* c, int x, int s);
 // writes back all dirty slots to memory and clears the cache
 void x86_cache_flush(XmmCache* c, CodeBuf* cb);
 
+// writes back only the dirty slots whose bit is set in `keep`
+void x86_cache_flush_keep(XmmCache* c, CodeBuf* cb, uint64_t keep);
+
 // merge-point flush: spills and evicts only the dirty (divergent) slots
 void x86_cache_flush_dirty_evict(XmmCache* c, CodeBuf* cb);
 

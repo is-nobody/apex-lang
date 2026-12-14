@@ -113,6 +113,17 @@ void x86_cache_flush(XmmCache* c, CodeBuf* cb) {
     x86_cache_clear(c);
 }
 
+// writes back only the dirty slots whose bit is set in `keep`
+void x86_cache_flush_keep(XmmCache* c, CodeBuf* cb, uint64_t keep) {
+    for (int i = 0; i < XMM_CACHE_REGS; i++) {
+        int s = c->reg_slot[i];
+        if (s >= 0 && c->slot_dirty[s] &&
+            s < 64 && ((keep >> s) & 1ULL))                // only live slots
+            x86_emit_movsd_store(cb, i, x86_slot_disp(s));
+    }
+    x86_cache_clear(c);
+}
+
 // merge-point flush: spills the fall-through's dirty slots to memory and evicts only those
 void x86_cache_flush_dirty_evict(XmmCache* c, CodeBuf* cb) {
     for (int i = 0; i < XMM_CACHE_REGS; i++) {

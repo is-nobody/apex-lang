@@ -62,6 +62,9 @@ static void spill_dirty_for_call(X86FuncEmitState* st) {
         int s = cache->reg_slot[i];                                  // slot held in xmm<i>
         if (s < 0) continue;                                         // empty, skip
         if (!cache->slot_dirty[s]) continue;                         // clean slot, nothing to spill
+        if (st->live_out_masks && s < 64 &&
+            !x86_slot_live_after(st, st->pc, s))                      // dead past the call:
+            continue;                                               // skip the store entirely
         int g = (s < JIT_MAX_SLOTS) ? st->slot_pocket_gpr[s] : -1;   // pocket gpr index, or -1
         if (g >= 0) x86_emit_movq_gpr_xmm(cb, x86_gpr_pocket_regs[g], i);  // pocket store
         else        x86_emit_movsd_store(cb, i, x86_slot_disp(s));   // memory store
@@ -347,7 +350,7 @@ static void func_emit_call_1(X86FuncEmitState* st) {
     for (int g = 0; g < st->n_pockets; g++) {                        // restore pockets live after call
         int s = st->slot_to_pocket[g];                               // slot held in this pocket
         if (s < 0 || s == st->d) continue;                           // empty or overwritten by result
-        if (!slot_read_before_write(st->chunk, st->pc + 1, st->end, s)) continue;
+        if (!x86_slot_live_after(st, st->pc, s)) continue;            // liveness (cfg or linear)
         int x = x86_cache_alloc_excl(cache, cb, -1, -1);             // pick a cache register
         if (x < 0) continue;                                         // register cache full
         x86_emit_movq_xmm_gpr(cb, x, x86_gpr_pocket_regs[g]);        // xmm<x> = pocket gpr
@@ -424,7 +427,7 @@ static void func_emit_call_2(X86FuncEmitState* st) {
     for (int g = 0; g < st->n_pockets; g++) {                        // restore pockets live after call
         int s = st->slot_to_pocket[g];
         if (s < 0 || s == st->d) continue;
-        if (!slot_read_before_write(st->chunk, st->pc + 1, st->end, s)) continue;
+        if (!x86_slot_live_after(st, st->pc, s)) continue;            // liveness (cfg or linear)
         int x = x86_cache_alloc_excl(cache, cb, -1, -1);
         if (x < 0) continue;
         x86_emit_movq_xmm_gpr(cb, x, x86_gpr_pocket_regs[g]);
@@ -436,8 +439,7 @@ static void func_emit_call_2(X86FuncEmitState* st) {
 
 // emits OP_CALL_0 for a function body instruction
 static void func_emit_call_0(X86FuncEmitState* st) {
-    CodeBuf* cb = st->cb;                                            // destination code buffer
-    x86_cache_flush(st->cache, cb);                                  // spill everything before call
+    x86_func_flush_live(st);                                       // spill live slots before call
     if (st->basic_mode && !x86_slot_proved_nonref(st, st->d))        // raw result store: the old
         x86_func_emit_pre_decref(st);                               // dst is released here (no args)
     emit_call_or_self(st, st->a);   // direct self-call or via table
@@ -450,7 +452,13 @@ static void func_emit_return(X86FuncEmitState* st) {
     XmmCache* cache = st->cache;                                     // live register cache
 
     if (st->needs_cleanup) {                                         // stage value, jump to cleanup
-        x86_cache_flush(cache, cb);                                  // frame must hold the value
+        if (st->live_out_masks) {                                 // pure tier: publish only
+            uint64_t keep = st->cleanup_keep_mask;                // what the exit walk reads
+            if (st->d >= 0 && st->d < 64) keep |= 1ULL << st->d;   // plus the returned value
+            x86_cache_flush_keep(cache, cb, keep);                // (its frame copy is reloaded)
+        } else {
+            x86_cache_flush(cache, cb);                           // frame must hold the value
+        }
         switch (st->op) {
             case OP_RETURN:                                          // return slot value
             case OP_RETURN_NUM:                                      // return number from register
@@ -625,7 +633,7 @@ static void func_emit_builtin_call(X86FuncEmitState* st) {
     CodeBuf* cb = st->cb;                                            // destination code buffer
     JITContext* ctx = st->ctx;                                       // jit context with the pool
     bool async = (st->op == OP_ASYNC_CALL_BUILTIN);                  // async variant toggles builtin_async
-    x86_cache_flush(st->cache, cb);                                  // spill dirty slots before the call
+    x86_func_flush_live(st);                                       // spill live slots before the call
 
     // emit-time resolution: the name constant and its module entry are fixed
     const char* bname = NULL;                                        // builtin name string

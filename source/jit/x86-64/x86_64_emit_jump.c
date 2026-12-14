@@ -17,7 +17,7 @@ static void emit_jcc_fixup(X86FuncEmitState* st, uint8_t jcc) {
 static void prepare_jump_target(X86FuncEmitState* st, int target) {
     if (target >= st->start && target < st->end) {                   // in-range target
         if (st->needs_flush[target - st->start])                     // multi-pred / backward
-            x86_cache_flush(st->cache, st->cb);
+            x86_func_flush_live(st);                                // only slots live past here
         else if (st->use_snap[target - st->start])                   // unique forward: snapshot
             x86_cache_snap(&st->jump_snap[target - st->start], st->cache);
     } else {
@@ -76,7 +76,7 @@ static void func_emit_jump_cmp_base(X86FuncEmitState* st) {
     if (xb < 0) JIT_FATAL("cache full: base jump-if load b=%d (func=%d pc=%d)",
                           st->b, st->func_idx, st->pc);
 
-    x86_cache_flush(cache, cb);                                      // ladder helper may call
+    x86_func_flush_live(st);                                       // ladder helper may call
     x86_func_emit_eq_ladder(st, xa, xb);                             // al = (a == b)
 
     // capture the current (empty) cache state at the branch point
