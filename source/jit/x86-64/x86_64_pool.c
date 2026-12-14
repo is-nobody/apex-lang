@@ -80,6 +80,15 @@ static uint64_t x86_pool_slot_value(int slot) {
         case X86_POOL_SIGN_BITS:           return 0x8000000000000000ULL;  // double sign mask
         case X86_POOL_ONE_BITS:           return 0x3FF0000000000000ULL;  // 1.0 bits
         case X86_POOL_ZERO:                return 0;                 // 0.0 bit pattern
+        case X86_POOL_JIT_TABLE_GET_KEY_STR: return (uint64_t)(uintptr_t)&jit_table_get_key_str;
+        case X86_POOL_JIT_TABLE_SET_KEY_STR: return (uint64_t)(uintptr_t)&jit_table_set_key_str;
+        case X86_POOL_TABLE_SET_INT:       return (uint64_t)(uintptr_t)&table_set_int;
+        case X86_POOL_JIT_TABLE_GET_VIEW:  return (uint64_t)(uintptr_t)&jit_table_get_view;
+        case X86_POOL_JIT_GET_CONST:       return (uint64_t)(uintptr_t)&jit_table_get_const;
+        case X86_POOL_JIT_SET_CONST:       return (uint64_t)(uintptr_t)&jit_table_set_const;
+        case X86_POOL_JIT_VALUES_EQUAL:    return (uint64_t)(uintptr_t)&jit_op_values_equal;
+        case X86_POOL_JIT_STORE_NUMERIC:   return (uint64_t)(uintptr_t)&jit_store_numeric_slot;
+        case X86_POOL_JIT_PUBLISH_SLOT:     return (uint64_t)(uintptr_t)&jit_publish_slot;
         default:                           return 0;
     }
 }

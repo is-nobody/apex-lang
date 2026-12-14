@@ -198,7 +198,14 @@ void x86_loop_emit_move(X86LoopBodyState* st) {
         case OP_LOAD_NUM_IMM: {                                      // small int literal
             int x = x86_cache_dest_reg(cache, cb, st->d, -1, -1);    // prefer d's existing home
             if (x < 0) JIT_FATAL("cache full: LOAD_NUM_IMM dst=%d (pc=%d)", st->d, st->pc);
-            x86_emit_load_double_imm(cb, x, st->a);                  // xmmX = (double)a
+            int imm_slot = -1;                                       // pooled immediate slot?
+            if (st->info && st->info->imm_opt_ok)
+                for (int i = 0; i < st->info->n_imms; i++)
+                    if (st->info->imms[i].value == st->a) { imm_slot = st->info->imms[i].slot; break; }
+            if (imm_slot >= 0)
+                x86_emit_movsd_load(cb, x, x86_slot_disp(imm_slot)); // 1-instruction reload
+            else
+                x86_emit_load_double_imm(cb, x, st->a);             // xmmX = (double)a
             x86_cache_put(cache, x, st->d);
             break;
         }

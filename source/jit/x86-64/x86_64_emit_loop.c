@@ -655,6 +655,18 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
         if (info->n_imms >= JIT_MAX_IMMS) { info->imm_opt_ok = false; info->n_imms = 0; break; }
         info->imms[info->n_imms++].value = imm;
     }
+    if (info->imm_opt_ok) {                                          // second pass: in-body
+        for (int pc = entry + 1; pc < back_edge; pc++) {           // literals reuse free slots
+            if (ctx->chunk->code[pc].opcode != OP_LOAD_NUM_IMM) continue;
+            int32_t lit = ctx->chunk->code[pc].operands[1];
+            bool found = false;
+            for (int i = 0; i < info->n_imms; i++)
+                if (info->imms[i].value == lit) { found = true; break; }
+            if (found) continue;
+            if (info->n_imms >= JIT_MAX_IMMS) break;                // keep arith pooling intact
+            info->imms[info->n_imms++].value = lit;
+        }
+    }
 
     int imm_base_slot = const_slot + 1;                              // first slot for precomputed immediates
     for (int i = 0; i < info->n_imms; i++) info->imms[i].slot = imm_base_slot + i;
@@ -737,11 +749,61 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
 
     x86_loop_stage_consts(ctx, info, entry + 1, back_edge, NULL, 0);  // stage loop-invariant constants
 
+    // loop-invariant computed table keys
+    info->n_hoisted_keys = 0;
+    if (is_pure) {
+        for (int pc = entry + 1; pc < back_edge; pc++) {
+            Instruction* hinst = &ctx->chunk->code[pc];
+            int key = -1;                                            // candidate key slot
+            if (hinst->opcode == OP_TABLE_GET || hinst->opcode == OP_TABLE_GET_NUM)
+                key = hinst->operands[2];
+            else if (hinst->opcode == OP_TABLE_SET || hinst->opcode == OP_TABLE_SET_NUM)
+                key = hinst->operands[1];
+            if (key < 0) continue;
+            if (key == info->for_var_reg) continue;                 // counter keys: already fast
+            if (key >= 64 || !(info->live_in & (1ULL << key))) continue;   // not an entry input
+            if (info->live_in_kind[key] != JIT_SLOT_NUM &&
+                info->live_in_kind[key] != JIT_SLOT_NUM_PROVEN) continue; // guard kind needed
+            if (info->written_slots & (1ULL << key)) continue;       // body rewrites the key
+            if (key < 64 && ((info->str_slots >> key) & 1ULL)) continue;  // string keys: helpers
+            bool dup = false;                                        // one stash per slot
+            for (int k = 0; k < info->n_hoisted_keys; k++)
+                if (info->hoisted_key_slot[k] == key) { dup = true; break; }
+            if (dup) continue;
+            if (info->n_hoisted_keys >= JIT_MAX_HOISTED_KEYS) break;
+            info->hoisted_key_slot[info->n_hoisted_keys++] = key;
+        }
+        if (info->n_hoisted_keys > 0) {                              // claim leftover pocket gprs
+            static const int hoist_gprs[4] = { X86_R12, X86_R13, X86_R14, X86_R15 };
+            bool used[4] = { false, false, false, false };
+            for (int i = 0; i < info->n_cached_tables; i++)
+                for (int j = 0; j < 4; j++)
+                    if (info->cached_table_gpr[i] == hoist_gprs[j]) used[j] = true;
+            for (int i = 0; i < info->n_derived_caches; i++)
+                for (int j = 0; j < 4; j++)
+                    if (info->derived_gpr[i] == hoist_gprs[j]) used[j] = true;
+            for (int i = 0; i < info->n_staged_consts; i++)
+                for (int j = 0; j < 4; j++)
+                    if (info->staged_const_gpr[i] == hoist_gprs[j]) used[j] = true;
+            if (info->for_var_gpr >= 0)
+                for (int j = 0; j < 4; j++)
+                    if (info->for_var_gpr == hoist_gprs[j]) used[j] = true;
+            for (int k = 0; k < info->n_hoisted_keys; k++) {
+                info->hoisted_key_gpr[k]  = -1;                      // default: frame-slot stash
+                info->hoisted_key_fslot[k] = -1;
+                for (int j = 0; j < 4; j++)
+                    if (!used[j]) {
+                        used[j] = true;
+                        info->hoisted_key_gpr[k] = hoist_gprs[j];
+                        break;
+                    }
+            }
+        }
+    }
+
     int save_slot = -1;                                              // slot to stash frame_reg across calls
     int frame_slots = const_slot + 1 + info->n_imms + private_control_slots; // constants, immediates, loop controls
-    // borrowed views (ref_writes) in live_out are published through jit_store_slot,
-    // which takes a proper reference on the view — they must NOT be skipped or
-    // the vm keeps a stale pre-loop value whenever a table read survives the loop
+    // borrowed views (ref_writes) in live_out are published through jit_store_slot
     uint64_t writeback_mask = info->live_out | info->owned_writes;      // slots written back on exit
     if (needs_helper || guarded_table || writeback_mask != 0) {
         save_slot = frame_slots;                                     // reserve one more slot
@@ -773,6 +835,15 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
     int staged_gpr_save_slot[JIT_MAX_STAGED_CONSTS] = { -1, -1, -1, -1 }; // staged-const gpr saves
     for (int i = 0; i < info->n_staged_consts; i++) {                 // one slot per staged constant
         staged_gpr_save_slot[i] = frame_slots;
+        frame_slots++;
+    }
+    int hoisted_gpr_save_slot[JIT_MAX_HOISTED_KEYS];                 // stash slots for hoisted keys
+    for (int k = 0; k < JIT_MAX_HOISTED_KEYS; k++) hoisted_gpr_save_slot[k] = -1;
+    for (int k = 0; k < info->n_hoisted_keys; k++) {                 // gpr save or int64 frame stash
+        if (info->hoisted_key_gpr[k] >= 0)
+            hoisted_gpr_save_slot[k] = frame_slots;
+        else
+            info->hoisted_key_fslot[k] = frame_slots;
         frame_slots++;
     }
 
@@ -905,7 +976,6 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
         x86_emit_movabs_r64(cb, info->staged_const_gpr[i],             // movabs once per loop entry
                             info->staged_const_bits[i]);
     }
-
     x86_emit_movabs_rax(cb, 0x3FF0000000000000ULL);                  // rax = bits of 1.0
     x86_emit_movq_xmm_rax(cb, XMM_SCRATCH);                          // xmm7 = 1.0
     x86_emit_movsd_store(cb, XMM_SCRATCH, x86_slot_disp(const_slot));  // const_slot = 1.0
@@ -934,12 +1004,25 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
         if (info->owned_writes & (1ULL << s)) {                      // slot will hold owned refs
             x86_emit_store_r64_rbp(cb, abi->frame_reg, x86_slot_disp(save_slot));  // save frame_reg
             x86_emit_movq_gpr_xmm(cb, X86_RDI, 0);                    // arg0 = seeded value
-            x86_emit_movabs_rax(cb, (uint64_t)(uintptr_t)&jit_incref_value);
-            emit_u8(cb, 0xFF); emit_u8(cb, 0xD0);                    // call rax: take a frame ref
+            x86_pool_call_fn(cb, ctx, (uint64_t)(uintptr_t)&jit_incref_value);  // call [rip+pool]: take a frame ref
             x86_emit_load_r64_rbp(cb, abi->frame_reg, x86_slot_disp(save_slot));  // restore frame_reg
         }
     }
     emit_unseeded_none_fill(cb, nregs, seeded);                      // unseeded slots read as none
+
+    for (int k = 0; k < info->n_hoisted_keys; k++) {                  // truncate invariant keys
+        x86_emit_movsd_load(cb, 0, x86_slot_disp(info->hoisted_key_slot[k]));  // xmm0 = key
+        x86_emit_cvttsd2si_gpr64(cb, X86_RAX, 0);                    // rax = (i64)key
+        emit_u8(cb, 0x48); emit_u8(cb, 0xFF); emit_u8(cb, 0xC8);     // dec rax (1-based -> 0-based)
+        if (info->hoisted_key_gpr[k] >= 0) {                          // stash in a pocket gpr
+            x86_emit_store_r64_rbp(cb, info->hoisted_key_gpr[k],     // save the caller's register
+                                    x86_slot_disp(hoisted_gpr_save_slot[k]));
+            x86_emit_mov_r64_r64(cb, info->hoisted_key_gpr[k], X86_RAX);
+        } else {                                                       // stash in a frame slot
+            x86_emit_store_r64_rbp(cb, X86_RAX,
+                                    x86_slot_disp(info->hoisted_key_fslot[k]));
+        }
+    }
 
     for (int i = 0; i < info->n_derived_caches; i++) {               // compute derived invariants
         int gpr     = info->derived_gpr[i];
@@ -1062,6 +1145,11 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
     for (int i = 0; i < info->n_derived_caches; i++) {               // restore derived table gprs
         x86_emit_load_r64_rbp(cb, info->derived_gpr[i], x86_slot_disp(derived_gpr_save_slot[i]));
     }
+    for (int k = 0; k < info->n_hoisted_keys; k++) {                  // restore hoisted-key gprs
+        if (info->hoisted_key_gpr[k] >= 0)
+            x86_emit_load_r64_rbp(cb, info->hoisted_key_gpr[k],
+                                  x86_slot_disp(hoisted_gpr_save_slot[k]));
+    }
     for (int i = 0; i < info->n_staged_consts; i++) {                 // restore staged-const gprs
         x86_emit_load_r64_rbp(cb, info->staged_const_gpr[i],
                               x86_slot_disp(staged_gpr_save_slot[i]));
@@ -1156,8 +1244,7 @@ bool x86_64_emit_table_iter_loop(const X86_64Abi* abi, JITContext* ctx,
         if (info->owned_writes & (1ULL << s)) {                      // slot will hold owned refs
             x86_emit_store_r64_rbp(cb, abi->frame_reg, x86_slot_disp(save_slot));  // save frame_reg
             x86_emit_movq_gpr_xmm(cb, X86_RDI, 0);                    // arg0 = seeded value
-            x86_emit_movabs_rax(cb, (uint64_t)(uintptr_t)&jit_incref_value);
-            emit_u8(cb, 0xFF); emit_u8(cb, 0xD0);                    // call rax: take a frame ref
+            x86_pool_call_fn(cb, ctx, (uint64_t)(uintptr_t)&jit_incref_value);  // call [rip+pool]: take a frame ref
             x86_emit_load_r64_rbp(cb, abi->frame_reg, x86_slot_disp(save_slot));  // restore frame_reg
         }
     }
@@ -1527,6 +1614,18 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
         if (info->n_imms >= JIT_MAX_IMMS) { info->imm_opt_ok = false; info->n_imms = 0; break; }
         info->imms[info->n_imms++].value = imm;
     }
+    if (info->imm_opt_ok) {                                          // second pass: in-body
+        for (int pc = entry; pc < back_edge; pc++) {               // literals reuse free slots
+            if (chunk->code[pc].opcode != OP_LOAD_NUM_IMM) continue;
+            int32_t lit = chunk->code[pc].operands[1];
+            bool found = false;
+            for (int i = 0; i < info->n_imms; i++)
+                if (info->imms[i].value == lit) { found = true; break; }
+            if (found) continue;
+            if (info->n_imms >= JIT_MAX_IMMS) break;                // keep arith pooling intact
+            info->imms[info->n_imms++].value = lit;
+        }
+    }
     int imm_base_slot = const_slot + 1;                              // first slot for precomputed immediates
     for (int i = 0; i < info->n_imms; i++) info->imms[i].slot = imm_base_slot + i;
 
@@ -1685,8 +1784,7 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
         if (info->owned_writes & (1ULL << s)) {                      // slot will hold owned refs
             x86_emit_store_r64_rbp(cb, abi->frame_reg, x86_slot_disp(save_slot));  // save frame_reg
             x86_emit_movq_gpr_xmm(cb, X86_RDI, 0);                    // arg0 = seeded value
-            x86_emit_movabs_rax(cb, (uint64_t)(uintptr_t)&jit_incref_value);
-            emit_u8(cb, 0xFF); emit_u8(cb, 0xD0);                    // call rax: take a frame ref
+            x86_pool_call_fn(cb, ctx, (uint64_t)(uintptr_t)&jit_incref_value);  // call [rip+pool]: take a frame ref
             x86_emit_load_r64_rbp(cb, abi->frame_reg, x86_slot_disp(save_slot));  // restore frame_reg
         }
     }
@@ -1733,7 +1831,8 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
     // branch-join marks are kept separately from helper merges
     int join_span = back_edge - entry + 1;                           // pcs [entry, back_edge]
     bool* join_merge = (bool*)calloc(join_span ? join_span : 1, sizeof(bool));
-    if (!join_merge) return false;
+    bool* fused_src = (bool*)calloc(join_span ? join_span : 1, sizeof(bool));
+    if (!join_merge || !fused_src) { free(join_merge); free(fused_src); return false; }
     int nfix = 0;
 
     int loop_top = (int)cb->len;                                     // loop start address
@@ -1793,15 +1892,26 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
                 JitLoopInfo* inner = &ctx->loops[calls[k].loop_idx];
                 x86_cache_flush(&cache, cb);                          // callee clobbers all xmm
                 uint64_t in_mask = inner->live_in;                    // publish its inputs to regs
+                if (in_mask)                                          // inputs leave regs slots:
+                    x86_emit_store_r64_rbp(cb, abi->frame_reg,
+                                          x86_slot_disp(frame_save_slot));  // frame ptr survives calls
                 while (in_mask) {
                     int s = __builtin_ctzll(in_mask);
                     in_mask &= in_mask - 1;
                     if (s >= 64) break;
-                    x86_emit_movsd_load(cb, 0, x86_slot_disp(s));            // xmm0 = frame[s]
-                    x86_emit_movsd_store_base(cb, abi->frame_reg, 0, s * 8); // regs[s] = value
+                    // a stale heap value in regs[s] would never see the decref
+#if defined(_WIN32) || defined(_WIN64)
+                    emit_u8(cb, 0xBA); emit_i32(cb, s);                 // win64: edx = slot
+                    emit_u8(cb, 0x4C); emit_u8(cb, 0x8B); emit_u8(cb, 0x85);
+                    emit_i32(cb, x86_slot_disp(s));                    // r8 = frame[s]
+#else
+                    emit_u8(cb, 0xBE); emit_i32(cb, s);                 // sysv: esi = slot
+                    x86_emit_load_r64_rbp(cb, X86_RDX, x86_slot_disp(s));   // rdx = frame[s]
+#endif
+                    x86_pool_call_fn(cb, ctx, (uint64_t)(uintptr_t)&jit_publish_slot);
+                    x86_emit_load_r64_rbp(cb, abi->frame_reg,
+                                          x86_slot_disp(frame_save_slot));  // restore frame ptr
                 }
-                x86_emit_store_r64_rbp(cb, abi->frame_reg,
-                                      x86_slot_disp(frame_save_slot)); // stash frame ptr:
                                                                      // the callee clobbers it
                 x86_emit_load_r64_rbp(cb, abi->globals_reg,
                                       x86_slot_disp(globals_save_slot));
@@ -1857,6 +1967,7 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
             bool pc1_is_target = false;                              // is pc+1 already a jump target?
             if (fused_jcc) {
                 for (int q = entry; q < pc + 1; q++) {
+                    if (fused_src[q - entry]) continue;             // edge fused away earlier
                     Opcode qop = chunk->code[q].opcode;              // potential branch source
                     int qt = -1;                                     // its target, if any
                     switch (qop) {
@@ -1877,6 +1988,25 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
                 }
             }
             int fuse_target = fused_jcc ? chunk->code[pc + 1].operands[0] : -1;
+            // and-chain retarget: [cmp][jif->next cmp][cmp same slot][jif] — the first
+            // branch can go straight to the second jif's target: the skipped cmp
+            // overwrites the shared slot before the second jif reads it, so the
+            // fused path skipping both is equivalent to the short-circuit
+            if (fused_jcc && !pc1_is_target && fuse_target == pc + 3 &&
+                pc + 3 < back_edge &&
+                chunk->code[pc + 2].operands[0] == inst->operands[0] &&
+                (chunk->code[pc + 2].opcode == OP_CMP_EQ ||
+                 chunk->code[pc + 2].opcode == OP_CMP_NEQ ||
+                 chunk->code[pc + 2].opcode == OP_CMP_EQ_NUM ||
+                 chunk->code[pc + 2].opcode == OP_CMP_NEQ_NUM ||
+                 chunk->code[pc + 2].opcode == OP_CMP_LT ||
+                 chunk->code[pc + 2].opcode == OP_CMP_GT ||
+                 chunk->code[pc + 2].opcode == OP_CMP_LTE ||
+                 chunk->code[pc + 2].opcode == OP_CMP_GTE) &&
+                chunk->code[pc + 3].opcode == OP_JUMP_IF_FALSE &&
+                chunk->code[pc + 3].operands[1] == inst->operands[0]) {
+                fuse_target = chunk->code[pc + 3].operands[0];      // second jif's target
+            }
             bool d_dead = fused_jcc && !pc1_is_target && fuse_target >= 0 &&
                           !slot_read_before_write(chunk, pc + 2, back_edge, inst->operands[0]) &&
                           (fuse_target < pc + 2 ||
@@ -1888,7 +2018,8 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
                 if (xa < 0) JIT_FATAL("cache full: cond-enter fused CMP a=%d (pc=%d)", a, pc);
                 int xb = x86_cache_load_excl(&cache, cb, b, xa, -1);
                 if (xb < 0) JIT_FATAL("cache full: cond-enter fused CMP b=%d (pc=%d)", b, pc);
-                x86_emit_ucomisd_rr(cb, xa, xb);                     // ucomisd a, b
+                fused_src[pc + 1 - entry] = true;                  // jif edge is gone: its
+                x86_emit_ucomisd_rr(cb, xa, xb);                     // target stops counting
                 x86_cache_flush(&cache, cb);                         // target may be a merge point
                 // the inverted tests must also jump for unordered inputs
                 if (inst->opcode == OP_CMP_LT || inst->opcode == OP_CMP_LTE ||
@@ -2022,8 +2153,7 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
             x86_emit_movq_gpr_xmm(cb, X86_RDI, xa);                // sysv arg0 = left
             x86_emit_movq_gpr_xmm(cb, X86_RSI, xb);                // sysv arg1 = right
 #endif
-            x86_emit_movabs_rax(cb, (uint64_t)(uintptr_t)&jit_op_values_equal);
-            emit_u8(cb, 0xFF); emit_u8(cb, 0xD0);                  // call rax (al = equal?)
+            x86_pool_call_fn(cb, ctx, (uint64_t)(uintptr_t)&jit_op_values_equal);  // call [rip+pool] (al = equal?)
             x86_emit_load_r64_rbp(cb, abi->frame_reg, x86_slot_disp(save_slot));  // restore frame_reg
             x86_cache_clear(&cache);                               // call clobbered all xmm
 
@@ -2195,6 +2325,7 @@ bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx,
     }
 
     free(join_merge);                                               // scratch join marks done
+    free(fused_src);                                                // fused-edge marks done
     *out_fn = (void*)(cb->buf + mark);                               // publish entry pointer
     return true;                                                     // emission successful
 }

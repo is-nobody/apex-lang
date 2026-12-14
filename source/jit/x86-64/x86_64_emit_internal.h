@@ -100,6 +100,15 @@ enum {
     X86_POOL_SIGN_BITS,        // 0x8000000000000000 sign mask (pure-tier NEG flip)
     X86_POOL_ONE_BITS,         // 0x3FF0000000000000 1.0 bits (strict-tier INC/DEC)
     X86_POOL_ZERO,             // 0.0 bits (for_next step sign test)
+    X86_POOL_JIT_TABLE_GET_KEY_STR,  // &jit_table_get_key_str (loop fused read, hot)
+    X86_POOL_JIT_TABLE_SET_KEY_STR,  // &jit_table_set_key_str (loop fused write, hot)
+    X86_POOL_TABLE_SET_INT,    // &table_set_int (loop computed-key store, hot)
+    X86_POOL_JIT_TABLE_GET_VIEW,     // &jit_table_get_view (loop generic miss read)
+    X86_POOL_JIT_GET_CONST,    // &jit_table_get_const (loop interned-key read)
+    X86_POOL_JIT_SET_CONST,    // &jit_table_set_const (loop interned-key write)
+    X86_POOL_JIT_VALUES_EQUAL, // &jit_op_values_equal (type-dispatched equality)
+    X86_POOL_JIT_STORE_NUMERIC, // &jit_store_numeric_slot (numeric writeback)
+    X86_POOL_JIT_PUBLISH_SLOT, // &jit_publish_slot (decref-aware span publish)
     X86_POOL__COUNT
 };
 
@@ -145,6 +154,7 @@ int   jit_match_str(Value subj, StringObject* case_str);             // 1 on str
 int   jit_switch_str(Value subj, BytecodeChunk* chunk, int table_idx);  // str-switch target pc or -1
 int   jit_switch_num(Value subj, BytecodeChunk* chunk, int table_idx);  // num-switch target pc or -1
 void  jit_store_slot(Value* dst, Value new_val);                     // refcount-aware store
+void  jit_publish_slot(uint64_t* regs, int slot, uint64_t new_val);   // decref-aware span publish
 Value jit_table_get_const(Table* t, StringObject* key);              // tbl[const_str]
 void  jit_table_set_const(Table* t, StringObject* key, Value val);   // tbl[const_str] = val
 Value jit_table_get_key_str(Table* t, StringObject* prefix, double num);     // tbl["prefix"..num]
@@ -186,6 +196,8 @@ bool entry_op_swaps_cmp(Opcode op);          // lt/lte exit tests compare b vs a
 bool slot_read_before_write(BytecodeChunk* chunk, int pc_after, int end, int s);
 bool slot_live_in_loop(BytecodeChunk* chunk, int entry, int back_edge, int pc, int s);
 void emit_nan_check(CodeBuf* cb, int xmm_d);                         // NaN -> NONE bits rewrite
+void x86_emit_cmp_box_result_pooled(CodeBuf* cb, JITContext* ctx, int xmm_dst,
+                                     uint8_t setcc_op);               // pooled bool tag box
 bool op_writes_dest(Opcode op);                                      // does the op write operands[0]?
 bool entry_op_is_imm(Opcode op);                                     // is this an imm-compare jump?
 

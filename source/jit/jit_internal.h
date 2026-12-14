@@ -28,6 +28,9 @@ size_t x86_builtin_site_budget(BytecodeChunk* chunk, int start, int end);
 // upper bound on loop-invariant constants staged into callee-saved gprs per loop
 #define JIT_MAX_STAGED_CONSTS 4
 
+// upper bound on loop-invariant computed table keys hoisted out of the hot path
+#define JIT_MAX_HOISTED_KEYS 4
+
 // growable byte buffer used during code emission
 typedef struct {
     uint8_t* buf;  // destination buffer (mmap'd)
@@ -110,6 +113,12 @@ typedef struct {
     int  derived_src_gpr[2];      // gpr holding the source table's array_part
     int  derived_key_slot[2];     // invariant key slot used to index into the source table
     int  derived_producer_pc[2];  // pc of the producer TABLE_GET_NUM that computed this slot
+
+    // loop-invariant computed table keys
+    int n_hoisted_keys;                                 // number of hoisted keys
+    int hoisted_key_slot[JIT_MAX_HOISTED_KEYS];         // bytecode slot of the key
+    int hoisted_key_gpr[JIT_MAX_HOISTED_KEYS];          // pocket gpr, or -1 (frame slot)
+    int hoisted_key_fslot[JIT_MAX_HOISTED_KEYS];        // int64 frame slot, or -1 (gpr in use)
 
     int  nregs;         // function frame size (max_registers)
 

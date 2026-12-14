@@ -4,6 +4,7 @@
 // MIT license
 
 #include "x86_64_abi.h"
+#include "x86_64_emit_internal.h"
 
 #if defined(_WIN32) || defined(_WIN64)
   extern const X86_64Abi x86_64_abi_win64;
@@ -30,19 +31,25 @@ static bool backend_emit_function(JITContext* ctx, CodeBuf* cb,
 // adapter: forwards to the abi-parameterised loop emitter
 static bool backend_emit_loop(JITContext* ctx, CodeBuf* cb, JitLoopInfo* info,
                               int step_sign, void** out_fn) {
-    return x86_64_emit_loop(APEX_X86_64_ABI, ctx, cb, info, step_sign, out_fn);
+    if (ctx->pool_nslots == 0)
+        x86_pool_emit(ctx, cb);                                      // no functions emitted:
+    return x86_64_emit_loop(APEX_X86_64_ABI, ctx, cb, info, step_sign, out_fn);  // pool before loops
 }
 
 // adapter: forwards to the abi-parameterised slow-loop emitter
 static bool backend_emit_loop_slow(JITContext* ctx, CodeBuf* cb, JitLoopInfo* info,
                                    int step_sign, void** out_fn) {
-    return x86_64_emit_loop_slow(APEX_X86_64_ABI, ctx, cb, info, step_sign, out_fn);
+    if (ctx->pool_nslots == 0)
+        x86_pool_emit(ctx, cb);                                      // no functions emitted:
+    return x86_64_emit_loop_slow(APEX_X86_64_ABI, ctx, cb, info, step_sign, out_fn);  // pool before loops
 }
 
 // adapter: forwards to the simd vectorization emitter
 static bool backend_emit_loop_vec(JITContext* ctx, CodeBuf* cb, JitLoopInfo* info,
                                   void** out_fn) {
-    return x86_64_emit_vectorized_loop(APEX_X86_64_ABI, ctx, cb, info, out_fn);
+    if (ctx->pool_nslots == 0)
+        x86_pool_emit(ctx, cb);                                      // no functions emitted:
+    return x86_64_emit_vectorized_loop(APEX_X86_64_ABI, ctx, cb, info, out_fn);  // pool before loops
 }
 
 // adapter: allocates executable memory through the active abi

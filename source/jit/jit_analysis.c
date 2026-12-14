@@ -4,6 +4,9 @@
 // MIT license
 
 #include "jit_internal.h"
+
+// shared straight-line liveness helper (defined in the x86-64 emitter)
+bool slot_read_before_write(BytecodeChunk* chunk, int pc_after, int end, int s);
 #include "jit_vec.h"
 #include "vm.h"
 #include <string.h>
@@ -1269,12 +1272,34 @@ static void analyze_loop_regs(JITContext* ctx, JitLoopInfo* info,
                         if (chunk->code[q].opcode == OP_FOR_NEXT_LOOP &&
                             chunk->code[q].operands[1] == pc + 1) { inner_end = q; break; }
                     if (inner_end > pc) {                          // the walker lowers the span
-                        for (int q = pc; q <= inner_end; q++) {    // to one call: its writes run
-                            int qi = q - info->entry_pc;           // zero-plus times, so every
-                            live_in_mask |= reads_at[qi] & ~guar[i];  // read is a potential
-                            if (helper_at[qi]) helper_live_reads |= reads_at[qi] & ~guar[i];
-                            else              fast_live_reads   |= reads_at[qi] & ~guar[i];
-                        }                                          // first-iteration read
+                        // the span lowers to a single native call
+                        int inner_li = -1;                         // registered inner record
+                        for (int li2 = 0; li2 < ctx->loop_count; li2++)
+                            if (ctx->loops[li2].entry_pc == pc &&
+                                ctx->loops[li2].back_edge_pc == inner_end) {
+                                inner_li = li2; break;
+                            }
+                        if (inner_li >= 0) {
+                            uint64_t need =                         // callee's actual inputs
+                                ctx->loops[inner_li].live_in & ~guar[i];
+                            live_in_mask |= need;
+                            while (need) {                         // the walker publishes
+                                int s = __builtin_ctzll(need);     // these raw from the
+                                need &= need - 1;                   // frame: guard them as
+                                if (s < JIT_MAX_SLOTS &&            // numeric unless the
+                                    ctx->loops[inner_li].live_in_kind[s] == JIT_SLOT_ANY)
+                                    helper_live_reads |= 1ULL << s;  // callee checks itself
+                                else
+                                    fast_live_reads |= 1ULL << s;
+                            }
+                        } else {
+                            for (int q = pc; q <= inner_end; q++) {  // no usable record:
+                                int qi = q - info->entry_pc;          // keep the
+                                live_in_mask |= reads_at[qi] & ~guar[i];  // conservative walk
+                                if (helper_at[qi]) helper_live_reads |= reads_at[qi] & ~guar[i];
+                                else              fast_live_reads   |= reads_at[qi] & ~guar[i];
+                            }
+                        }
                         int t = inner_end + 1 - info->entry_pc;   // edge: span start -> exit
                         if (t < body_n) {                          // with no guaranteed writes
                             if (!tgt_seen[t]) { guar[t] = guar[i]; tgt_seen[t] = true; }
@@ -1319,6 +1344,7 @@ static void analyze_loop_regs(JITContext* ctx, JitLoopInfo* info,
     if (info->kind != JIT_LOOP_TABLE_ITER) {
         // most body-written slots are pure scratch that dies at the back edge
         uint64_t needed = 0;                                    // slots read after the loop
+        uint64_t defined = 0;                                   // slots already rewritten past it
         for (int pc = info->exit_pc; pc < function_end && pc < chunk->code_count; pc++) {
             Instruction* inst = &chunk->code[pc];
             int d = inst->operands[0], a = inst->operands[1], b = inst->operands[2];
@@ -1326,16 +1352,69 @@ static void analyze_loop_regs(JITContext* ctx, JitLoopInfo* info,
             if (a < 0) a = 0;
             if (b < 0) b = 0;
             uint64_t reads = (1ULL << (d & 63)) | (1ULL << (a & 63)) | (1ULL << (b & 63));
-            switch (inst->opcode) {                             // pure producers read nothing
-                case OP_LOAD_NUM_IMM: case OP_LOAD_NUM:
-                case OP_LOAD_BOOL: case OP_LOAD_NONE:
+            bool writes_d = false;                               // operands[0] is a pure dest?
+            switch (inst->opcode) {
+                case OP_LOAD_NUM_IMM: case OP_LOAD_NUM:        // pure producers read
+                case OP_LOAD_BOOL: case OP_LOAD_NONE:           // nothing and write d
                 case OP_LOAD_CONST: case OP_NEW_TABLE:
-                case OP_LOAD_TABLE: case OP_TABLE_APPEND:
-                    reads &= ~(1ULL << (inst->operands[0] & 63));
+                case OP_LOAD_TABLE:
+                    reads = 0;
+                    writes_d = true;
                     break;
-                default: break;                                 // conservative: read all three
+                case OP_MOVE: case OP_NEG:                      // read a, write d
+                case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_MOD:
+                case OP_ADD_IMM: case OP_SUB_IMM: case OP_MUL_IMM:
+                case OP_DIV_IMM: case OP_MOD_IMM:
+                case OP_CMP_EQ: case OP_CMP_NEQ:
+                case OP_CMP_EQ_NUM: case OP_CMP_NEQ_NUM:
+                case OP_CMP_LT: case OP_CMP_GT:
+                case OP_CMP_LTE: case OP_CMP_GTE:
+                case OP_AND: case OP_OR:
+                case OP_CONCAT:
+                case OP_TABLE_GET: case OP_TABLE_GET_NUM:
+                case OP_TABLE_GET_INT: case OP_TABLE_GET_CONST:
+                case OP_TABLE_GET_KEY_STR:
+                case OP_LOAD_GLOBAL:
+                    reads = (1ULL << (a & 63)) | (1ULL << (b & 63));  // d is not an input
+                    writes_d = true;
+                    break;
+                case OP_CALL_0:                                  // no register args; a is a
+                    reads = 0;                                    // func idx, b unused
+                    writes_d = true;
+                    break;
+                case OP_CALL_1:                                   // a is a func idx; b = arg slot
+                    reads = (1ULL << (b & 63));
+                    writes_d = true;
+                    break;
+                case OP_CALL_2:                                   // args in b and b+1
+                    reads = (1ULL << (b & 63)) | (1ULL << ((b + 1) & 63));
+                    writes_d = true;
+                    break;
+                case OP_CALL_BUILTIN: case OP_ASYNC_CALL_BUILTIN:
+                    reads = 0;                                    // args ride the push stack;
+                    writes_d = true;                              // a = name idx, b = argc
+                    break;
+                case OP_CALL: case OP_ASYNC_CALL:
+                    reads = 0;                                    // args pushed via push_arg
+                    writes_d = true;
+                    break;
+                case OP_FOR_NEXT: case OP_FOR_NEXT_LOOP:
+                    reads = 0;                                    // counter write only; the
+                    writes_d = true;                              // live counter is resynced
+                    break;
+                default:
+                    break;                     // conservative: read all three operands
             }
+            reads &= ~defined;          // rewritten slots: the loop's value died already
             needed |= reads;
+            if (writes_d) defined |= 1ULL << (d & 63);
+            switch (inst->opcode) {                             // read-modify-write ops
+                case OP_INC: case OP_DEC:                       // d is an input too: the
+                    reads |= (1ULL << (d & 63));                // old value must survive to it
+                    break;
+                default:
+                    break;
+            }
         }
         if (info->kind == JIT_LOOP_NUMERIC_FOR &&
             info->for_var_reg >= 0 && info->for_var_reg < 64)
@@ -1402,12 +1481,27 @@ static void analyze_loop_regs(JITContext* ctx, JitLoopInfo* info,
                                      (b >= 0 && b < 64 && (tagged >> b) & 1);
                         break;
                     case OP_AND: case OP_OR:
+                        src_tagged = true;                           // booleans are NaN-boxed
+                        break;
                     case OP_CMP_EQ: case OP_CMP_NEQ:
                     case OP_CMP_EQ_NUM: case OP_CMP_NEQ_NUM:
                     case OP_CMP_LT: case OP_CMP_GT:
-                    case OP_CMP_LTE: case OP_CMP_GTE:
+                    case OP_CMP_LTE: case OP_CMP_GTE: {
+                        // dead-bool: a cmp whose only consumer is the paired
+                        // jump_if_false never holds a live tagged value
+                        bool fused_pair = pc + 1 <= info->back_edge_pc &&
+                            chunk->code[pc + 1].opcode == OP_JUMP_IF_FALSE &&
+                            chunk->code[pc + 1].operands[1] == d;
                         src_tagged = true;                           // booleans are NaN-boxed
+                        if (fused_pair &&
+                            !(info->live_out & (1ULL << d)) &&
+                            !slot_read_before_write(chunk, pc + 2,
+                                                    info->back_edge_pc + 1, d) &&
+                            !slot_read_before_write(chunk, info->entry_pc + 1,
+                                                    pc + 1, d))
+                            src_tagged = false;                       // only the branch reads it
                         break;
+                    }
                     case OP_NEG: case OP_MOVE:
                         src_tagged = (a >= 0 && a < 64 && (tagged >> a) & 1);
                         break;

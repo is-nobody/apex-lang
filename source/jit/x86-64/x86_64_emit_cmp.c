@@ -60,8 +60,7 @@ void x86_func_emit_eq_ladder(X86FuncEmitState* st, int xa, int xb) {
     x86_emit_movq_gpr_xmm(cb, X86_RDI, xa);                          // sysv: rdi = left
     x86_emit_movq_gpr_xmm(cb, X86_RSI, xb);                          // sysv: rsi = right
 #endif
-    x86_emit_movabs_rax(cb, (uint64_t)(uintptr_t)&jit_op_values_equal);
-    emit_u8(cb, 0xFF); emit_u8(cb, 0xD0);                            // call rax (al = equal?)
+    x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&jit_op_values_equal);  // call [rip+pool] (al = equal?)
     x86_cache_clear(st->cache);                                      // call clobbered all xmm
 
     size_t done_off = cb->len;                                       // .done:
@@ -169,7 +168,7 @@ static void loop_emit_cmp_base(X86LoopBodyState* st) {
         x86_emit_ucomisd_rr(cb, xb, xa);                             // ucomisd b, a
         int xd = x86_cache_dest_reg(cache, cb, st->d, -1, -1);       // prefer d's home
         if (xd < 0) JIT_FATAL("cache full: loop base cmp dst=%d (pc=%d)", st->d, st->pc);
-        x86_emit_cmp_box_result(cb, xd, setcc);                      // boxed MAKE_BOOL into xd
+        x86_emit_cmp_box_result_pooled(cb, st->ctx, xd, setcc);      // boxed MAKE_BOOL into xd
         x86_cache_put(cache, xd, st->d);                             // xd now holds the result
         return;
     }
@@ -230,6 +229,6 @@ void x86_loop_emit_cmp(X86LoopBodyState* st) {
     if (xd == xa || xd == xb) xd = -1;                               // dest aliases a source
     if (xd < 0) xd = x86_cache_dest_reg(cache, cb, st->d, xa, xb);   // prefer d's home
     if (xd < 0) JIT_FATAL("cache full: CMP dst=%d (pc=%d op=%d)", st->d, st->pc, st->op);
-    x86_emit_cmp_box_result(cb, xd, setcc_for_cmp(st->op));          // boxed MAKE_BOOL into xd
+    x86_emit_cmp_box_result_pooled(cb, st->ctx, xd, setcc_for_cmp(st->op));  // pooled bool tag box
     x86_cache_put(cache, xd, st->d);
 }

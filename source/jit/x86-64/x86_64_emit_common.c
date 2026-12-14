@@ -736,6 +736,13 @@ bool slot_live_in_loop(BytecodeChunk* chunk, int entry, int back_edge,
     return false;
 }
 
+// publishes a native-frame value into a vm register slot
+void jit_publish_slot(uint64_t* regs, int slot, uint64_t new_val) {
+    uint64_t old = regs[slot];                                  // current (possibly stale) value
+    if ((old & QNAN) == QNAN) value_decref(old);                // heap object: release it
+    regs[slot] = new_val;                                        // interpreter-visible copy
+}
+
 // rewrites xmm_d to the NONE bit pattern on NaN; matches interpreter semantics
 void emit_nan_check(CodeBuf* cb, int xmm_d) {
     x86_emit_ucomisd_rr(cb, xmm_d, xmm_d);                        // ucomisd xmm_d, xmm_d
@@ -746,6 +753,14 @@ void emit_nan_check(CodeBuf* cb, int xmm_d) {
     x86_emit_movq_xmm_rax(cb, xmm_d);                              // xmm_d = NONE bits
     int32_t rel = (int32_t)cb->len - (int32_t)(patch_at + 4);      // rel32 to skip
     memcpy(cb->buf + patch_at, &rel, 4);
+}
+
+// finishes a comparison with the bool tag bits from the rip pool: 1 load, no movabs
+void x86_emit_cmp_box_result_pooled(CodeBuf* cb, JITContext* ctx, int xmm_dst,
+                                     uint8_t setcc_op) {
+    x86_pool_load_const(cb, ctx, X86_RAX, X86_POOL_BOOL_BITS);     // rax = QNAN|TAG_BOOL (al = 0)
+    emit_u8(cb, 0x0F); emit_u8(cb, setcc_op); emit_u8(cb, 0xC0);  // setcc al: 0/1 into bit 0
+    x86_emit_movq_xmm_rax(cb, xmm_dst);                           // xmm_dst = nan-boxed bool
 }
 
 // checks whether an opcode writes to its operands[0] destination

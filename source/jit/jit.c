@@ -616,6 +616,23 @@ JitLoopResult jit_try_native_loop(JITContext* ctx, int pc, uint64_t* regs,
         }
     }
 
+    // hoisted computed-key guards: the fast variant truncated these invariant keys once in its prologue
+    if (fast_guard_ok && info->n_hoisted_keys > 0) {
+        for (int k = 0; k < info->n_hoisted_keys; k++) {
+            int s = info->hoisted_key_slot[k];
+            if (s < 0 || s >= frame_size) { fast_guard_ok = false; break; }
+            Value v = regs[s];
+            if (!IS_NUMBER(v)) { fast_guard_ok = false; break; }
+            double d = AS_NUMBER(v);
+            if (!(d >= 1.0 && d <= 2147483647.0) ||
+                d != (double)(long long)d) {
+                jit_trace_guard_reject(pc, s, v);                   // trace only; slow path handles it
+                fast_guard_ok = false;
+                break;
+            }
+        }
+    }
+
     // resolve which native entry to call: numeric-for picks by runtime step sign
     void (*chosen_fn)(uint64_t*, uint64_t*) = info->native_fn;
     bool slow_selected = !fast_guard_ok;                            // fast guard failed → go slow
