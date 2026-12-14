@@ -1185,8 +1185,7 @@ static void func_emit_table_get_dyn_inline(X86FuncEmitState* st, uint64_t fn) {
     emit_u8(cb, 0x0F); emit_u8(cb, 0x86);                            // jbe cold (idx >= count)
     oob = cb->len; emit_i32(cb, 0);
     x86_emit_load_rax_idx8(cb, X86_RDX, X86_RCX);                    // rax = t[idx]
-    x86_pool_load_const(cb, st->ctx, X86_R8, X86_POOL_NONE_BITS);   // r8 = NONE bits
-    x86_emit_cmp_r64(cb, X86_RAX, X86_R8);                           // t[idx] == NONE?
+    x86_pool_cmp_const(cb, st->ctx, X86_RAX, X86_POOL_NONE_BITS);   // t[idx] == NONE?
     emit_u8(cb, 0x0F); emit_u8(cb, 0x84);                            // je cold (empty slot)
     none_at = cb->len; emit_i32(cb, 0);
 
@@ -1246,8 +1245,7 @@ static void func_emit_table_set_dyn_inline(X86FuncEmitState* st, uint64_t fn) {
     emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                            // jne plain_or_none
     size_t old_tagged = cb->len; emit_i32(cb, 0);
     x86_emit_load_r64_idx8(cb, X86_R9, X86_RDX, X86_R8);            // reload old slot value
-    x86_pool_load_const(cb, st->ctx, X86_RCX, X86_POOL_NONE_BITS);  // rcx = NONE bits (idx in r8)
-    x86_emit_cmp_r64(cb, X86_R9, X86_RCX);                           // old == NONE?
+    x86_pool_cmp_const(cb, st->ctx, X86_R9, X86_POOL_NONE_BITS);   // old == NONE?
     emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                            // jne cold (tagged old)
     old_n = cb->len; emit_i32(cb, 0);
     size_t plain_or_none = cb->len;                                  // .plain_or_none:
@@ -1333,8 +1331,7 @@ static void func_emit_table_append_inline(X86FuncEmitState* st) {
     emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                            // jne plain_or_none
     size_t old_tagged = cb->len; emit_i32(cb, 0);
     x86_emit_load_r64_idx8(cb, X86_R10, X86_RDX, X86_R8);           // reload old slot value
-    x86_pool_load_const(cb, st->ctx, X86_RCX, X86_POOL_NONE_BITS);  // rcx = NONE bits
-    x86_emit_cmp_r64(cb, X86_R10, X86_RCX);                          // old == NONE?
+    x86_pool_cmp_const(cb, st->ctx, X86_R10, X86_POOL_NONE_BITS);  // old == NONE?
     emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                            // jne cold (tagged old)
     old_n = cb->len; emit_i32(cb, 0);
     size_t plain_or_none = cb->len;                                  // .plain_or_none:

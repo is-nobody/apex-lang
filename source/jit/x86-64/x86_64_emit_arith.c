@@ -386,30 +386,14 @@ static void func_emit_arith_base(X86FuncEmitState* st) {
         // frame copy current (clean, or just preserved)? the guard can then
         // read the operand bits lazily from memory
         bool opnd_mem_current = !cache->slot_dirty[read_reg];
+        if (!opnd_mem_current && !guard_dest_dead(st))               // guard's cold block
+            x86_emit_movq_rax_xmm(cb, xd);                         // reads rax: stage it (hot)
         if (st->op == OP_NEG) {
-            if (!opnd_mem_current)
-                x86_emit_movq_rax_xmm(cb, xd);                      // rax = operand bits (hot)
-            x86_emit_sse66_rr(cb, 0x57, XMM_SCRATCH, XMM_SCRATCH);   // xorpd scratch, scratch
-            x86_emit_sse_arith_rr(cb, 0x5C, XMM_SCRATCH, xd);       // subsd scratch, xd (0 - a)
-            x86_emit_sse66_rr(cb, 0x28, xd, XMM_SCRATCH);           // xd = -a
+            // one-instruction sign flip straight from the pool
+            x86_pool_xor_sign_mask(cb, st->ctx, xd);
         } else {
             uint8_t aop = (st->op == OP_INC) ? 0x58 : 0x5C;         // addsd / subsd
-            int imm_idx = -1;                                       // pooled 1.0 constant
-            if (!st->is_pure && !st->basic_mode)                    // pure tier only
-                for (int i = 0; i < st->func_n_imms; i++)
-                    if (st->func_imms[i] == 1) { imm_idx = i; break; }
-            if (imm_idx >= 0) {                                     // rip-relative 1.0
-                if (!opnd_mem_current)
-                    x86_emit_movq_rax_xmm(cb, xd);                  // rax = operand bits (hot)
-                size_t at = x86_emit_sse_arith_rip(cb, aop, xd);    // xd += / -= [rip+pool]
-                x86_func_rip_fixup(st, at, imm_idx);
-            } else {
-                x86_emit_movabs_rax(cb, 0x3FF0000000000000ULL);      // rax = 1.0 bits
-                x86_emit_movq_xmm_rax(cb, XMM_SCRATCH);              // scratch = 1.0
-                if (!opnd_mem_current)
-                    x86_emit_movq_rax_xmm(cb, xd);                  // rax = operand bits (hot)
-                x86_emit_sse_arith_rr(cb, aop, xd, XMM_SCRATCH);    // xd += / -= 1.0
-            }
+            x86_pool_arith_one(cb, st->ctx, aop, xd);                // xd += / -= [rip+pool 1.0]
         }
         if (opnd_mem_current)                                      // cold block: [rbp+operand]
             emit_nan_guard_mem(st, xd, read_reg, -1);               // NaN -> NONE / TAG_NAN
@@ -549,8 +533,7 @@ static void func_emit_logical(X86FuncEmitState* st) {
     } else {
         emit_u8(cb, 0x44); emit_u8(cb, 0x09); emit_u8(cb, 0xD8);            // or  eax, r11d
     }
-    x86_emit_movabs_r11(cb, X86_BOOL_BITS);                 // r11 = QNAN|TAG_BOOL
-    emit_u8(cb, 0x4C); emit_u8(cb, 0x09); emit_u8(cb, 0xD8);                // or rax, r11
+    x86_pool_or_const(cb, st->ctx, X86_RAX, X86_POOL_BOOL_BITS);          // rax |= QNAN|TAG_BOOL
 
     int xd = x86_cache_dest_reg(cache, cb, st->d, xa, xb);
     if (xd < 0) JIT_FATAL("cache full: logical dst=%d (func=%d pc=%d op=%d)",
@@ -577,8 +560,7 @@ static void loop_emit_logical(X86LoopBodyState* st) {
     } else {
         emit_u8(cb, 0x44); emit_u8(cb, 0x09); emit_u8(cb, 0xD8);
     }
-    x86_emit_movabs_r11(cb, X86_BOOL_BITS);
-    emit_u8(cb, 0x4C); emit_u8(cb, 0x09); emit_u8(cb, 0xD8);
+    x86_pool_or_const(cb, st->ctx, X86_RAX, X86_POOL_BOOL_BITS);
 
     int xd = x86_cache_dest_reg(cache, cb, st->d, xa, xb);
     if (xd < 0) JIT_FATAL("cache full: logical dst=%d (pc=%d op=%d)", st->d, st->pc, st->op);
@@ -1091,10 +1073,8 @@ static void loop_emit_arith_base(X86LoopBodyState* st) {
 
     x86_emit_movq_rax_xmm(cb, xd);                                   // rax = operand bits (for the guard)
 
-    if (st->op == OP_NEG) {                                          // 0 - a via scratch
-        x86_emit_sse66_rr(cb, 0x57, XMM_SCRATCH, XMM_SCRATCH);       // xorpd scratch, scratch
-        x86_emit_sse_arith_rr(cb, 0x5C, XMM_SCRATCH, xd);            // subsd scratch, xd
-        x86_emit_sse66_rr(cb, 0x28, xd, XMM_SCRATCH);                // xd = -a
+    if (st->op == OP_NEG) {                                          // one-instruction pooled sign flip
+        x86_pool_xor_sign_mask(cb, st->ctx, xd);                    // xd = -a (bit-exact)
     } else if (is_one_arg) {                                         // INC/DEC with the 1.0 slot
         uint8_t aop = (st->op == OP_INC) ? 0x58 : 0x5C;              // addsd / subsd
         x86_emit_sse_arith_mem(cb, aop, xd, x86_slot_disp(st->const_slot));  // xd op= 1.0

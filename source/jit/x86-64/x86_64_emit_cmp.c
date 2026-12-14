@@ -98,7 +98,7 @@ static void func_emit_cmp_base(X86FuncEmitState* st) {
         int xd = x86_cache_dest_reg(cache, cb, st->d, -1, -1);       // prefer d's home
         if (xd < 0) JIT_FATAL("cache full: base cmp dest=%d (func=%d pc=%d)",
                               st->d, st->func_idx, st->pc);
-        x86_emit_cmp_box_result(cb, xd, setcc);                      // boxed MAKE_BOOL into xd
+        x86_emit_cmp_box_result_pooled(cb, st->ctx, xd, setcc);      // pooled MAKE_BOOL into xd
         x86_cache_put(cache, xd, st->d);                             // xd now holds the result
         return;
     }
@@ -115,7 +115,7 @@ static void func_emit_cmp_base(X86FuncEmitState* st) {
     int xd = x86_cache_dest_reg(cache, cb, st->d, -1, -1);           // pick a destination xmm
     if (xd < 0) JIT_FATAL("cache full: base cmp dest=%d (func=%d pc=%d)",
                           st->d, st->func_idx, st->pc);
-    x86_emit_cmp_box_result(cb, xd,                                  // al holds "equal";
+    x86_emit_cmp_box_result_pooled(cb, st->ctx, xd,                  // al holds "equal";
                             (st->op == OP_CMP_EQ || st->op == OP_CMP_EQ_NUM)  // box !al for neq:
                             ? 0x95 : 0x94);                          // setne reads zf=0 when al!=0
     x86_cache_put(cache, xd, st->d);                                 // xd now holds the result

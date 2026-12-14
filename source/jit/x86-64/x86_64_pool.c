@@ -222,6 +222,47 @@ void x86_pool_arith_one(CodeBuf* cb, JITContext* ctx, uint8_t sse_op, int dst) {
     memcpy(cb->buf + at, &disp, 4);                           // patch disp32
 }
 
+// emits or r64, [rip+pool const] — one instruction bool/nan box
+void x86_pool_or_const(CodeBuf* cb, JITContext* ctx, int dst, int pool_const) {
+    if (!x86_pool_reachable(ctx, cb)) {                          // scratch buffer: stage via r11
+        x86_pool_load_const(cb, ctx, X86_R11, pool_const);       // r11 = constant bits
+        emit_u8(cb, 0x4C); emit_u8(cb, 0x09);                    // or dst, r11 (rex.b + rex.r)
+        emit_u8(cb, 0xC0 | ((X86_R11 & 7) << 3) | (dst & 7));    // modrm: r11, dst
+        return;
+    }
+    emit_u8(cb, 0x48 | ((dst >= 8) ? 0x04 : 0));                 // rex.w (+ rex.r for r8-r15)
+    emit_u8(cb, 0x0B);                                           // or r64, r/m64
+    emit_u8(cb, 0x05 | ((dst & 7) << 3));                        // modrm: reg=dst, [rip+disp32]
+    size_t at = cb->len;                                          // disp32 field offset
+    emit_i32(cb, 0);                                             // placeholder
+    uint64_t target = ctx->pool_off + (size_t)pool_const * 8;    // pool qword offset
+    uint64_t next = cb->len;                                      // rip == end of instruction
+    int64_t disp = (int64_t)(ctx->code + target) - (int64_t)(cb->buf + next);
+    if (disp < INT32_MIN || disp > INT32_MAX)                     // cannot happen on one page
+        JIT_FATAL("pool or out of range in x86-64 backend");
+    memcpy(cb->buf + at, &disp, 4);                               // patch disp32
+}
+
+// emits cmp r64, [rip+pool const] — one instruction instead of load + cmp
+void x86_pool_cmp_const(CodeBuf* cb, JITContext* ctx, int reg, int pool_const) {
+    if (!x86_pool_reachable(ctx, cb)) {                          // scratch buffer: stage via r11
+        x86_pool_load_const(cb, ctx, X86_R11, pool_const);       // r11 = constant bits
+        x86_emit_cmp_r64(cb, reg, X86_R11);                      // cmp reg, r11
+        return;
+    }
+    emit_u8(cb, 0x48 | ((reg >= 8) ? 0x04 : 0));                 // rex.w (+ rex.r for r8-r15)
+    emit_u8(cb, 0x3B);                                           // cmp r64, r/m64
+    emit_u8(cb, 0x05 | ((reg & 7) << 3));                        // modrm: reg, [rip+disp32]
+    size_t at = cb->len;                                          // disp32 field offset
+    emit_i32(cb, 0);                                             // placeholder
+    uint64_t target = ctx->pool_off + (size_t)pool_const * 8;    // pool qword offset
+    uint64_t next = cb->len;                                      // rip == end of instruction
+    int64_t disp = (int64_t)(ctx->code + target) - (int64_t)(cb->buf + next);
+    if (disp < INT32_MIN || disp > INT32_MAX)                     // cannot happen on one page
+        JIT_FATAL("pool cmp out of range in x86-64 backend");
+    memcpy(cb->buf + at, &disp, 4);                               // patch disp32
+}
+
 // emits ucomisd xmm_a, [rip+pool zero slot]; false when the pool is unreachable
 bool x86_pool_ucomisd_zero(CodeBuf* cb, JITContext* ctx, int xmm_a) {
     if (!x86_pool_reachable(ctx, cb))                     // scratch buffer: caller falls back

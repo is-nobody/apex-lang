@@ -217,9 +217,8 @@ void x86_func_emit_jump(X86FuncEmitState* st) {
             int xa = x86_cache_load(cache, cb, st->a);
             if (xa < 0) JIT_FATAL("cache full: JUMP_IF_NONE a=%d (pc=%d)", st->a, st->pc);
             x86_emit_movq_rax_xmm(cb, xa);                           // rax = raw 64-bit value
-            x86_emit_movabs_r11(cb, X86_NONE_BITS);                  // r11 = NONE bit pattern
-            x86_emit_cmp_rax_r11(cb);                                // cmp rax, r11
-            prepare_jump_target(st, st->d);
+            prepare_jump_target(st, st->d);                          // snapshot / flush cache
+            x86_pool_cmp_const(cb, st->ctx, X86_RAX, X86_POOL_NONE_BITS);  // cmp rax, [rip+none]
             emit_jcc_fixup(st, 0x84);                                // je rel32
             st->did_flush = true;
             break;
@@ -228,9 +227,8 @@ void x86_func_emit_jump(X86FuncEmitState* st) {
             int xa = x86_cache_load(cache, cb, st->a);
             if (xa < 0) JIT_FATAL("cache full: JUMP_IF_NOT_NONE a=%d (pc=%d)", st->a, st->pc);
             x86_emit_movq_rax_xmm(cb, xa);
-            x86_emit_movabs_r11(cb, X86_NONE_BITS);
-            x86_emit_cmp_rax_r11(cb);
-            prepare_jump_target(st, st->d);
+            prepare_jump_target(st, st->d);                          // snapshot / flush cache
+            x86_pool_cmp_const(cb, st->ctx, X86_RAX, X86_POOL_NONE_BITS);  // cmp rax, [rip+none]
             emit_jcc_fixup(st, 0x85);                                // jne rel32
             st->did_flush = true;
             break;

@@ -124,6 +124,10 @@ void x86_pool_load_vm(CodeBuf* cb, JITContext* ctx, int dst);
 void x86_pool_xor_sign_mask(CodeBuf* cb, JITContext* ctx, int dst);
 // emits <op>sd dst, [rip+one bits] — one-instruction unit add/sub (strict-tier INC/DEC)
 void x86_pool_arith_one(CodeBuf* cb, JITContext* ctx, uint8_t sse_op, int dst);
+// emits cmp r64, [rip+pool const] — one-instruction none/bool compare
+void x86_pool_cmp_const(CodeBuf* cb, JITContext* ctx, int reg, int pool_const);
+// emits or r64, [rip+pool const] — one-instruction bool/nan box
+void x86_pool_or_const(CodeBuf* cb, JITContext* ctx, int dst, int pool_const);
 // emits ucomisd xmm_a, [rip+pool zero slot]; true when the pooled form was emitted
 bool x86_pool_ucomisd_zero(CodeBuf* cb, JITContext* ctx, int xmm_a);
 
