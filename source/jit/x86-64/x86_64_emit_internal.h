@@ -277,6 +277,7 @@ typedef struct X86FuncEmitState {
     bool             func_has_backward_jump;                         // any jump present (disables dead-store elim)
 
     const uint64_t*  nonref_masks;                                  // per-pc NONREF bitmask, NULL when untracked
+    const uint64_t*  mustref_masks;                               // per-pc MUSTREF bitmask, NULL when untracked
     const uint64_t*  live_out_masks;                               // per-pc LIVE-OUT bitmask, NULL when untracked
     uint64_t         cleanup_keep_mask;                            // slots the exit walk/cleanup still reads
     uint64_t         ret_transfer_mask;                             // returned slot whose ref transfers to the caller
@@ -433,6 +434,7 @@ void x86_func_emit_call (X86FuncEmitState* st);                      // OP_CALL_
 void x86_func_emit_basic(X86FuncEmitState* st);                      // standard-opcode tier helpers
 void x86_func_emit_pre_decref(X86FuncEmitState* st);                 // release dest before a raw store
 bool x86_slot_proved_nonref(const X86FuncEmitState* st, int slot);   // nonref dataflow gate for calls
+bool x86_slot_proved_mustref(const X86FuncEmitState* st, int slot);  // mustref dataflow gate for stores
 bool x86_func_call_needs_check(X86FuncEmitState* st);                // strict/interpreted callee?
 void x86_func_emit_call_checked(X86FuncEmitState* st, int argc);     // checked args-stack call
 bool x86_func_emit_table_get_const_inline(X86FuncEmitState* st);      // basic tier: inline tier-0 walk

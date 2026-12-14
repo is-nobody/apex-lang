@@ -213,6 +213,30 @@ void x86_func_emit_pre_decref(X86FuncEmitState* st) {
     XmmCache* cache = st->cache;
     if (st->d < 0 || st->d >= JIT_MAX_SLOTS) return;               // no dest slot
 
+    bool mustref = x86_slot_proved_mustref(st, st->d);              // dataflow: surely tagged?
+    if (mustref && cache->slot_reg[st->d] < 0) {                    // memory-backed mustref: skip
+        // the (v & qnan) == qnan test always passes: emit the plain release.
+        // dirty slots must still publish + the call still clobbers xmm mappings.
+        for (int i = 0; i < XMM_CACHE_REGS; i++) {                  // spill every dirty slot
+            int s = cache->reg_slot[i];
+            if (s < 0 || !cache->slot_dirty[s]) continue;
+            x86_emit_movsd_store(cb, i, x86_slot_disp(s));
+        }
+        x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(st->d));   // rax = old value
+#if defined(_WIN32) || defined(_WIN64)
+        x86_emit_mov_r64_r64(cb, X86_RCX, X86_RAX);                 // win64: rcx = old value
+#else
+        x86_emit_mov_r64_r64(cb, X86_RDI, X86_RAX);                 // sysv: rdi = old value
+#endif
+        x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&value_decref);
+        for (int i = 0; i < XMM_CACHE_REGS; i++) {                  // rebuild every mapping
+            int s = cache->reg_slot[i];
+            if (s < 0) continue;
+            x86_emit_movsd_load(cb, i, x86_slot_disp(s));
+        }
+        return;                                                     // no branch to skip
+    }
+
     int xd = cache->slot_reg[st->d];                                // dest's cache home
     if (xd >= 0) x86_emit_movq_gpr_xmm(cb, X86_RAX, xd);            // rax = current bits
     else         x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(st->d));  // from memory
@@ -272,16 +296,44 @@ static void func_drop_slot_cache(X86FuncEmitState* st, int slot) {
 }
 
 // emits the refcount-aware slot store shared by MOVE / LOAD_GLOBAL
-static void func_emit_owned_store_body(X86FuncEmitState* st, int v_reg) {
+static void func_emit_owned_store_body(X86FuncEmitState* st, int v_reg, int new_slot) {
     CodeBuf* cb = st->cb;
     func_drop_slot_cache(st, st->d);                                // d changes below
     x86_emit_mov_r64_r64(cb, BARG0, X86_RCX);                        // arg0 = old (rcx staged by
     x86_emit_store_r64_rbp(cb, v_reg, x86_slot_disp(st->d));        // the caller). publish BEFORE
-    size_t old_skip = func_emit_tagged_branch(st, X86_RCX, 0x85);    // jne skip (old plain). the
-    x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&value_decref);  // store must run on both
-    int32_t rel = (int32_t)cb->len - (int32_t)(old_skip + 4);        // paths; old is already
-    memcpy(cb->buf + old_skip, &rel, 4);                             // staged in the arg reg
+    // dataflow shortcuts: the runtime tag tests are provably one-sided here
+    bool old_nonref = x86_slot_proved_nonref(st, st->d);             // old plain: decref is no-op
+    bool new_nonref = x86_slot_proved_nonref(st, new_slot);           // source proven plain
+    if (old_nonref && new_nonref) return;                            // both plain: raw store done
 
+    if (old_nonref) {                                               // old plain, new maybe-tagged
+        x86_emit_load_r64_rbp(cb, BARG0, x86_slot_disp(st->d));     // arg0 = new value (reload:
+        x86_emit_mov_r64_r64(cb, v_reg, BARG0);                     // the decref path above may
+        size_t new_skip = func_emit_tagged_branch(st, v_reg, 0x85);  // jne done (new plain). have
+                                                                     // clobbered every caller-saved
+        x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&jit_incref_value);  // pair masked v)
+        int32_t rel = (int32_t)cb->len - (int32_t)(new_skip + 4);     // .done:
+        memcpy(cb->buf + new_skip, &rel, 4);                         // patch skip jump
+        x86_cache_clear(st->cache);                                 // tagged paths call out:
+        st->did_flush = true;                                       // emit loop must not flush
+        return;                                                     // xmm regs are clobbered
+    }
+
+    bool old_mustref = x86_slot_proved_mustref(st, st->d);           // dataflow: surely tagged
+    if (old_mustref) {                                              // test always passes
+        x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&value_decref);  // release old
+    } else {                                                         // unknown: test, then call
+        size_t old_skip = func_emit_tagged_branch(st, X86_RCX, 0x85); // jne skip (old plain). the
+        x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&value_decref);  // store must run on both
+        int32_t rel = (int32_t)cb->len - (int32_t)(old_skip + 4);     // paths; old is already
+        memcpy(cb->buf + old_skip, &rel, 4);                        // staged in the arg reg
+    }
+
+    if (new_nonref) {                                               // new proven plain: no incref
+        x86_cache_clear(st->cache);                                 // tagged paths call out:
+        st->did_flush = true;                                        // emit loop must not flush
+        return;                                                      // xmm regs are clobbered
+    }
     x86_emit_load_r64_rbp(cb, BARG0, x86_slot_disp(st->d));         // arg0 = new value (reloaded:
     x86_emit_mov_r64_r64(cb, v_reg, BARG0);                          // the decref call above may
     size_t new_skip = func_emit_tagged_branch(st, v_reg, 0x85);      // jne done (new plain). have
@@ -289,7 +341,7 @@ static void func_emit_owned_store_body(X86FuncEmitState* st, int v_reg) {
                                                                      // register, v_reg included)
     x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&jit_incref_value);  // pair masked v)
 
-    rel = (int32_t)cb->len - (int32_t)(new_skip + 4);                // .done:
+    int32_t rel = (int32_t)cb->len - (int32_t)(new_skip + 4);         // .done:
     memcpy(cb->buf + new_skip, &rel, 4);                             // patch skip jump
     x86_cache_clear(st->cache);                                     // tagged paths call out:
     st->did_flush = true;                                           // emit loop must not flush
@@ -299,12 +351,34 @@ static void func_emit_owned_store_body(X86FuncEmitState* st, int v_reg) {
 static void func_emit_move_inline(X86FuncEmitState* st) {
     CodeBuf* cb = st->cb;
     if (st->d == st->a) return;                                      // self-move is a no-op
+
+    // ownership transfer: when the source slot is dead after this move, its
+    // owned reference simply changes hands - no decref, no incref, no tag tests
+    if (st->live_out_masks && st->a >= 0 && st->a < 64 &&
+        !x86_slot_live_after(st, st->pc, st->a)) {
+        XmmCache* cache = st->cache;
+        x86_cache_flush(cache, cb);                                  // publish dirty slots first
+        int xa = cache->slot_reg[st->a];                             // source cached?
+        if (xa >= 0 && cache->slot_dirty[st->a]) {                    // dirty source: memory stale
+            x86_emit_movsd_store(cb, xa, x86_slot_disp(st->a));      // publish the real value
+            cache->slot_dirty[st->a] = false;
+        }
+        func_drop_slot_cache(st, st->d);                            // dest mapping goes stale
+        func_drop_slot_cache(st, st->a);                             // source now holds NONE
+        st->did_flush = true;                                        // emit loop must not flush
+        x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(st->a));    // rax = src value
+        x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(st->d));    // frame[d] = rax
+        x86_pool_load_const(cb, st->ctx, X86_RCX, X86_POOL_NONE_BITS); // rcx = NONE bits
+        x86_emit_store_r64_rbp(cb, X86_RCX, x86_slot_disp(st->a));   // frame[a] = none
+        return;                                                      // transfer complete
+    }
+
     x86_cache_flush(st->cache, cb);                                  // publish dirty slots FIRST:
     func_drop_slot_cache(st, st->d);                                // operands must read memory
     st->did_flush = true;                                           // emit loop must not flush
     x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(st->a));        // rax = src value
     x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(st->d));        // rcx = old dst value
-    func_emit_owned_store_body(st, X86_RAX);                         // dec old, store, inc new
+    func_emit_owned_store_body(st, X86_RAX, st->a);                   // dec old, store, inc new
 }
 
 // basic tier: OP_LOAD_GLOBAL lowered inline
@@ -326,7 +400,7 @@ static void func_emit_load_global_inline(X86FuncEmitState* st) {
                            (int32_t)offsetof(VM, globals));          // rax = globals base
     x86_emit_load_r64_base(cb, X86_RAX, X86_RAX, (int32_t)goff);     // rax = globals[idx]
     x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(st->d));        // rcx = old dst value
-    func_emit_owned_store_body(st, X86_RAX);                          // dec old, store, inc new
+    func_emit_owned_store_body(st, X86_RAX, -1);                      // dec old, store, inc new
 }
 
 // basic tier: OP_STORE_GLOBAL lowered inline
@@ -343,27 +417,46 @@ static void func_emit_store_global_inline(X86FuncEmitState* st) {
         return;
     }
     x86_cache_flush(st->cache, cb);                                  // publish stale dirty slots
+    // dataflow proofs on the stored slot: a plain source needs no incref test
+    bool src_nonref = x86_slot_proved_nonref(st, st->d);              // stored value proven plain
+    bool src_mustref = x86_slot_proved_mustref(st, st->d);             // stored value surely tagged
     emit_load_vm(st, X86_RCX);                                       // rcx = vm
     x86_emit_load_r64_base(cb, X86_RDX, X86_RCX,
                            (int32_t)offsetof(VM, globals));          // rdx = globals base
     x86_emit_load_r64_base(cb, X86_RCX, X86_RDX, (int32_t)goff);     // rcx = old global value
     x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(st->d));        // rax = src value
-    size_t old_skip = func_emit_tagged_branch(st, X86_RCX, 0x85);    // jne skip (old plain)
-    x86_emit_load_r64_base(cb, BARG0, X86_RDX, (int32_t)goff);        // arg0 = old global value
-    x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&value_decref);  // release old heap object
-    int32_t rel = (int32_t)cb->len - (int32_t)(old_skip + 4);        // .skip:
-    memcpy(cb->buf + old_skip, &rel, 4);                             // patch skip jump
-    emit_load_vm(st, X86_RCX);                                       // rcx = vm (call clobbered)
-    x86_emit_load_r64_base(cb, X86_RDX, X86_RCX,
-                           (int32_t)offsetof(VM, globals));          // rdx = globals base (reload)
-    x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(st->d));        // rax = src (call clobbered)
-    x86_emit_store_r64_base(cb, X86_RDX, X86_RAX, (int32_t)goff);    // globals[idx] = src
-    x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(st->d));        // reload src (and/cmp masks)
-    size_t new_skip = func_emit_tagged_branch(st, X86_RAX, 0x85);    // jne done (new plain)
-    x86_emit_load_r64_rbp(cb, BARG0, x86_slot_disp(st->d));         // arg0 = new value (reload)
-    x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&jit_incref_value);  // bump refcount
-    rel = (int32_t)cb->len - (int32_t)(new_skip + 4);                // .done:
-    memcpy(cb->buf + new_skip, &rel, 4);                             // patch skip jump
+    size_t old_skip = 0;                                             // 0: no skip jump emitted
+    if (src_nonref) {                                                // both plain: store only
+        x86_emit_store_r64_base(cb, X86_RDX, X86_RAX, (int32_t)goff); // globals[idx] = src
+        x86_cache_clear(st->cache);                                  // tagged path may still call
+        st->did_flush = true;                                        // the decref below
+    } else {
+        old_skip = func_emit_tagged_branch(st, X86_RCX, 0x85);        // jne skip (old plain)
+        x86_emit_load_r64_base(cb, BARG0, X86_RDX, (int32_t)goff);    // arg0 = old global value
+        x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&value_decref);  // release old heap object
+        if (old_skip) {                                              // patch when emitted
+            int32_t rel = (int32_t)cb->len - (int32_t)(old_skip + 4); // .skip:
+            memcpy(cb->buf + old_skip, &rel, 4);                     // patch skip jump
+        }
+        emit_load_vm(st, X86_RCX);                                   // rcx = vm (call clobbered)
+        x86_emit_load_r64_base(cb, X86_RDX, X86_RCX,
+                               (int32_t)offsetof(VM, globals));      // rdx = globals base (reload)
+        x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(st->d));    // rax = src (call clobbered)
+        x86_emit_store_r64_base(cb, X86_RDX, X86_RAX, (int32_t)goff); // globals[idx] = src
+        if (src_mustref) {                                           // new surely tagged:
+            x86_emit_load_r64_rbp(cb, BARG0, x86_slot_disp(st->d));  // arg0 = new value
+            x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&jit_incref_value);  // bump, no test
+            x86_cache_clear(st->cache);                             // call clobbered xmm
+            st->did_flush = true;                                   // emit loop must not flush
+            return;
+        }
+        x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(st->d));    // reload src (and/cmp masks)
+        size_t new_skip = func_emit_tagged_branch(st, X86_RAX, 0x85); // jne done (new plain)
+        x86_emit_load_r64_rbp(cb, BARG0, x86_slot_disp(st->d));      // arg0 = new value (reload)
+        x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&jit_incref_value);  // bump refcount
+        int32_t rel = (int32_t)cb->len - (int32_t)(new_skip + 4);    // .done:
+        memcpy(cb->buf + new_skip, &rel, 4);                         // patch skip jump
+    }
     x86_cache_clear(st->cache);                                     // tagged paths call out:
     st->did_flush = true;                                           // emit loop must not flush
 }                                                                    // xmm regs are clobbered
@@ -1098,7 +1191,7 @@ static void func_emit_table_get_dyn_inline(X86FuncEmitState* st, uint64_t fn) {
     none_at = cb->len; emit_i32(cb, 0);
 
     x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(st->d));        // rcx = old dst value
-    func_emit_owned_store_body(st, X86_RAX);                         // dec old, store, inc new
+    func_emit_owned_store_body(st, X86_RAX, -1);                     // dec old, store, inc new
     emit_u8(cb, 0xE9);                                               // jmp done
     size_t done = cb->len; emit_i32(cb, 0);
 

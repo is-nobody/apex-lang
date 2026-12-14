@@ -330,6 +330,12 @@ bool x86_slot_proved_nonref(const X86FuncEmitState* st, int slot) {
            ((st->nonref_masks[st->pc - st->start] >> slot) & 1ULL) != 0;
 }
 
+// true when the dataflow proved frame[slot] holds a tagged (refcounted) value at st->pc
+bool x86_slot_proved_mustref(const X86FuncEmitState* st, int slot) {
+    return st->mustref_masks && slot >= 0 && slot < 64 &&
+           ((st->mustref_masks[st->pc - st->start] >> slot) & 1ULL) != 0;
+}
+
 // merge/call-site cache flush that only publishes slots somebody still reads
 void x86_func_flush_live(X86FuncEmitState* st) {
     if (!st->live_out_masks) {                                     // no liveness: exact old behaviour
@@ -337,7 +343,9 @@ void x86_func_flush_live(X86FuncEmitState* st) {
         return;
     }
     uint64_t keep = st->live_out_masks[st->pc - st->start];        // live-out at the site
-    x86_cache_flush_keep(st->cache, st->cb, keep);                 // store dirty & live only
+    if (st->basic_mode)                                            // basic tier: the exit walk may
+        keep |= st->cleanup_keep_mask;                              // still release not-live slots
+    x86_cache_flush_keep(st->cache, st->cb, keep);                 // store dirty & kept only
 }
 
 // fills the use/def slot masks for one instruction of a pure-tier body
@@ -441,6 +449,233 @@ static uint64_t* compute_pure_live_out(BytecodeChunk* chunk, int start, int end)
 
     for (int i = 0; i < n; i++)                                   // per-pc use/def once
         pure_use_def_masks(&chunk->code[start + i], &use[i], &def[i]);
+
+    bool changed = true;                                          // iterate to fixpoint
+    while (changed) {
+        changed = false;
+        for (int i = n - 1; i >= 0; i--) {                        // backward order converges fast
+            int pc = start + i;
+            Instruction* inst = &chunk->code[pc];
+            uint64_t out = 0;                                     // union over successors
+
+            int t = branch_target_of(inst);                       // classic branch target
+            if (t >= 0) {                                         // includes match jumps (op0)
+                if (t >= start && t < end)
+                    out |= live_in[t - start];                    // target edge
+                if (!op_is_terminator(inst->opcode) && pc + 1 < end)
+                    out |= live_in[pc + 1 - start];               // fall-through edge
+            } else if (!op_is_terminator(inst->opcode) && pc + 1 < end) {
+                out |= live_in[pc + 1 - start];                   // plain fall-through
+            }
+
+            // dispatch opcodes: every case target is a successor
+            if (inst->opcode == OP_JUMP_TABLE) {
+                int idx = inst->operands[2];
+                if (idx >= 0 && idx < chunk->const_count &&
+                    chunk->constants[idx].type == CONST_JUMP_TABLE) {
+                    for (int k = 0; k < chunk->constants[idx].jump_table.count; k++) {
+                        int kt = chunk->constants[idx].jump_table.addresses[k];
+                        if (kt >= start && kt < end) out |= live_in[kt - start];
+                    }
+                }
+            } else if (inst->opcode == OP_SWITCH_STR || inst->opcode == OP_SWITCH_NUM) {
+                int idx = inst->operands[1];
+                if (idx >= 0 && idx < chunk->const_count) {
+                    Constant* c = &chunk->constants[idx];
+                    if (inst->opcode == OP_SWITCH_STR && c->type == CONST_STR_SWITCH) {
+                        for (int k = 0; k <= c->str_switch.mask; k++) {
+                            int kt = c->str_switch.entries[k].target;
+                            if (kt >= start && kt < end) out |= live_in[kt - start];
+                        }
+                        int dt = c->str_switch.default_pc;        // default arm
+                        if (dt >= start && dt < end) out |= live_in[dt - start];
+                    } else if (inst->opcode == OP_SWITCH_NUM && c->type == CONST_NUM_SWITCH) {
+                        for (int k = 0; k <= c->num_switch.mask; k++) {
+                            int kt = c->num_switch.entries[k].target;
+                            if (kt >= start && kt < end) out |= live_in[kt - start];
+                        }
+                        int dt = c->num_switch.default_pc;
+                        if (dt >= start && dt < end) out |= live_in[dt - start];
+                    }
+                }
+            }
+
+            if (out != live_out[i]) {                             // state grew
+                live_out[i] = out;
+                changed = true;
+            }
+            uint64_t in = use[i] | (live_out[i] & ~def[i]);       // standard liveness transfer
+            if (in != live_in[i]) {
+                live_in[i] = in;
+                changed = true;
+            }
+        }
+    }
+
+    free(live_in);
+    free(use);
+    free(def);
+    return live_out;                                              // caller frees
+}
+
+// fills the use/def slot masks for one instruction of a basic-tier body
+static void basic_use_def_masks(Instruction* inst, uint64_t* use, uint64_t* def) {
+    int d = inst->operands[0];
+    int a = inst->operands[1];
+    int b = inst->operands[2];
+    *use = 0;
+    *def = 0;
+#define USE_BIT(r) do { if ((r) >= 0 && (r) < 64) *use |= (1ULL << (r)); } while (0)
+#define DEF_BIT(r) do { if ((r) >= 0 && (r) < 64) *def |= (1ULL << (r)); } while (0)
+    switch (inst->opcode) {
+        // pure-tier shapes shared with the basic tier
+        case OP_MOVE:                                            // reads a, writes d
+            USE_BIT(a); DEF_BIT(d);
+            break;
+        case OP_LOAD_NUM_IMM: case OP_LOAD_NUM:                  // pure producers
+        case OP_LOAD_BOOL: case OP_LOAD_NONE: case OP_LOAD_CONST:
+            DEF_BIT(d);
+            break;
+        case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_MOD:
+        case OP_CMP_EQ: case OP_CMP_NEQ:
+        case OP_CMP_EQ_NUM: case OP_CMP_NEQ_NUM:
+        case OP_CMP_LT: case OP_CMP_GT: case OP_CMP_LTE: case OP_CMP_GTE:
+        case OP_AND: case OP_OR:
+            USE_BIT(a); USE_BIT(b); DEF_BIT(d);
+            break;
+        case OP_ADD_IMM: case OP_SUB_IMM: case OP_MUL_IMM:       // b is an immediate
+        case OP_DIV_IMM: case OP_MOD_IMM: case OP_NEG:
+            USE_BIT(a); DEF_BIT(d);
+            break;
+        case OP_INC: case OP_DEC:                                // read-modify-write of d
+            USE_BIT(d); DEF_BIT(d);
+            break;
+        case OP_RETURN: case OP_RETURN_NUM: case OP_RETURN_BOOL: // reads d
+            USE_BIT(d);
+            break;
+        case OP_RETURN_NUM_IMM: case OP_RETURN_NONE:             // constant exits
+            break;
+        case OP_JUMP_IF_FALSE:                                   // reads a
+        case OP_JUMP_IF_NONE: case OP_JUMP_IF_NOT_NONE:
+            USE_BIT(a);
+            break;
+        case OP_JUMP_IF_EQ: case OP_JUMP_IF_NEQ:                 // reads a, b
+        case OP_JUMP_IF_EQ_NUM: case OP_JUMP_IF_NEQ_NUM:
+        case OP_JUMP_IF_LT: case OP_JUMP_IF_GT:
+        case OP_JUMP_IF_LTE: case OP_JUMP_IF_GTE:
+            USE_BIT(a); USE_BIT(b);
+            break;
+        case OP_JUMP_IF_EQ_IMM: case OP_JUMP_IF_NEQ_IMM:         // reads a, b is imm
+        case OP_JUMP_IF_LT_IMM: case OP_JUMP_IF_GT_IMM:
+        case OP_JUMP_IF_LTE_IMM: case OP_JUMP_IF_GTE_IMM:
+            USE_BIT(a);
+            break;
+        case OP_JUMP_MATCH_NUM: case OP_JUMP_MATCH_STR:          // subject in op1
+        case OP_JUMP_MATCH_BOOL: case OP_JUMP_MATCH_NONE:
+            USE_BIT(a);
+            break;
+        case OP_JUMP_TABLE:                                      // subject in op0
+        case OP_SWITCH_STR: case OP_SWITCH_NUM:
+            USE_BIT(d);
+            break;
+        // basic-tier-only shapes
+        case OP_CONCAT:                                          // reads both, writes d
+            USE_BIT(a); USE_BIT(b); DEF_BIT(d);
+            break;
+        case OP_TABLE_GET: case OP_TABLE_GET_NUM:                // table + key, writes d
+        case OP_TABLE_SET: case OP_TABLE_SET_NUM:                 // table + key
+            USE_BIT(a); USE_BIT(b); DEF_BIT(d);
+            break;
+        case OP_TABLE_GET_INT:                                   // table in a, imm index
+            USE_BIT(a); DEF_BIT(d);
+            break;
+        case OP_TABLE_SET_INT: case OP_TABLE_SET_CONST:          // table + value regs
+            USE_BIT(a); USE_BIT(b);
+            break;
+        case OP_TABLE_GET_CONST:                                 // table in a, imm key
+            USE_BIT(a); DEF_BIT(d);
+            break;
+        case OP_TABLE_GET_KEY_STR: {                             // table and packed number
+            int num_reg = b & 0xFFFF;                             // packed number register
+            USE_BIT(a); USE_BIT(num_reg); DEF_BIT(d);
+            break;
+        }
+        case OP_TABLE_SET_KEY_STR: {                             // table, value, packed number
+            int num_reg = b & 0xFFFF;                             // packed number register
+            USE_BIT(d); USE_BIT(a); USE_BIT(num_reg);
+            break;
+        }
+        case OP_TABLE_APPEND:                                    // table + value regs
+            USE_BIT(d); USE_BIT(a);
+            break;
+        case OP_NEW_TABLE: case OP_LOAD_TABLE:                   // producers
+            DEF_BIT(d);
+            break;
+        case OP_LOAD_GLOBAL:                                     // reads none, writes d
+            DEF_BIT(d);
+            break;
+        case OP_STORE_GLOBAL:                                    // reads d (the source slot)
+            USE_BIT(d);
+            break;
+        case OP_FOR_INIT:                                        // start/end/step regs
+            USE_BIT(d); USE_BIT(a); USE_BIT(b);
+            break;
+        case OP_FOR_NEXT: case OP_FOR_NEXT_LOOP:                 // counter slot is rewritten
+            USE_BIT(d); DEF_BIT(d);
+            break;
+        case OP_TABLE_ITER_INIT:                                 // table reg in d
+            USE_BIT(d);
+            break;
+        case OP_TABLE_ITER_NEXT:                                 // var reg rewritten
+            USE_BIT(d); DEF_BIT(d);
+            break;
+        case OP_POP_ITER: case OP_POP_TABLE_ITER:                // depth bookkeeping only
+            break;
+        case OP_CALL_0:                                          // writes d
+            DEF_BIT(d);
+            break;
+        case OP_CALL_1:                                          // arg in b
+            USE_BIT(b); DEF_BIT(d);
+            break;
+        case OP_CALL_2:                                          // args in b, b+1
+            USE_BIT(b); USE_BIT(b + 1); DEF_BIT(d);
+            break;
+        case OP_PUSH_ARG:                                        // pushes d
+            USE_BIT(d);
+            break;
+        case OP_CALL_BUILTIN: case OP_ASYNC_CALL_BUILTIN:        // writes d, stack args
+            DEF_BIT(d);
+            break;
+        case OP_CALL: case OP_ASYNC_CALL:                        // coroutine calls: args already staged
+            DEF_BIT(d);
+            break;
+        case OP_JUMP:                                            // no operands
+        case OP_HALT:
+            break;
+        default:                                                 // unhandled: assume all live
+            *use = ~0ULL;
+            break;
+    }
+#undef USE_BIT
+#undef DEF_BIT
+}
+
+// computes per-pc LIVE-OUT bitmasks for a basic-tier function body, or NULL
+static uint64_t* compute_basic_live_out(BytecodeChunk* chunk, int start, int end) {
+    int n = end - start;
+    if (n <= 0) return NULL;
+
+    uint64_t* live_in  = (uint64_t*)calloc((size_t)n, sizeof(uint64_t));   // dead at exits
+    uint64_t* live_out = (uint64_t*)calloc((size_t)n, sizeof(uint64_t));
+    uint64_t* use      = (uint64_t*)malloc(sizeof(uint64_t) * (size_t)n);
+    uint64_t* def      = (uint64_t*)malloc(sizeof(uint64_t) * (size_t)n);
+    if (!live_in || !live_out || !use || !def) {
+        free(live_in); free(live_out); free(use); free(def);
+        return NULL;                                              // oom: caller keeps full flushes
+    }
+
+    for (int i = 0; i < n; i++)                                   // per-pc use/def once
+        basic_use_def_masks(&chunk->code[start + i], &use[i], &def[i]);
 
     bool changed = true;                                          // iterate to fixpoint
     while (changed) {
@@ -960,6 +1195,10 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
     if (pure_tier_fn && nregs <= 64 && range_size <= 4096)
         live_masks = compute_pure_live_out(chunk, start, end);
 
+    // basic-tier LIVE-OUT dataflow: dead sources enable ownership-transfer moves
+    if (basic_mode && nregs <= 64 && range_size <= 4096 && !live_masks)
+        live_masks = compute_basic_live_out(chunk, start, end);
+
     // slots that may still hold a refcounted value at any return site
     uint64_t exit_ref_mask = 0;                                      // 0 without dataflow
     uint64_t exit_must_mask = 0;                                     // AND over return sites
@@ -1110,11 +1349,19 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
         if (sparse) {
             if (sparse_mask != 0) {
                 x86_pool_load_const(cb, ctx, X86_RAX, X86_POOL_NONE_BITS);  // rax = none bits
-                uint64_t bits = sparse_mask;
-                while (bits) {                                           // one store per walk bit
-                    int s = __builtin_ctzll(bits);
-                    bits &= bits - 1;
-                    x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(s));  // frame[s] = none
+                x86_emit_movq_xmm_rax(cb, XMM_SCRATCH);                   // xmm15 = none bits
+                while (sparse_mask) {                                     // pair adjacent set bits
+                    int s = __builtin_ctzll(sparse_mask);                 // lowest remaining slot
+                    if ((sparse_mask >> (s + 1)) & 1ULL) {                // neighbour also in the set:
+                        // movups [rbp+disp32], xmm15 — both qwords in one store
+                        emit_u8(cb, 0x44); emit_u8(cb, 0x0F); emit_u8(cb, 0x11);
+                        emit_u8(cb, 0x85 | ((XMM_SCRATCH & 7) << 3));     // modrm: xmm15, [rbp+disp32]
+                        emit_i32(cb, x86_slot_disp(s + 1));               // base of the pair
+                        sparse_mask &= ~((3ULL << s));                    // pair consumed
+                        continue;                                          // (s+1 may be 64: shifted out)
+                    }
+                    x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(s)); // frame[s] = none (single)
+                    sparse_mask &= sparse_mask - 1;                        // bit consumed
                 }
             }
         } else if (lo < hi) {
@@ -1189,6 +1436,7 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
     st.pocket_slot_base = pocket_slot_base;  st.base_frame = base_frame;
     st.func_has_backward_jump = func_has_backward_jump;
     st.nonref_masks = nonref_masks;                                   // per-pc NONREF proofs
+    st.mustref_masks = mustref_masks;                                // per-pc MUSTREF proofs
     st.live_out_masks = live_masks;                                  // per-pc LIVE-OUT (pure tier)
     st.cleanup_keep_mask = walk_ref_mask | exit_ref_mask;            // slots the exit walk reads
     st.ret_transfer_mask = ret_transfer_mask;                         // returned refs transferring to caller

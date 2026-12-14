@@ -63,8 +63,9 @@ static void spill_dirty_for_call(X86FuncEmitState* st) {
         if (s < 0) continue;                                         // empty, skip
         if (!cache->slot_dirty[s]) continue;                         // clean slot, nothing to spill
         if (st->live_out_masks && s < 64 &&
-            !x86_slot_live_after(st, st->pc, s))                      // dead past the call:
-            continue;                                               // skip the store entirely
+            !x86_slot_live_after(st, st->pc, s) &&                   // dead past the call AND
+            !(st->basic_mode && ((st->cleanup_keep_mask >> s) & 1ULL)))
+            continue;                                               // walk never reads it: skip
         int g = (s < JIT_MAX_SLOTS) ? st->slot_pocket_gpr[s] : -1;   // pocket gpr index, or -1
         if (g >= 0) x86_emit_movq_gpr_xmm(cb, x86_gpr_pocket_regs[g], i);  // pocket store
         else        x86_emit_movsd_store(cb, i, x86_slot_disp(s));   // memory store
