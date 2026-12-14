@@ -89,6 +89,7 @@ typedef struct {
     int  for_var_gpr;       // for_var integer counter in a callee-saved gpr, -1 if unused
     int  for_var_gpr_slot;  // stack save slot for the counter gpr, -1 if unused
     bool for_var_frame_safe;  // true when no body op reads frame[for_var] directly
+    bool for_var_value_unused;  // true when the body never reads the counter as a value
     bool for_var_body_written;  // true when the body (not the loop header) rewrites the counter slot
 
     uint64_t live_in;   // bitmask of slots read inside the loop
@@ -144,6 +145,8 @@ typedef struct {
     int      n_bail_patches;  // number of pending bail jumps
 
     bool trace_entered;  // APEX_JIT_TRACE_BUILD: first-entry dump already printed?
+
+    bool iter_live_xmm;  // numeric-for: iterator stays in xmm15
 
     void (*native_fn)(uint64_t*, uint64_t*);          // compiled entry for positive (or unknown) step
     void (*native_fn_neg)(uint64_t*, uint64_t*);      // compiled entry for negative step, NULL if not emitted

@@ -371,8 +371,11 @@ size_t emit_loop_iteration(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
         if (xa < 0) JIT_FATAL("cache full: loop entry end slot=%d (pc=%d)", end_slot, entry);
         int xb = x86_cache_load_excl(cache, cb, step_slot, xa, -1);  // load preserved step, avoid xa
         if (xb < 0) JIT_FATAL("cache full: loop entry step slot=%d (pc=%d)", step_slot, entry);
-        int xc = x86_cache_dest_reg(cache, cb, var_reg, xa, xb);     // reuse var's existing home, no load
-        if (xc < 0) JIT_FATAL("cache full: loop entry var_reg=%d (pc=%d)", var_reg, entry);
+        int xc = 0;
+        if (!(is_pure && info->for_var_value_unused)) {              // counter copy elided?
+            xc = x86_cache_dest_reg(cache, cb, var_reg, xa, xb);    // reuse var's existing home, no load
+            if (xc < 0) JIT_FATAL("cache full: loop entry var_reg=%d (pc=%d)", var_reg, entry);
+        }
 
         if (!iter_in_xmm) {                                          // iterator lives in memory?
             x86_emit_movsd_load(cb, XMM_SCRATCH, x86_slot_disp(info->nregs));
@@ -384,11 +387,15 @@ size_t emit_loop_iteration(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
         emit_i32(cb, 0);                                             // placeholder for rel32
         if (out_exit_cache) *out_exit_cache = *cache;                // cache state on the branch-taken path
 
-        x86_emit_sse66_rr(cb, 0x28, xc, XMM_SCRATCH);                // movapd xc, xmm15 (R[var] = c)
-        x86_cache_put(cache, xc, var_reg);                           // var became dirty
-        if (info->for_var_gpr < 0 || !info->for_var_frame_safe) {
-            x86_emit_movsd_store(cb, xc, x86_slot_disp(var_reg));    // frame[var] = i
-            cache->slot_dirty[var_reg] = false;                      // memory is in sync
+        if (is_pure && info->for_var_value_unused) {
+            // the body consumes the counter only through for_var_gpr
+        } else {
+            x86_emit_sse66_rr(cb, 0x28, xc, XMM_SCRATCH);            // movapd xc, xmm15 (R[var] = c)
+            x86_cache_put(cache, xc, var_reg);                       // var became dirty
+            if (info->for_var_gpr < 0 || !info->for_var_frame_safe) {
+                x86_emit_movsd_store(cb, xc, x86_slot_disp(var_reg));  // frame[var] = i
+                cache->slot_dirty[var_reg] = false;                  // memory is in sync
+            }
         }
         x86_emit_sse_arith_rr(cb, 0x58, XMM_SCRATCH, xb);            // addsd xmm15, xb (step)
         if (!iter_in_xmm) {
@@ -733,8 +740,14 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
                     if (a == info->for_var_reg) safe = false;        // counter as table operand
                     break;
                 case OP_TABLE_SET: case OP_TABLE_SET_NUM:
-                    if (d == info->for_var_reg || a == info->for_var_reg ||
-                        b == info->for_var_reg) safe = false;
+                    if (d == info->for_var_reg || b == info->for_var_reg) safe = false;
+                    else if (a == info->for_var_reg) {
+                        // counter-keyed store on the primary table indexes with for_var_gpr directly
+                        bool raw = info->for_var_gpr >= 0 &&
+                                   d == info->table.slot &&
+                                   !info->table.volatile_slot;
+                        if (!raw) safe = false;
+                    }
                     break;
                 case OP_TABLE_GET_INT: case OP_TABLE_SET_INT:
                 case OP_TABLE_GET_KEY_STR: case OP_TABLE_SET_KEY_STR:
@@ -745,6 +758,53 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
             }
         }
         info->for_var_frame_safe = safe;
+    }
+
+    // strict counter-value scan: can the movapd counter copy be elided?
+    info->for_var_value_unused = false;
+    if (info->for_var_gpr >= 0 && !info->for_var_body_written &&
+        info->kind == JIT_LOOP_NUMERIC_FOR) {
+        bool unused = true;                                          // any value read seen?
+        for (int pc = entry + 1; pc < back_edge && unused; pc++) {
+            Instruction* inst = &ctx->chunk->code[pc];
+            int d = inst->operands[0], a = inst->operands[1], b = inst->operands[2];
+            switch (inst->opcode) {
+                case OP_TABLE_GET: case OP_TABLE_GET_NUM: {
+                    if (a == info->for_var_reg || d == info->for_var_reg) {
+                        unused = false;                              // counter as table/dest: value use
+                        break;
+                    }
+                    if (b != info->for_var_reg) break;              // no counter involvement
+                    bool gpr_path = (a == info->table.slot &&
+                                     !info->table.volatile_slot);
+                    for (int ci = 0; ci < info->n_cached_tables && !gpr_path; ci++)
+                        if (info->cached_table_slot[ci] == a) gpr_path = true;
+                    for (int ci = 0; ci < info->n_derived_caches && !gpr_path; ci++)
+                        if (info->derived_slot[ci] == a) gpr_path = true;
+                    if (!gpr_path) unused = false;                  // guarded path reads the key
+                    break;
+                }
+                case OP_TABLE_SET: case OP_TABLE_SET_NUM: {
+                    if (d == info->for_var_reg || b == info->for_var_reg) {
+                        unused = false;                              // counter as table/value: value use
+                        break;
+                    }
+                    if (a != info->for_var_reg) break;               // no counter involvement
+                    bool raw_path = (d == info->table.slot &&
+                                     !info->table.volatile_slot);
+                    for (int ci = 0; ci < info->n_cached_tables && !raw_path; ci++)
+                        if (info->cached_table_slot[ci] == d) raw_path = true;
+                    if (!raw_path) unused = false;                  // guarded store reads frame[key]
+                    break;
+                }
+                default:
+                    if (d == info->for_var_reg || a == info->for_var_reg ||
+                        b == info->for_var_reg)
+                        unused = false;                              // value-shaped use
+                    break;
+            }
+        }
+        info->for_var_value_unused = unused;
     }
 
     x86_loop_stage_consts(ctx, info, entry + 1, back_edge, NULL, 0);  // stage loop-invariant constants
@@ -869,12 +929,9 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
                 clobbers = true;                                     // imm load clobbers XMM_SCRATCH
                 break;
             }
-            if (op == OP_TABLE_GET || op == OP_TABLE_GET_NUM) {        // guarded computed keys can
-                Instruction* gi = &ctx->chunk->code[pc];              // call the generic helper,
-                if (gi->operands[2] != info->for_var_reg) {           // which clobbers xmm15;
-                    clobbers = true;                                  // counter keys are guarded
-                    break;                                           // at the loop entry instead
-                }
+            if (op == OP_TABLE_GET || op == OP_TABLE_GET_NUM) {        // guarded computed keys:
+                // the guarded fast path is call-free
+                continue;
             }
             if (op == OP_TABLE_SET || op == OP_TABLE_SET_NUM) {        // counter-keyed stores on
                 Instruction* si = &ctx->chunk->code[pc];              // the primary or a cached
@@ -886,8 +943,8 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
                         if (info->cached_table_slot[ci] == tbl) raw = true;
                     if (raw) continue;                                // table_set_int not needed
                 }
-                clobbers = true;                                      // general path calls
-                break;
+                clobbers = true;                                      // general store path calls
+                break;                                                // table_set_int every time
             }
             if (op == OP_MOD || op == OP_NEG ||                      // use XMM_SCRATCH
                 op == OP_TABLE_GET_KEY_STR ||                        // helper call clobbers xmm
@@ -909,8 +966,10 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
                 break;                                               // iterator must live in memory
             }
         }
-        iter_in_xmm = !clobbers && !needs_helper && !guarded_table;
+        // guarded_table no longer disqualifies
+        iter_in_xmm = !clobbers && !needs_helper;
     }
+    info->iter_live_xmm = iter_in_xmm;                               // table emitters read this
 
     uint8_t* scratch_buf = ctx->scratch_code_buf;                    // shared scratch buffer
     size_t scratch_size  = ctx->scratch_code_buf_cap;
@@ -1126,6 +1185,14 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
         memcpy(cb->buf + info->bail_patch_at[i], &rel, 4);
     }
     x86_cache_flush(&exit_cache, cb);                                // spill values still cached at the guard
+    if (info->kind == JIT_LOOP_NUMERIC_FOR && iter_in_xmm &&
+        info->for_var_value_unused && info->for_var_reg >= 0) {
+        // counter copy was elided: materialize frame[var] = iterator - step
+        x86_emit_sse66_rr(cb, 0x28, 0, XMM_SCRATCH);                  // movapd xmm0, xmm15
+        x86_emit_sse_arith_mem(cb, 0x5C, 0,                           // subsd xmm0, [step cache]
+                               x86_slot_disp(info->for_step_cache_slot));
+        x86_emit_movsd_store(cb, 0, x86_slot_disp(info->for_var_reg)); // frame[var] = iter - step
+    }
     int32_t exit_rel = (int32_t)exit_stub - (int32_t)(entry_patch + 4);
     memcpy(cb->buf + entry_patch, &exit_rel, 4);                     // patch exit jump to its own flush stub
 

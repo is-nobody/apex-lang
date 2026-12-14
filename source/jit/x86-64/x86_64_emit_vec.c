@@ -681,9 +681,13 @@ static void vex_insertf128(CodeBuf* b, int dst, int s1, int s2, uint8_t imm) {
 
 // emits cvtsi2sd xmm_dst, gpr64 (signed 64-bit int -> double)
 static void esc_cvtsi2sd(CodeBuf* b, int xmm, int gpr) {
-    emit_u8(b, 0xF2);
-    emit_u8(b, (uint8_t)(0x48 | (gpr >= 8 ? 0x01 : 0) | (xmm >= 8 ? 0x04 : 0)));
-    emit_u8(b, 0x0F); emit_u8(b, 0x2A);
+    // vcvtsi2sd (VEX-encoded): the legacy sse form mixed into the 256-bit chunk loop
+    // triggers an avx<->sse transition stall of hundreds of cycles per call on many cpus
+    emit_u8(b, 0xC4);
+    emit_u8(b, (uint8_t)((((xmm >> 3) ^ 1) << 7) | (1 << 6) |
+                         (((gpr >> 3) ^ 1) << 5) | 0x01));    // 0F, no index
+    emit_u8(b, (uint8_t)(0x80 | ((~xmm & 0xF) << 3) | 0x03)); // W1, src1=xmm, F2
+    emit_u8(b, 0x2A);
     emit_u8(b, 0xC0 | ((xmm & 7) << 3) | (gpr & 7));
 }
 
@@ -842,7 +846,11 @@ static bool emit_escape_shape(const X86_64Abi* abi, JITContext* ctx,
         }
     }
 
-    // state init: x = y = it = 0; the escape latch starts clear (all lanes)
+    // fast lockstep variant: with a whole-number iteration bound the per-lane iteration counters fold away
+    int32_t esc_max_i = (int32_t)max_v;
+    bool esc_fast_lock = (max_v == (double)esc_max_i && esc_max_i >= 1);
+
+    // state init: x = y = 0; the escape latch starts clear (all lanes)
     emit_u8(cb, 0xC4);                                        // vpxor vx, vx, vx
     emit_u8(cb, (uint8_t)((((VE_X >> 3) ^ 1) << 7) | (1 << 6) |
                           (((VE_X >> 3) ^ 1) << 5) | 0x01));
@@ -850,54 +858,97 @@ static bool emit_escape_shape(const X86_64Abi* abi, JITContext* ctx,
     emit_u8(cb, 0xEF);
     emit_u8(cb, 0xC0 | ((VE_X & 7) << 3) | (VE_X & 7));
     vec_mov(cb, JIT_VEC_AVX2, VE_Y, VE_X);                     // vy = 0
-    vec_mov(cb, JIT_VEC_AVX2, VE_IT, VE_X);                    // vit = 0
     vec_mov(cb, JIT_VEC_AVX2, VE_M2, VE_X);                    // latch = 0
+    if (!esc_fast_lock)
+        vec_mov(cb, JIT_VEC_AVX2, VE_IT, VE_X);                // vit = 0 (slow path only)
 
-    // lockstep escape loop (blend-free, bit-exact)
+    uint8_t esc_pred = plan->esc_radius_lte ? 6 : 5;           // escaped-now predicate
+    size_t lock_done_patch;
+    if (esc_fast_lock) {
+        emit_u8(cb, 0x45); emit_u8(cb, 0x31); emit_u8(cb, 0xE4);  // xor r12d, r12d (n)
+    }
     size_t lock_top = cb->len;
-    vex_pd_rrr(cb, 0x59, VE_T2, VE_Y, VE_Y, 0x01);             // t2 = y*y
-    vex_pd_rrr(cb, 0x59, VE_T1, VE_X, VE_X, 0x01);             // t1 = x*x
-    vex_pd_rrr(cb, 0x58, VE_T3, VE_T1, VE_T2, 0x01);           // r2 = t1 + t2
-    {
-        uint8_t rad_pred = plan->esc_radius_lte ? 2 : 1;       // inside: r2 cmp R2
-        vex_cmppd(cb, VE_M1, VE_T3, VE_R, rad_pred);
-        vex_cmppd(cb, VE_T3, VE_T3, VE_R,
-                  plan->esc_radius_lte ? 6 : 5);               // escaped now
-    }
-    vex_pd_rrr(cb, 0x56, VE_M2, VE_M2, VE_T3, 0x01);           // latch |= escnow
-    vex_cmppd(cb, VE_T3, VE_IT, VE_MAX, 1);                    // under = it < max
-    vex_pd_rrr(cb, 0x54, VE_M1, VE_M1, VE_T3, 0x01);           // act = inside & under
-    vex_pd_rrr(cb, 0x55, VE_M1, VE_M2, VE_M1, 0x01);           // act = ~latch & act
-    vex_pd_rrr(cb, 0x54, VE_T3, VE_M1, VE_ONE, 0x01);          // one = act & 1.0
-    vex_pd_rrr(cb, 0x58, VE_IT, VE_IT, VE_T3, 0x01);           // it += one
-    vex_pd_rrr(cb, 0x59, VE_T3, VE_X, VE_ROT, 0x01);           // k = rot * x (old x)
-    vex_pd_rrr(cb, 0x5C, VE_X, VE_T1, VE_T2, 0x01);            // x = t1 - t2
-    vex_pd_rrr(cb, 0x58, VE_X, VE_X, VE_C, 0x01);              // x += c
-    vex_pd_rrr(cb, 0x59, VE_T2, VE_T3, VE_Y, 0x01);            // ny = k * y (old y)
-    vex_pd_rrr(cb, 0x58, VE_Y, VE_T2, VE_Y0, 0x01);            // y = ny + y0
-    vex_movmskpd(cb, VE_M1);                                   // eax = active bits
-    emit_u8(cb, 0x85); emit_u8(cb, 0xC0);                      // test eax, eax
-    emit_u8(cb, 0x0F); emit_u8(cb, 0x84);                      // jz lock_done
-    size_t lock_done_patch = cb->len;
-    emit_i32(cb, 0);
-    emit_u8(cb, 0xE9);                                        // jmp lock_top
-    {
-        int32_t rel = (int32_t)lock_top - (int32_t)(cb->len + 4);
-        emit_i32(cb, rel);
-    }
-    {
-        size_t lock_done = cb->len;
-        int32_t rel = (int32_t)lock_done - (int32_t)(lock_done_patch + 4);
-        memcpy(cb->buf + lock_done_patch, &rel, 4);
-    }
+    if (esc_fast_lock) {
+        // lock_top:
+        vex_pd_rrr(cb, 0x59, VE_T2, VE_Y, VE_Y, 0x01);         // t2 = y*y
+        vex_pd_rrr(cb, 0x59, VE_T1, VE_X, VE_X, 0x01);         // t1 = x*x
+        vex_pd_rrr(cb, 0x58, VE_T3, VE_T1, VE_T2, 0x01);       // r2 = t1 + t2
+        vex_cmppd(cb, VE_T3, VE_T3, VE_R, esc_pred);            // t3 = escaped now
+        vex_pd_rrr(cb, 0x56, VE_M2, VE_M2, VE_T3, 0x01);       // latch |= escnow
+        vex_pd_rrr(cb, 0x59, VE_T3, VE_X, VE_ROT, 0x01);       // k = rot * x (old x)
+        vex_pd_rrr(cb, 0x5C, VE_X, VE_T1, VE_T2, 0x01);        // x = t1 - t2
+        vex_pd_rrr(cb, 0x58, VE_X, VE_X, VE_C, 0x01);          // x += c
+        vex_pd_rrr(cb, 0x59, VE_T2, VE_T3, VE_Y, 0x01);        // ny = k * y (old y)
+        vex_pd_rrr(cb, 0x58, VE_Y, VE_T2, VE_Y0, 0x01);        // y = ny + y0
+        vex_movmskpd(cb, VE_M2);                               // eax = latch bits
+        emit_u8(cb, 0x83); emit_u8(cb, 0xF8); emit_u8(cb, 0x0F);  // cmp eax, 0xF
+        emit_u8(cb, 0x0F); emit_u8(cb, 0x84);                  // je lock_done (all escaped)
+        lock_done_patch = cb->len;
+        emit_i32(cb, 0);
+        emit_u8(cb, 0x41); emit_u8(cb, 0xFF); emit_u8(cb, 0xC4);  // inc r12d
+        emit_u8(cb, 0x41); emit_u8(cb, 0x81); emit_u8(cb, 0xFC);  // cmp r12d, imm32
+        emit_i32(cb, esc_max_i);
+        emit_u8(cb, 0x0F); emit_u8(cb, 0x82);                  // jb lock_top
+        {
+            int32_t rel = (int32_t)lock_top - (int32_t)(cb->len + 4);
+            emit_i32(cb, rel);
+        }
+        {
+            size_t lock_done = cb->len;
+            int32_t rel = (int32_t)lock_done - (int32_t)(lock_done_patch + 4);
+            memcpy(cb->buf + lock_done_patch, &rel, 4);
+        }
+        // in-set lanes = not latched: eax still holds the latch movmsk bits
+        emit_u8(cb, 0x83); emit_u8(cb, 0xF0); emit_u8(cb, 0x0F);  // xor eax, 0xF
+        emit_u8(cb, 0xF3); emit_u8(cb, 0x0F); emit_u8(cb, 0xB8);  // popcnt eax, eax
+        emit_u8(cb, 0xC0);
+        esc_cvtsi2sd(cb, VE_T1, X86_RAX);                      // t1 = (double)hits
+        vec_op_sd(cb, JIT_VEC_AVX2, 0x58, VE_CNT, VE_T1);      // addsd cnt, hits
+    } else {
+        // lockstep escape loop (blend-free, bit-exact), per-lane counters
+        vex_pd_rrr(cb, 0x59, VE_T2, VE_Y, VE_Y, 0x01);         // t2 = y*y
+        vex_pd_rrr(cb, 0x59, VE_T1, VE_X, VE_X, 0x01);         // t1 = x*x
+        vex_pd_rrr(cb, 0x58, VE_T3, VE_T1, VE_T2, 0x01);       // r2 = t1 + t2
+        {
+            uint8_t rad_pred = plan->esc_radius_lte ? 2 : 1;   // inside: r2 cmp R2
+            vex_cmppd(cb, VE_M1, VE_T3, VE_R, rad_pred);
+            vex_cmppd(cb, VE_T3, VE_T3, VE_R, esc_pred);       // escaped now
+        }
+        vex_pd_rrr(cb, 0x56, VE_M2, VE_M2, VE_T3, 0x01);       // latch |= escnow
+        vex_cmppd(cb, VE_T3, VE_IT, VE_MAX, 1);                // under = it < max
+        vex_pd_rrr(cb, 0x54, VE_M1, VE_M1, VE_T3, 0x01);       // act = inside & under
+        vex_pd_rrr(cb, 0x55, VE_M1, VE_M2, VE_M1, 0x01);       // act = ~latch & act
+        vex_pd_rrr(cb, 0x54, VE_T3, VE_M1, VE_ONE, 0x01);      // one = act & 1.0
+        vex_pd_rrr(cb, 0x58, VE_IT, VE_IT, VE_T3, 0x01);       // it += one
+        vex_pd_rrr(cb, 0x59, VE_T3, VE_X, VE_ROT, 0x01);       // k = rot * x (old x)
+        vex_pd_rrr(cb, 0x5C, VE_X, VE_T1, VE_T2, 0x01);        // x = t1 - t2
+        vex_pd_rrr(cb, 0x58, VE_X, VE_X, VE_C, 0x01);          // x += c
+        vex_pd_rrr(cb, 0x59, VE_T2, VE_T3, VE_Y, 0x01);        // ny = k * y (old y)
+        vex_pd_rrr(cb, 0x58, VE_Y, VE_T2, VE_Y0, 0x01);        // y = ny + y0
+        vex_movmskpd(cb, VE_M1);                               // eax = active bits
+        emit_u8(cb, 0x85); emit_u8(cb, 0xC0);                  // test eax, eax
+        emit_u8(cb, 0x0F); emit_u8(cb, 0x84);                  // jz lock_done
+        lock_done_patch = cb->len;
+        emit_i32(cb, 0);
+        emit_u8(cb, 0xE9);                                    // jmp lock_top
+        {
+            int32_t rel = (int32_t)lock_top - (int32_t)(cb->len + 4);
+            emit_i32(cb, rel);
+        }
+        {
+            size_t lock_done = cb->len;
+            int32_t rel = (int32_t)lock_done - (int32_t)(lock_done_patch + 4);
+            memcpy(cb->buf + lock_done_patch, &rel, 4);
+        }
 
-    // count lanes whose iteration count reached max (never escaped)
-    vex_cmppd(cb, VE_M1, VE_IT, VE_MAX, 0);                    // m1 = (it == max)
-    vex_movmskpd(cb, VE_M1);                                   // eax = lane bits
-    emit_u8(cb, 0xF3); emit_u8(cb, 0x0F); emit_u8(cb, 0xB8);  // popcnt eax, eax
-    emit_u8(cb, 0xC0);                                         // (f3 0f b8 c0)
-    esc_cvtsi2sd(cb, VE_T1, X86_RAX);                          // t1 = (double)hits
-    vec_op_sd(cb, JIT_VEC_AVX2, 0x58, VE_CNT, VE_T1);          // addsd cnt, hits
+        // count lanes whose iteration count reached max (never escaped)
+        vex_cmppd(cb, VE_M1, VE_IT, VE_MAX, 0);                // m1 = (it == max)
+        vex_movmskpd(cb, VE_M1);                               // eax = lane bits
+        emit_u8(cb, 0xF3); emit_u8(cb, 0x0F); emit_u8(cb, 0xB8);  // popcnt eax, eax
+        emit_u8(cb, 0xC0);                                     // (f3 0f b8 c0)
+        esc_cvtsi2sd(cb, VE_T1, X86_RAX);                      // t1 = (double)hits
+        vec_op_sd(cb, JIT_VEC_AVX2, 0x58, VE_CNT, VE_T1);      // addsd cnt, hits
+    }
 
     // advance: iter += 4; trip -= 4
     emit_u8(cb, 0x49); emit_u8(cb, 0x83); emit_u8(cb, 0xC7);

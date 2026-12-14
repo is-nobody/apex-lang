@@ -309,7 +309,13 @@ static void loop_table_get(X86LoopBodyState* st) {
             x86_emit_movsd_store(cb, i, x86_slot_disp(s));
     }
     x86_cache_clear(cache);                                          // helper's own flush: no-op
+    if (st->info && st->info->iter_live_xmm)                         // iterator lives in xmm15:
+        x86_emit_movsd_store(cb, XMM_SCRATCH,                        // spill it across the call
+                              x86_slot_disp(st->info->nregs));
     loop_table_get_helper(st, table_reg, key_reg);                   // frame[d] = view
+    if (st->info && st->info->iter_live_xmm)                         // restore the advanced
+        x86_emit_movsd_load(cb, XMM_SCRATCH,                        // iterator for the loop top
+                             x86_slot_disp(st->info->nregs));
     x86_emit_movsd_load(cb, xd, x86_slot_disp(st->d));                // mirror fast path's dest home
     for (int i = 0; i < XMM_CACHE_REGS; i++) {                       // rebuild the model state
         int s = miss_model.reg_slot[i];                              // so the join is consistent

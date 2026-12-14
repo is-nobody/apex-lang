@@ -600,7 +600,11 @@ Table* table_create(int capacity) {
     Table* table = (Table*)malloc(sizeof(Table));   // allocate table struct
     table->header.ref_count = 1;                    // fresh object starts with refcount 1
     table->header.type = VAL_TABLE;                 // mark type as table
-    table->capacity = capacity < 8 ? 8 : capacity;  // ensure minimum capacity of 8
+    // normalize to a power of two >= 8: the bucket index becomes a cheap mask
+    // instead of an integer division on every lookup
+    int cap = 8;
+    while (cap < capacity) cap <<= 1;
+    table->capacity = cap;                         // power-of-two bucket count
     table->hash_count = 0;                          // no hash entries yet
     table->entries = NULL;                          // allocate zeroed bucket array
     table->array_capacity = 0;                      // array part not yet allocated (lazy)
@@ -645,9 +649,11 @@ void table_destroy(Table* table) {
             TableEntry* entry = table->entries[i];   // get head of bucket chain
             while (entry) {
                 TableEntry* next = entry->next;      // save next pointer before freeing
-                value_decref(entry->key);            // release key
-                value_decref(entry->value);          // release value
-                free(entry);                         // free entry struct
+                Value val = entry->value;            // snapshot value: a fused block dies
+                bool fused = entry->fused;           // with its key, so read fields first
+                value_decref(entry->key);            // release key (fused blocks free here)
+                value_decref(val);                   // release value
+                if (!fused) free(entry);             // free entry struct unless fused
                 entry = next;                        // advance to next entry
             }
         }
@@ -686,9 +692,11 @@ static void cycle_sweep(VM* vm) {
                 TableEntry* e = t->entries[i];
                 while (e) {
                     TableEntry* en = e->next;
+                    Value ev = e->value;                         // snapshot before the key can free a fused block
+                    bool efused = e->fused;                      // same: entry may die with its key
                     if (!IS_TABLE(e->key)   && (e->key   & QNAN) == QNAN) value_decref(e->key);
-                    if (!IS_TABLE(e->value) && (e->value & QNAN) == QNAN) value_decref(e->value);
-                    free(e);
+                    if (!IS_TABLE(ev)       && (ev       & QNAN) == QNAN) value_decref(ev);
+                    if (!efused) free(e);  // fused blocks die with their key
                     e = en;
                 }
             }
@@ -762,7 +770,7 @@ bool table_get_concat_key(Table* t, StringObject* prefix,
     }
     for (int i = 0; i < tail_len; i++)
         h = ((h << 5) + h) + (uint8_t)tail[i];                   // continue djb2 over tail bytes
-    uint32_t idx = h % t->capacity;                              // bucket index
+    uint32_t idx = h & (uint32_t)(t->capacity - 1);                // bucket index (pow2 mask)
     TableEntry* e = t->entries[idx];                             // head of the bucket chain
     while (e) {
         if (e->hash == h) {                                      // hash matches: verify content
@@ -800,7 +808,7 @@ bool table_set_concat_key(Table* t, StringObject* prefix,
             TableEntry* entry = old_entries[i];                  // walk old bucket
             while (entry) {
                 TableEntry* next = entry->next;                  // save next before relink
-                uint32_t ix = entry->hash % t->capacity;         // new bucket index
+                uint32_t ix = entry->hash & (uint32_t)(t->capacity - 1);  // new bucket index (pow2 mask)
                 entry->next = t->entries[ix];                    // prepend to new bucket
                 t->entries[ix] = entry;                          // update bucket head
                 t->hash_count++;                                 // one entry migrated
@@ -820,7 +828,7 @@ bool table_set_concat_key(Table* t, StringObject* prefix,
     for (int i = 0; i < tail_len; i++)
         h = ((h << 5) + h) + (uint8_t)tail[i];                   // continue djb2 over tail bytes
 
-    uint32_t idx = h % t->capacity;                              // bucket index
+    uint32_t idx = h & (uint32_t)(t->capacity - 1);                // bucket index (pow2 mask)
     TableEntry* e = t->entries[idx];                             // head of the bucket chain
     while (e) {
         if (e->hash == h) {                                      // hash matches: verify content
@@ -837,10 +845,15 @@ bool table_set_concat_key(Table* t, StringObject* prefix,
         e = e->next;                                             // advance chain
     }
 
-    StringObject* nk = (StringObject*)malloc(sizeof(StringObject) + total + 1);  // allocate key string
-    if (!nk) return false;                                       // allocation failed
+    // fused allocation: the key string and the entry share one malloc block
+    size_t key_size = sizeof(StringObject) + (size_t)total + 1;   // header + chars + nul
+    size_t padded   = (key_size + 7u) & ~(size_t)7u;              // keep the entry 8-aligned
+    unsigned char* block = (unsigned char*)malloc(padded + sizeof(TableEntry));
+    if (!block) return false;                                     // allocation failed
+    StringObject* nk = (StringObject*)block;                     // key lives at the block start
+    TableEntry* ne = (TableEntry*)(block + padded);              // entry trails the key
     nk->header.ref_count = 1;                                    // fresh object refcount
-    nk->header.type      = VAL_STRING;                           // mark as string
+    nk->header.type      = VAL_STRING;                            // mark as string
     nk->length           = total;                                // store length
     nk->hash             = h;                                    // cache the computed hash
     nk->hash_computed    = true;                                 // mark hash as valid
@@ -848,11 +861,10 @@ bool table_set_concat_key(Table* t, StringObject* prefix,
     memcpy(nk->chars + prefix->length, tail, tail_len);          // copy tail bytes
     nk->chars[total] = '\0';                                     // null terminate
 
-    TableEntry* ne = (TableEntry*)malloc(sizeof(TableEntry));    // allocate new entry node
-    if (!ne) { free(nk); return false; }                         // rollback key on OOM
     ne->key   = MAKE_STRING(nk);                                 // box key pointer
     ne->hash  = h;                                               // store hash for fast compare
     ne->value = value;                                           // store value
+    ne->fused = true;                                            // key and entry share the block
     if ((value & QNAN) == QNAN) value_incref(value);             // bump refcount for stored value
     ne->next  = t->entries[idx];                                 // prepend to bucket chain
     t->entries[idx] = ne;                                        // publish as new head
@@ -889,7 +901,7 @@ bool table_set(Table* table, Value key, Value value) {
             TableEntry* entry = old_entries[i];       // get head of old bucket chain
             while (entry) {
                 TableEntry* next = entry->next;       // save next before re-linking
-                uint32_t idx = entry->hash % table->capacity;      // compute new bucket index
+                uint32_t idx = entry->hash & (uint32_t)(table->capacity - 1); // compute new bucket index (pow2 mask)
                 entry->next = table->entries[idx];    // prepend to new bucket chain
                 table->entries[idx] = entry;          // update new bucket head
                 table->hash_count++;                  // increment count
@@ -900,7 +912,7 @@ bool table_set(Table* table, Value key, Value value) {
         table->generation++;                          // structural change: invalidate iterators
     }
     uint32_t hash = hash_value_key(key);              // compute hash for key
-    uint32_t index = hash % table->capacity;          // get bucket index
+    uint32_t index = hash & (uint32_t)(table->capacity - 1);   // get bucket index (pow2 mask)
     TableEntry* entry = table->entries[index];        // start of bucket chain
     while (entry) {
         if (entry->hash == hash && key_equal(entry->key, key)) {  // found existing key
@@ -916,6 +928,7 @@ bool table_set(Table* table, Value key, Value value) {
     value_incref(entry->key);                         // bump refcount for stored key
     entry->hash = hash;                               // store hash for fast comparison
     entry->value = value;                             // store value
+    entry->fused = false;                             // separate key allocation
     value_incref(entry->value);                       // bump refcount for stored value
     entry->next = table->entries[index];              // prepend to bucket chain
     table->entries[index] = entry;                    // update bucket head
@@ -943,7 +956,7 @@ bool table_get(Table* table, Value key, Value* out_value) {
     }
     if (table->entries == NULL) return false;
     uint32_t hash = hash_value_key(key);           // compute hash for key
-    uint32_t index = hash % table->capacity;       // get bucket index
+    uint32_t index = hash & (uint32_t)(table->capacity - 1);  // get bucket index (pow2 mask)
     TableEntry* entry = table->entries[index];     // start of bucket chain
     while (entry) {
         if (entry->hash == hash && key_equal(entry->key, key)) {  // found matching entry
@@ -980,16 +993,18 @@ void table_remove(Table* table, Value key) {
     }
     if (table->entries == NULL) return;
     uint32_t hash = hash_value_key(key);               // compute hash for key
-    uint32_t index = hash % table->capacity;           // get bucket index
+    uint32_t index = hash & (uint32_t)(table->capacity - 1);  // get bucket index (pow2 mask)
     TableEntry* entry = table->entries[index];         // start of bucket chain
     TableEntry* prev = NULL;                           // previous entry for linked list removal
     while (entry) {
         if (entry->hash == hash && key_equal(entry->key, key)) {  // found matching entry
             if (prev) prev->next = entry->next;        // unlink from middle/end of chain
             else table->entries[index] = entry->next;  // unlink from head of chain
-            value_decref(entry->key);                  // release key
-            value_decref(entry->value);                // release value
-            free(entry);                               // free entry struct
+            Value val = entry->value;                  // snapshot: a fused block dies with its key
+            bool fused = entry->fused;                 // same: read the flag before the free
+            value_decref(entry->key);                  // release key (fused blocks free here)
+            value_decref(val);                        // release value
+            if (!fused) free(entry);                  // free entry struct unless fused
             table->hash_count--;                       // decrement hash entry count
             table->generation++;                       // invalidate active iterators
             return;                                    // done
@@ -3337,7 +3352,7 @@ bool vm_execute(VM* vm, BytecodeChunk* chunk) {
             if (table->entries != NULL &&                       // hash part exists, so a hit
                 key_str->hash_computed) {                       // could have produced an entry
                 uint32_t h    = key_str->hash;
-                uint32_t slot = h % table->capacity;
+                uint32_t slot = h & (uint32_t)(table->capacity - 1);
                 TableEntry* e = table->entries[slot];
                 while (e) {                                     // identical walk to table_get
                     if (e->hash == h && key_equal(e->key, key)) {   // find the entry we just hit
@@ -3507,7 +3522,7 @@ bool vm_execute(VM* vm, BytecodeChunk* chunk) {
             if (table->entries != NULL &&                       // hash part exists, so the write
                 key_str->hash_computed) {                       // must have produced an entry
                 uint32_t h    = key_str->hash;
-                uint32_t slot = h % table->capacity;
+                uint32_t slot = h & (uint32_t)(table->capacity - 1);
                 TableEntry* e = table->entries[slot];
                 while (e) {                                     // identical walk to table_get
                     if (e->hash == h && key_equal(e->key, key)) {   // find the entry we just wrote

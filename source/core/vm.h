@@ -181,6 +181,7 @@ typedef struct TableEntry {
     uint32_t hash;           // precomputed hash for fast comparison and bucketing
     Value value;             // associated value
     struct TableEntry* next; // next entry in the chain
+    bool fused;              // key string and this entry share one malloc block
 } TableEntry;
 
 // fast table with separate array part for integer keys (O(1) direct access)
