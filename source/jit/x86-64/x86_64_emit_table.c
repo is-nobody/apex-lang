@@ -16,11 +16,13 @@
 #define APEX_TE_VALUE         ((int32_t)offsetof(TableEntry, value))
 #define APEX_TE_NEXT          ((int32_t)offsetof(TableEntry, next))
 
+#if !defined(_WIN32) && !defined(_WIN64)                            // only sysv call sites use this
 // loads the vm pointer into an argument register (sysv flavour)
 static void emit_load_vm_sysv(CodeBuf* cb, JITContext* ctx) {
     x86_emit_movabs_rax(cb, (uint64_t)(uintptr_t)&ctx->vm);         // rax = &ctx->vm
     x86_emit_load_r64_base(cb, X86_RDI, X86_RAX, 0);                // rdi = ctx->vm
 }
+#endif
 
 #if defined(_WIN32) || defined(_WIN64)                              // only win64 call sites use this
 // loads the vm pointer into an argument register (win64 flavour)

@@ -151,6 +151,7 @@ static void emit_mov_sib_disp_r64(CodeBuf* cb, int base, int index, int src, int
     emit_i32(cb, disp);
 }
 
+#if !defined(_WIN32) && !defined(_WIN64)                             // sysv-only call sites
 // lea r64, [base + index*8 + disp32] — SIB scale 8 with displacement
 static void emit_lea_r64_sib_disp(CodeBuf* cb, int dst, int base, int index, int32_t disp) {
     uint8_t rex = 0x48 | ((dst >= 8) ? 0x04 : 0)                     // rex.w (+r)
@@ -161,6 +162,7 @@ static void emit_lea_r64_sib_disp(CodeBuf* cb, int dst, int base, int index, int
     emit_u8(cb, (3 << 6) | ((index & 7) << 3) | (base & 7));         // sib: scale 8, index, base
     emit_i32(cb, disp);
 }
+#endif
 
 // mov r32, [base + disp32] with rex handling for extended registers
 static void emit_load_r32_base(CodeBuf* cb, int dst, int base, int32_t disp) {
@@ -665,7 +667,7 @@ static void func_emit_builtin_call(X86FuncEmitState* st) {
 
 #if defined(_WIN32) || defined(_WIN64)
     // win64: the fifth argument would land on the stack
-    JitBuiltinEntryFn fast_fn = &jit_call_builtin_inplace;
+    JitBuiltinInplaceFn fast_fn = &jit_call_builtin_inplace;
 #else
     // sysv: the module entry directly when resolved, generic dispatcher otherwise
     JitBuiltinEntryFn fast_fn = entry ? entry : &vm_call_builtin;
@@ -999,7 +1001,7 @@ void x86_loop_emit_call(X86LoopBodyState* st) {
         int n_slow = 0;                                              // number recorded so far
         if (bname && st->b >= 1 && st->b <= 8) {                     // fast path applies
 #if defined(_WIN32) || defined(_WIN64)
-            JitBuiltinEntryFn fast_fn = &jit_call_builtin_inplace;   // 4-arg shim (win64)
+            JitBuiltinInplaceFn fast_fn = &jit_call_builtin_inplace;   // 4-arg shim (win64)
 #else
             JitBuiltinEntryFn fast_fn = entry ? entry : &vm_call_builtin;  // sysv direct
 #endif

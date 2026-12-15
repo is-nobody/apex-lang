@@ -147,6 +147,9 @@ void x86_cache_restore(XmmCache* c, const JitCacheSnap* snap);       // rebuild 
 // builtin dispatcher shape shared by vm_call_builtin and every module entry
 typedef bool (*JitBuiltinEntryFn)(VM*, const char*, int, Value*, Value*);
 
+// four-argument win64 fast-path shape (args stay on the vm args stack)
+typedef bool (*JitBuiltinInplaceFn)(VM*, const char*, int, Value*);
+
 // emit-time router: builtin name -> module entry
 JitBuiltinEntryFn jit_builtin_module_entry(const char* name);
 

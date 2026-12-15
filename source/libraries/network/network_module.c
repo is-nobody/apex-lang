@@ -2475,6 +2475,7 @@ static double tcp_probe_ms(const char* host, int port, int timeout_s) {
     return ms;                                                    // latency
 }
 
+#ifndef _WIN32
 // fills an icmp echo packet and computes its checksum
 static size_t icmp_build_echo(unsigned char* out, unsigned id, unsigned seq) {
     memset(out, 0, 8 + NET_PROBE_PAYLOAD);                        // zero packet
@@ -2494,11 +2495,12 @@ static size_t icmp_build_echo(unsigned char* out, unsigned id, unsigned seq) {
     out[2] = (unsigned char)(csum >> 8); out[3] = (unsigned char)(csum & 0xff);  // store
     return 8 + NET_PROBE_PAYLOAD;                                  // packet size
 }
+#endif // !_WIN32
 
-// attempts a raw-socket icmp ping; returns received count or -1 when raw
-// sockets are unavailable (typical for unprivileged users)
+// attempts a raw-socket icmp ping
 static int icmp_ping_raw(const char* host, int count, double* total_ms) {
 #ifdef _WIN32
+    (void)host; (void)count; (void)total_ms;                       // unused on windows
     return -1;                                                     // raw sockets on windows need admin
 #else
     int sock = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);            // raw icmp
