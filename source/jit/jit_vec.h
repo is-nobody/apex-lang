@@ -24,6 +24,7 @@ typedef enum {
     JIT_VECSHAPE_SELECT,   // if cond { t[i] = f(...) }
     JIT_VECSHAPE_SEARCH,   // if cond { res = ...; break }
     JIT_VECSHAPE_ESCAPE,   // escape-time iteration across lanes
+    JIT_VECSHAPE_JAM_REDUCE, // for j { s = seed; for k { s = s ± term }; row[j] = s }
 } JitVecShape;
 
 // what a search hit stores into its result slot
@@ -38,6 +39,14 @@ typedef enum {
 
 // upper bound on escape-shape preamble ops (per-lane seed computation)
 #define JIT_VEC_ESCAPE_PREAMBLE 8
+
+// upper bound on jam-reduce descriptors
+#define JIT_VEC_JAM_BASES 4
+#define JIT_VEC_JAM_VTABS 2
+#define JIT_VEC_JAM_TABLES 6
+
+// maximum pre-inner instructions tolerated in a jam-reduce prologue
+#define JIT_VEC_JAM_MAX_PRE 12
 
 // one register-allocated slot of the vector body's dataflow graph
 typedef struct {
@@ -56,6 +65,14 @@ typedef struct {
     double lhs_const_v;  // its value
     bool   rhs_const;    // right operand is a folded pool constant
     double rhs_const_v;  // its value
+
+    // jam-reduce node roles (shape == JIT_VECSHAPE_JAM_REDUCE)
+    bool   jam_k_load;   // row_base[k]: lane-invariant element of a stable row
+    bool   jam_row_k;    // tbl[k]: inner-counter-indexed row fetch (feeds [j])
+    bool   jam_lane_j;   // row[j..j+3]: outer-counter-indexed element load;
+                         // the lane-varying source the shape vectorizes over
+    int    jam_row_node; // jam_lane_j: producer node of the row, -1 when the
+                         // base is a stable row slot held directly
 } JitVecNode;
 
 // per-loop vectorization plan, filled by vec_analyze_loop
@@ -94,6 +111,49 @@ typedef struct {
     int   scalar_cost;               // weighted cost of one scalar iteration
     int   vector_cost;               // weighted cost of one vector chunk
     int   n_min;                     // minimum trip count worth guarding for
+
+    // jam-reduce details
+    int    jam_inner_var;            // inner counter slot (k)
+    bool   jam_k_first_const;         // inner start is a literal
+    double jam_k_first_value;        // its value when literal
+    int    jam_k_first_slot;          // stable slot holding the start otherwise
+    bool   jam_k_last_const;          // inner end is a literal
+    double jam_k_last_value;         // its value when literal
+    int    jam_k_last_slot;           // stable slot holding the end otherwise
+    int    jam_acc_slot;              // accumulator slot (s), seeded per iteration
+    bool   jam_seed_const;            // seed is a literal
+    double jam_seed_value;           // literal seed value
+    int    jam_seed_slot;              // stable slot holding the seed otherwise
+    bool   jam_sub;                   // reduction is s = s - term instead of +
+    int    jam_term_node;             // term node summed into the accumulator
+    bool   jam_store_fetch;           // store row is fetched: crow = tbl[key]
+    int    jam_store_tbl;             // fetch source table slot
+    int    jam_store_key;             // fetch key slot (stable, invariant)
+    int    jam_store_row_slot;        // crow slot: fetch destination or live-in row
+    int    jam_store_fetch_idx;       // >= 0: crow is jam_rowfetch[idx].dst
+    bool   jam_j_end_const;            // outer end is a literal
+    double jam_j_end_value;           // literal end value
+    int    jam_j_end_slot;            // stable slot holding the end otherwise
+    int    jam_rowfetch_n;            // invariant row fetches in the prologue
+    struct {
+        int dst;                      // fetch destination slot (row base)
+        int tbl;                     // source table slot
+        int key;                     // key slot (stable, invariant)
+    } jam_rowfetch[JIT_VEC_JAM_BASES];
+    int    jam_n_bases;              // resolved row bases (k-indexed elements
+    struct {                         // and direct lane-varying loads)
+        int slot;                    // slot holding the row table
+        bool need_k;                 // serves row[k] loads: bounds vs k end
+        bool need_j;                 // serves row[j] loads: bounds vs j end
+        int  fetch_idx;               // >= 0: slot is jam_rowfetch[fetch_idx].dst
+    } jam_base[JIT_VEC_JAM_BASES];
+    int    jam_n_vtabs;               // k-indexed row tables feeding lane loads
+    struct {
+        int slot;                    // frame slot of the outer table tbl
+        int row_node;                // producer node of tbl[k]
+    } jam_vtab[JIT_VEC_JAM_VTABS];
+    int    jam_n_tables;              // frame slots registered for the
+    int    jam_table[JIT_VEC_JAM_TABLES]; // dispatcher's hash-part guard
 
     // escape-shape details
     int    esc_x_slot;               // slot holding the x state

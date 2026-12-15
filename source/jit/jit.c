@@ -227,6 +227,9 @@ JITContext* jit_create(BytecodeChunk* chunk) {
         info->vec_src_tbl[0]      = -1;
         info->vec_src_tbl[1]      = -1;
         info->vec_src_tbl[2]      = -1;
+        info->vec_src_tbl[3]      = -1;
+        info->vec_src_tbl[4]      = -1;
+        info->vec_src_tbl[5]      = -1;
         info->vec_src_n            = 0;
 
         bool any = false;                                        // did any variant succeed?
@@ -695,8 +698,11 @@ JitLoopResult jit_try_native_loop(JITContext* ctx, int pc, uint64_t* regs,
             double rv = AS_NUMBER(regs[info->for_var_reg]);
             if (vm->iterator_depth >= 0) {
                 vm->iterator_stack[vm->iterator_depth].index = rv;
-                vm->iterator_stack[vm->iterator_depth].end =
-                    AS_NUMBER(regs[info->for_end_reg]);
+                // the end temp may be a reused register the loop body has since overwritten
+                if (info->for_end_reg >= 0 && info->for_end_reg < frame_size &&
+                    IS_NUMBER(regs[info->for_end_reg]))
+                    vm->iterator_stack[vm->iterator_depth].end =
+                        AS_NUMBER(regs[info->for_end_reg]);
                 vm->iterator_stack[vm->iterator_depth].step =
                     (double)info->for_step_value;
             }
