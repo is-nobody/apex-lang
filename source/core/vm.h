@@ -463,6 +463,8 @@ void vm_schedule_timer(VM* vm, double seconds, FutureObject* fut);
 
 // drives the scheduler until the target future resolves
 bool vm_drive_until(VM* vm, Value target, Value* out_result);
+bool vm_ensure_frame_capacity(VM* vm, int frame_idx, int needed_reg);
+Value vm_concat_values(Value left, Value right);
 
 // synchronously interprets functions[func_idx] with the args currently on the vm args stack
 int vm_call_sync(VM* vm, Value* dst, int func_idx, int arg_count);

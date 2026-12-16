@@ -58,6 +58,25 @@ file(GLOB_RECURSE APEX_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/source/*.c")
 list(APPEND APEX_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/main.c")
 
+# pure-asm vm dispatcher (vm_asm_x86-64.S)
+option(APEX_ASM_VM "Use the pure-asm x86-64 VM dispatcher" ON)
+if(APEX_ASM_VM AND APEX_HOST_ARCH STREQUAL "x86-64" AND
+   (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "Darwin"))
+    set(APEX_ASM_VM_AVAILABLE TRUE)
+else()
+    set(APEX_ASM_VM_AVAILABLE FALSE)
+endif()
+if(APEX_ASM_VM_AVAILABLE)
+    # the assembler only needs to exist on hosts that build the asm vm
+    enable_language(ASM OPTIONAL)
+    list(APPEND APEX_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/source/core/vm_asm_x86-64.S")
+    set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/source/core/vm_asm_x86-64.S"
+                                PROPERTIES LANGUAGE ASM)
+    message(STATUS "VM dispatcher: ASM x86-64 VM")
+else()
+    message(STATUS "VM dispatcher: C VM (ASM x86-64 VM unavailable)")
+endif()
+
 # jit sources are only compiled when the backend is available
 set(APEX_JIT_SOURCES "")
 foreach(src IN LISTS APEX_SOURCES)
@@ -113,6 +132,13 @@ if(APEX_JIT_AVAILABLE)
     if(APEX_JIT_TRACE)
         target_compile_definitions(apex PRIVATE APEX_JIT_TRACE_BUILD=1)
     endif()
+endif()
+
+# propagates the asm-vm toggle
+if(APEX_ASM_VM_AVAILABLE)
+    target_compile_definitions(apex PRIVATE APEX_ASM_MATH_KERNEL=1)
+else()
+    target_compile_definitions(apex PRIVATE APEX_ASM_MATH_KERNEL=0)
 endif()
 
 # baseline warnings and posix compatibility

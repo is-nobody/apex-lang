@@ -38,11 +38,28 @@
 #include <unistd.h>
 #endif
 
+
 // initial per-coroutine frame bookkeeping capacity; grown lazily on demand
 #define FUTURE_FRAME_INITIAL 4
 
 // union for reinterpret double bits as uint64
 typedef union { uint64_t u; double d; } du64;
+
+// two mutually exclusive interpreters selected at build time
+#if defined(__x86_64__) || defined(_M_X64)
+#ifndef APEX_ASM_MATH_KERNEL
+#define APEX_ASM_MATH_KERNEL 1           // build-time toggle: 0 = C-only
+#endif
+#else
+#define APEX_ASM_MATH_KERNEL 0           // non-x86-64 hosts: C interpreter
+#endif
+#if APEX_ASM_MATH_KERNEL
+// the asm vm entry point
+Instruction* vm_asm_x86_64_run(VM* vm, Instruction* ip);
+#endif
+
+// the c interpreter loop itself, shared by both builds
+static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip);
 
 // global runtime toggle for the JIT; false means "never call jit"
 #if APEX_JIT_ENABLED
@@ -75,8 +92,12 @@ typedef struct {
 // recursion-stack cap for table_to_string_builder
 #define TABLE_TO_STRING_MAX_DEPTH 128
 
-// thread-local current vm, set by vm_create
-static __thread VM* tls_cycle_vm = NULL;
+// thread-local current vm, set by vm_create.  The asm VM reads this TLS
+// slot directly (initial-exec model) for table cycle tracking, so the
+// variable is exported with external linkage and an alias keeps the old
+// name working inside this translation unit.
+__thread VM* apex_tls_cycle_vm = NULL;   // exported: the asm VM reads it directly
+#define tls_cycle_vm apex_tls_cycle_vm
 
 VM* vm_tls_swap(VM* vm) {
     VM* prev = tls_cycle_vm;
@@ -1251,7 +1272,8 @@ static bool future_grow_frame_arrays(FutureObject* fut, int min_size) {
 }
 
 // ensures a register frame has enough capacity for the given register index
-static bool ensure_register_capacity(VM* vm, int frame_idx, int needed_reg) {
+bool vm_ensure_frame_capacity(VM* vm, int frame_idx, int needed_reg) {
+    // public: the asm kernel calls this to grow frames
     int arrays_size = vm->current_task ? vm->current_task->frame_arrays_size : VM_MAX_FRAMES;
     if (frame_idx >= arrays_size) {                      // frame beyond currently allocated arrays
         if (vm->current_task == NULL) return false;      // top-level arrays are always VM_MAX_FRAMES
@@ -1770,7 +1792,7 @@ VM* vm_create(const char* source) {
         return NULL;
     }
     
-    if (!ensure_register_capacity(vm, 0, REGISTER_INITIAL_SIZE - 1)) {
+    if (!vm_ensure_frame_capacity(vm, 0, REGISTER_INITIAL_SIZE - 1)) {
         free(vm->frame_offset);
         free(vm->frame_capacity);
         free(vm->frame_used);
@@ -2153,7 +2175,8 @@ bool vm_execute(VM* vm, BytecodeChunk* chunk) {
             }
         }
 
-#if APEX_JIT_ENABLED
+#if APEX_JIT_ENABLED && !APEX_ASM_MATH_KERNEL
+        // asm vm owns the whole dispatch loop
         jit_destroy(vm->jit);
         vm->jit = NULL;
 
@@ -2167,7 +2190,7 @@ bool vm_execute(VM* vm, BytecodeChunk* chunk) {
         if (needed_regs < REGISTER_INITIAL_SIZE) {
             needed_regs = REGISTER_INITIAL_SIZE;              // enforce minimum frame size
         }
-        if (!ensure_register_capacity(vm, 0, needed_regs)) {  // allocate or grow frame 0
+        if (!vm_ensure_frame_capacity(vm, 0, needed_regs)) {  // allocate or grow frame 0
             vm->had_error = true;                             // allocation failed
             vm->running = false;                              // stop execution
             return false;                                     // bail out
@@ -2181,6 +2204,71 @@ bool vm_execute(VM* vm, BytecodeChunk* chunk) {
         vm->preserve_globals = false;                         // flag is one-shot
     }
     
+    register Instruction* ip = top_level ? vm->code : &vm->code[vm->current_task->saved_ip];  // resume point or entry
+    VM* prev_tls_vm = vm_tls_swap(vm);     // scope the tls tracker to this vm for the duration of the run
+#if APEX_ASM_MATH_KERNEL
+    // pure-asm vm with c-interpreter fallback
+    while (vm->running) {
+        Instruction* parked = vm_asm_x86_64_run(vm, ip);
+        if (!vm->running) break;                    // halt / suspend / error
+        // c fallback: run from the parked ip until halt/suspend
+        vm->running = false;                       // C loop owns the flag now
+        vm_c_loop(vm, chunk, parked);               // C interpreter until halt/suspend
+        break;                                      // fall to halt tail + drain
+    }
+    goto vm_halt_tail;
+#else
+    vm_c_loop(vm, chunk, ip);                       // plain C interpreter for the whole run
+#endif
+vm_halt_tail:
+
+        vm->running = false;
+
+        // drain scheduler on normal exit, skip on os.exit()
+        if (top_level && !vm->had_error && !vm->exit_requested) {
+            SavedVMContext saved_ctx;                   // snapshot of top-level pool
+            vm_context_save(vm, &saved_ctx);
+
+            int saved_iter_depth = vm->iterator_depth;  // snapshot of top-level numeric loop depth
+            int saved_titer = vm->table_iter_depth;     // snapshot of top-level table iterator depth
+
+            while (!vm->had_error && (vm->ready_count > 0 || vm->timers != NULL
+                                      || vm->pending_workers > 0)) {
+                bool ran = false;
+
+                while (vm->ready_count > 0 && !vm->had_error) {
+                    FutureObject* task = scheduler_pop(vm);   // take next task
+                    ran = true;
+
+                    vm_context_enter(vm, task);               // install task's private pool
+                    vm_execute(vm, chunk);                    // run one slice
+                    vm_context_capture(vm, task);             // save pool state back
+
+                    vm_context_restore(vm, &saved_ctx);       // back to top-level pool
+                    value_decref(MAKE_FUTURE(task));          // drop queue reference
+                }
+                if (vm->had_error) break;
+
+                if (vm_drain_completions(vm) > 0) continue;  // finished workers woke futures
+
+                if (vm->timers || vm->pending_workers > 0) { // wait on timers or workers
+                    wait_for_next_timer(vm);
+                    poll_timers(vm);
+                } else if (!ran) {
+                    break;              // queue empty, no timers, no workers — exit
+                }
+            }
+
+            vm_context_restore(vm, &saved_ctx);             // restore top-level pool
+            vm->iterator_depth = saved_iter_depth;
+            vm->table_iter_depth = saved_titer;
+        }
+        vm_tls_restore(prev_tls_vm);  // leave the TLS tracker as we found it
+        return !vm->had_error;                      // report success of the run
+}
+
+// the plain c interpreter: the classic computed-goto dispatch loop
+static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
     static void* dispatch_table[] = {
         [OP_MOVE]               = &&OP_MOVE_LABEL,
         [OP_LOAD_CONST]         = &&OP_LOAD_CONST_LABEL,
@@ -2320,13 +2408,14 @@ bool vm_execute(VM* vm, BytecodeChunk* chunk) {
 #else
     #define APEX_TRY_JIT_LOOP() ((void)0)
 #endif
-    register Instruction* ip = top_level ? vm->code : &vm->code[vm->current_task->saved_ip];  // resume point or entry
+
+    register Instruction* ip = start_ip;             // resume point passed by the caller
     register Value* regs = vm->registers;  // current frame registers in a register for speed
     register int* frame_cap = vm->frame_capacity;  // cached frame capacity array (stable per context)
     register int* frame_off = vm->frame_offset;    // cached frame offset array (may be rebuilt on growth)
-    VM* prev_tls_vm = vm_tls_swap(vm);     // scope the tls tracker to this vm for the duration of the run
     __builtin_prefetch(ip + 1, 0, 1);      // hint cpu to prefetch next instruction
     goto *dispatch_table[ip->opcode];      // jump to first opcode handler
+
 
     OP_MOVE_LABEL: {
         int dest = ip->operands[0];              // dest register index
@@ -3871,7 +3960,7 @@ bool vm_execute(VM* vm, BytecodeChunk* chunk) {
         
         int arrays_size = vm->current_task ? vm->current_task->frame_arrays_size : VM_MAX_FRAMES;
         if (vm->current_frame >= arrays_size || frame_cap[vm->current_frame] <= needed) {
-            if (!ensure_register_capacity(vm, vm->current_frame, needed)) {
+            if (!vm_ensure_frame_capacity(vm, vm->current_frame, needed)) {
                 vm->had_error = true;             // failed to allocate frame
                 vm->running = false;              // stop execution
                 return false;                     // bail out
@@ -3957,7 +4046,7 @@ bool vm_execute(VM* vm, BytecodeChunk* chunk) {
         
         int arrays_size = vm->current_task ? vm->current_task->frame_arrays_size : VM_MAX_FRAMES;
         if (vm->current_frame >= arrays_size || frame_cap[vm->current_frame] <= needed) {
-            if (!ensure_register_capacity(vm, vm->current_frame, needed)) {
+            if (!vm_ensure_frame_capacity(vm, vm->current_frame, needed)) {
                 vm->had_error = true;                // failed to allocate frame
                 vm->running = false;                 // stop execution
                 goto OP_HALT_LABEL;                  // jump to halt
@@ -4010,7 +4099,7 @@ bool vm_execute(VM* vm, BytecodeChunk* chunk) {
         
         int arrays_size = vm->current_task ? vm->current_task->frame_arrays_size : VM_MAX_FRAMES;
         if (vm->current_frame >= arrays_size || frame_cap[vm->current_frame] <= needed) {
-            if (!ensure_register_capacity(vm, vm->current_frame, needed)) {
+            if (!vm_ensure_frame_capacity(vm, vm->current_frame, needed)) {
                 vm->had_error = true;  // failed to allocate frame
                 vm->running = false;   // stop execution
                 goto OP_HALT_LABEL;    // jump to halt
@@ -4070,7 +4159,7 @@ bool vm_execute(VM* vm, BytecodeChunk* chunk) {
         
         int arrays_size = vm->current_task ? vm->current_task->frame_arrays_size : VM_MAX_FRAMES;
         if (vm->current_frame >= arrays_size || frame_cap[vm->current_frame] <= needed) {
-            if (!ensure_register_capacity(vm, vm->current_frame, needed)) {
+            if (!vm_ensure_frame_capacity(vm, vm->current_frame, needed)) {
                 vm->had_error = true;                // failed to allocate frame
                 vm->running = false;                 // stop execution
                 goto OP_HALT_LABEL;                  // jump to halt
@@ -4409,49 +4498,42 @@ bool vm_execute(VM* vm, BytecodeChunk* chunk) {
     }
 
     OP_HALT_LABEL:
-        vm->running = false;
+        vm->running = false;                          // stop this interpreter pass
+        return !vm->had_error;                         // vm_execute tail does the drain
+}
 
-        // drain scheduler on normal exit, skip on os.exit()
-        if (top_level && !vm->had_error && !vm->exit_requested) {
-            SavedVMContext saved_ctx;                   // snapshot of top-level pool
-            vm_context_save(vm, &saved_ctx);
-
-            int saved_iter_depth = vm->iterator_depth;  // snapshot of top-level numeric loop depth
-            int saved_titer = vm->table_iter_depth;     // snapshot of top-level table iterator depth
-
-            while (!vm->had_error && (vm->ready_count > 0 || vm->timers != NULL
-                                      || vm->pending_workers > 0)) {
-                bool ran = false;
-
-                while (vm->ready_count > 0 && !vm->had_error) {
-                    FutureObject* task = scheduler_pop(vm);   // take next task
-                    ran = true;
-
-                    vm_context_enter(vm, task);               // install task's private pool
-                    vm_execute(vm, chunk);                    // run one slice
-                    vm_context_capture(vm, task);             // save pool state back
-
-                    vm_context_restore(vm, &saved_ctx);       // back to top-level pool
-                    value_decref(MAKE_FUTURE(task));          // drop queue reference
-                }
-                if (vm->had_error) break;
-
-                if (vm_drain_completions(vm) > 0) continue;  // finished workers woke futures
-
-                if (vm->timers || vm->pending_workers > 0) { // wait on timers or workers
-                    wait_for_next_timer(vm);
-                    poll_timers(vm);
-                } else if (!ran) {
-                    break;              // queue empty, no timers, no workers — exit
-                }
-            }
-
-            vm_context_restore(vm, &saved_ctx);             // restore top-level pool
-            frame_cap = vm->frame_capacity;                 // refresh cached pointers
-            frame_off = vm->frame_offset;
-            vm->iterator_depth = saved_iter_depth;
-            vm->table_iter_depth = saved_titer;
-        }
-        vm_tls_restore(prev_tls_vm);  // leave the TLS tracker as we found it
-        return !vm->had_error;
+// shared concat for the asm kernel
+Value vm_concat_values(Value left, Value right) {
+    char lbuf[64]; char rbuf[64];
+    const char* ls; int ll; const char* rs; int rl;
+    if (IS_STRING(left)) { ls = AS_STRING(left)->chars; ll = AS_STRING(left)->length; }
+    else if (IS_NUMBER(left)) {
+        double n = AS_NUMBER(left);
+        if (fabs(n) >= 1e6 || fabs(n - (long long)n) < 1e-9) ll = snprintf(lbuf, sizeof lbuf, "%.0f", n);
+        else ll = snprintf(lbuf, sizeof lbuf, "%.15g", n);
+        ls = lbuf;
+    } else if (IS_NONE(left)) { ls = "none"; ll = 4; }
+    else if (IS_BOOL(left)) { ls = AS_BOOL(left) ? "true" : "false"; ll = AS_BOOL(left) ? 4 : 5; }
+    else { ls = ""; ll = 0; }
+    if (IS_STRING(right)) { rs = AS_STRING(right)->chars; rl = AS_STRING(right)->length; }
+    else if (IS_NUMBER(right)) {
+        double n = AS_NUMBER(right);
+        if (fabs(n) >= 1e6 || fabs(n - (long long)n) < 1e-9) rl = snprintf(rbuf, sizeof rbuf, "%.0f", n);
+        else rl = snprintf(rbuf, sizeof rbuf, "%.15g", n);
+        rs = rbuf;
+    } else if (IS_NONE(right)) { rs = "none"; rl = 4; }
+    else if (IS_BOOL(right)) { rs = AS_BOOL(right) ? "true" : "false"; rl = AS_BOOL(right) ? 4 : 5; }
+    else { rs = ""; rl = 0; }
+    int total = ll + rl;                              // combined length
+    StringObject* out = (StringObject*)malloc(sizeof(StringObject) + total + 1);
+    if (!out) return MAKE_NONE();                     // oom: none
+    out->header.ref_count = 1;                        // fresh object
+    out->header.type      = VAL_STRING;               // mark type
+    out->length           = total;                    // length
+    out->hash_computed    = false;                    // hash invalid
+    out->hash             = 0;                        // clear hash
+    memcpy(out->chars, ls, ll);                       // copy left part
+    memcpy(out->chars + ll, rs, rl);                  // copy right part
+    out->chars[total] = '\0';                         // terminate
+    return MAKE_STRING(out);                          // tagged result
 }
