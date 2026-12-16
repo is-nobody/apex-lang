@@ -25,6 +25,8 @@ typedef enum {
     JIT_VECSHAPE_SEARCH,   // if cond { res = ...; break }
     JIT_VECSHAPE_ESCAPE,   // escape-time iteration across lanes
     JIT_VECSHAPE_JAM_REDUCE, // for j { s = seed; for k { s = s ± term }; row[j] = s }
+    JIT_VECSHAPE_NEST_REDUCE, // for j { row_j = t[..][j]; for k { s = s ± row_j[k] } }
+    JIT_VECSHAPE_JAM_BUILD, // for j { row = []; base[j] = row; for k { row[k] = f(j,k) } }
 } JitVecShape;
 
 // what a search hit stores into its result slot
@@ -44,6 +46,9 @@ typedef enum {
 #define JIT_VEC_JAM_BASES 4
 #define JIT_VEC_JAM_VTABS 2
 #define JIT_VEC_JAM_TABLES 6
+
+// upper bound on invariant row-fetch hops in one chain (t[a][b][c] = 3 hops)
+#define JIT_VEC_ROWCHAIN_HOPS 4
 
 // maximum pre-inner instructions tolerated in a jam-reduce prologue
 #define JIT_VEC_JAM_MAX_PRE 12
@@ -73,6 +78,16 @@ typedef struct {
                          // the lane-varying source the shape vectorizes over
     int    jam_row_node; // jam_lane_j: producer node of the row, -1 when the
                          // base is a stable row slot held directly
+
+    // jam-build node roles (shape == JIT_VECSHAPE_JAM_BUILD)
+    bool   jb_jscalar;   // per-outer-iteration scalar
+    bool   jb_is_j;      // the outer counter itself as a value
+
+    // universal row-chain and induction roles
+    bool   is_rowbase;   // invariant-key TABLE_GET: tbl[key] fetched once at entry
+    int    rb_base_node; // is_rowbase: prior hop's node index
+    int    rb_key_slot;  // is_rowbase: the invariant key slot of this hop
+    bool   is_counter;   // the loop counter as a lane-varying value
 } JitVecNode;
 
 // per-loop vectorization plan, filled by vec_analyze_loop
@@ -99,6 +114,11 @@ typedef struct {
 
     int   acc_slot;                  // accumulator frame slot (reduce/count/search)
     int   red_term_node;             // reduce: node summed into the accumulator
+
+    // invariant row-chain specialization (map/fill/zip/reduce family)
+    int   store_rowbase;             // store base resolved through a chain, -1 none
+    int   n_rb_loads;                // distinct row-chain nodes feeding loads
+    int   rb_load_node[2];           // their node indices (VG_SRC0 / VG_SRC1)
 
     int   hit_slot;                  // search: slot written on a hit
     int   fill_slot;                 // live-in scalar written to every element
@@ -154,6 +174,40 @@ typedef struct {
     } jam_vtab[JIT_VEC_JAM_VTABS];
     int    jam_n_tables;              // frame slots registered for the
     int    jam_table[JIT_VEC_JAM_TABLES]; // dispatcher's hash-part guard
+
+    // nest-reduce details
+    bool   nr_lane_base_live;        // lane hop roots at a live-in frame slot
+    int    nr_lane_base_slot;        // lane hop's base slot (frame or rowfetch dst)
+    int    nr_lane_dst;              // slot the j-keyed hop writes
+    int    nr_lane_post_n;           // stable hops after the j-keyd hop
+    int    nr_lane_post_key[JIT_VEC_ROWCHAIN_HOPS]; // their invariant keys
+    int    nr_lane_row_slot;         // final row slot the inner loads read
+    int    nr_term_slot;             // inner load's destination slot
+
+    // jam-build details
+    int    jb_inner_var;           // inner counter slot (k)
+    bool   jb_k_first_const;      // inner start is a literal
+    double jb_k_first_value;      // its value when literal
+    int    jb_k_first_slot;       // stable slot holding the start otherwise
+    bool   jb_k_last_const;       // inner end is a literal
+    double jb_k_last_value;      // its value when literal
+    int    jb_k_last_slot;       // stable slot holding the end otherwise
+    bool   jb_j_end_const;        // outer end is a literal
+    double jb_j_end_value;       // its value when literal
+    int    jb_j_end_slot;        // stable slot holding the end otherwise
+    int    jb_n_hops;             // invariant base hops; 0 = base is a frame slot
+    struct {
+        int dst;                  // hop destination slot (last one is the base)
+        int tbl;                 // source table slot (frame slot for hop 0)
+        int key;                 // invariant key slot
+    } jb_hop[JIT_VEC_ROWCHAIN_HOPS];
+    int    jb_base_slot;          // frame slot of the base when n_hops == 0
+    int    jb_n_jnodes;           // j-scalar nodes, bytecode order
+    int    jb_jnode[JIT_VEC_MAX_NODES]; // their node indices
+    int    jb_val_form;           // 0: f(j) only, 1: k only, 2: combine(j,k)
+    int    jb_knode;              // combine form: the tip node, -1 otherwise
+    bool   jb_k_on_lhs;          // combine form: k counter is the left operand
+    int    jb_inv_node;           // combine: non-k operand node; form 0: the tip
 
     // escape-shape details
     int    esc_x_slot;               // slot holding the x state

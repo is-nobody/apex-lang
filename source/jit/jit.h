@@ -75,4 +75,13 @@ void jit_set_vm(JITContext* ctx, void* vm);
 // returns true when pc is a registered native-loop entry with compiled code
 bool jit_loop_at(JITContext* ctx, int pc);
 
+// prepares a table row for vectorized counter-keyed stores
+struct Table;
+bool jit_vec_row_store_prepare(struct Table* t, int64_t start, int64_t end,
+                               int kernel_owns);
+
+// jam-build row creation
+struct Table* jit_vec_jam_build_row(struct Table* base, int64_t j0,
+                                    int64_t k_start0, int64_t k_end);
+
 #endif

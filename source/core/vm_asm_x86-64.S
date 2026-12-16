@@ -240,6 +240,31 @@ vm_asm_x86_64_run:
     jmp    .Ldispatch
     .endm
 
+# try_jit_loop — at a potential native-loop entry
+    .macro TRY_JIT_LOOP
+# ifdef APEX_JIT_ENABLED
+    mov    VM_jit(%r14), %rax
+    test   %rax, %rax
+    jz     9f                                # no jit: scalar path
+    sub    $16, %rsp                         # keep the c stack 16-aligned
+    mov    %rsi, (%rsp)                      # home the QNAN constant
+    vzeroupper
+    mov    %r14, %rdi                        # vm
+    mov    %rbx, %rsi                        # ip
+    call   vm_asm_jit_loop_bridge@PLT
+    mov    (%rsp), %rsi                      # restore the kernel constant
+    add    $16, %rsp
+    test   %rax, %rax
+    jz     9f                                # no kernel covers this pc
+    mov    %rax, %rbx                        # rbx = resume ip
+    mov    VM_registers(%r14), %r15          # reload regs (pool may move)
+    cmpb   $0, VM_running(%r14)
+    je     .Ldone                            # the native loop stopped the vm
+    jmp    .Ldispatch
+9:
+# endif
+    .endm
+
 # .Ldec_ref — inline value_decref
 .Ldec_ref:
     mov    %rsi, %rax
@@ -755,6 +780,7 @@ vm_asm_x86_64_run:
 
 # OP_JUMP (19)
 .Lop_jump:
+    TRY_JIT_LOOP
     movl   4(%rbx), %eax        # target
     mov    VM_code(%r14), %rcx  # code base
     shl    $4, %eax             # target * 16
@@ -780,6 +806,7 @@ vm_asm_x86_64_run:
 # cjump \NAME \CMP \NANJUMP
     .macro CJUMP NAME, CMP, NANJUMP
 .Lop_\NAME:
+    TRY_JIT_LOOP
     movl   4(%rbx), %r9d        # target
     movl   8(%rbx), %ecx        # a reg
     movl   12(%rbx), %edx       # b reg
@@ -807,6 +834,7 @@ vm_asm_x86_64_run:
 # cji \NAME \CMP \NANJUMP
     .macro CJI NAME, CMP, NANJUMP
 .Lop_\NAME:
+    TRY_JIT_LOOP
     movl   4(%rbx), %r9d        # target
     movl   8(%rbx), %ecx        # a reg
     movl   12(%rbx), %edx       # imm 0..65535
@@ -833,6 +861,7 @@ vm_asm_x86_64_run:
 
 # OP_JUMP_IF_NONE (35)
 .Lop_jump_if_none:
+    TRY_JIT_LOOP
     movl   4(%rbx), %r9d        # target
     movl   8(%rbx), %ecx        # operand reg
     movabs $TAG_NONE_ENC, %rax
@@ -847,6 +876,7 @@ vm_asm_x86_64_run:
 
 # OP_JUMP_IF_NOT_NONE (36)
 .Lop_jump_if_not_none:
+    TRY_JIT_LOOP
     movl   4(%rbx), %r9d        # target
     movl   8(%rbx), %ecx        # operand reg
     movabs $TAG_NONE_ENC, %rax
@@ -1044,13 +1074,7 @@ vm_asm_x86_64_run:
 # forcond \NAME \ONPASS \ONFAIL
     .macro FORCOND NAME, ONPASS, ONFAIL
 .Lop_\NAME:
-# ifdef APEX_JIT_ENABLED
-    mov    VM_jit(%r14), %rax
-    test   %rax, %rax
-    jz     1f
-    jmp    .Ldone                         # jit active: C hook runs the loop
-1:
-# endif
+    TRY_JIT_LOOP
     movl   4(%rbx), %r9d                  # var_reg
     xorps  %xmm3, %xmm3                   # 0.0 (regenerated: dec_ref calls may clobber)
     mov    VM_iterator_depth(%r14), %rax
@@ -1949,9 +1973,26 @@ vm_asm_x86_64_run:
     cmpl   $(1024 - 1), %eax
     jae    .Ldone                               # overflow: c prints error
 # ifdef APEX_JIT_ENABLED
-    mov    VM_jit(%r14), %rdx
-    test   %rdx, %rdx
-    jne    .Ldone                               # jit active: c fast path
+    mov    VM_jit(%r14), %rax
+    test   %rax, %rax
+    jz     1f                                  # no jit: regular call
+    # native callee fast path: vm_asm_jit_call_many(vm, func_idx, dest, argc)
+    sub    $32, %rsp                           # keep the c stack 16-aligned
+    mov    %rsi, (%rsp)                        # home the QNAN constant
+    vzeroupper
+    mov    %r14, %rdi                          # vm
+    movl   8(%rbx), %esi                       # func_idx
+    movl   4(%rbx), %edx                       # dest_reg
+    movl   12(%rbx), %ecx                      # arg_count
+    call   vm_asm_jit_call_many@PLT
+    mov    (%rsp), %rsi                         # restore the kernel constant
+    add    $32, %rsp
+    testb  %al, %al
+    jz     1f                                  # not native: regular call
+    cmpb   $0, VM_running(%r14)
+    je     .Ldone                              # callee stopped the vm
+    NEXTI
+1:
 # endif
     movl   8(%rbx), %edx                        # func_idx
     # needed = max(max_registers, arg_count)
@@ -2830,6 +2871,7 @@ NEXTI
     ret
 
 .Lop_jump_if_eq:
+    TRY_JIT_LOOP
     movl   8(%rbx), %ecx                      # left reg
     movl   12(%rbx), %edx                     # right reg
     mov    (%r15,%rcx,8), %rax                # l
@@ -2898,6 +2940,7 @@ NEXTI
     NEXTI
 
 .Lop_jump_if_neq:
+    TRY_JIT_LOOP
     movl   8(%rbx), %ecx                      # left reg
     movl   12(%rbx), %edx                     # right reg
     mov    (%r15,%rcx,8), %rax                # l
@@ -3431,6 +3474,7 @@ NEXTI
     NEXTI
 
 .Lop_jump_table:
+    TRY_JIT_LOOP
     movl   4(%rbx), %ecx                      # subject reg
     mov    (%r15,%rcx,8), %rax
     mov    %rsi, %r11
@@ -3681,9 +3725,25 @@ NEXTI
     cmpl   $(1024 - 1), %eax                   # >= VM_MAX_CALL_FRAMES-1
     jae    .Lcall_bail
 # ifdef APEX_JIT_ENABLED
-    mov    VM_jit(%r14), %rdx
-    test   %rdx, %rdx
-    jne    .Lcall_bail                          # native jit active: C owns it
+    mov    VM_jit(%r14), %rax
+    test   %rax, %rax
+    jz     1f                                 # no jit: regular call
+    # native callee fast path: vm_asm_jit_call_0(vm, func_idx, dest_reg)
+    sub    $32, %rsp
+    mov    %rsi, (%rsp)
+    vzeroupper
+    mov    %r14, %rdi                         # vm
+    movl   8(%rbx), %esi                      # func_idx
+    movl   4(%rbx), %edx                      # dest_reg
+    call   vm_asm_jit_call_0@PLT
+    mov    (%rsp), %rsi
+    add    $32, %rsp
+    testb  %al, %al
+    jz     1f                                 # not native: regular call
+    cmpb   $0, VM_running(%r14)
+    je     .Ldone                             # callee stopped the vm
+    NEXTI
+1:
 # endif
     jmp    .Lcall_setup
 
@@ -3692,9 +3752,27 @@ NEXTI
     cmpl   $(1024 - 1), %eax
     jae    .Lcall_bail
 # ifdef APEX_JIT_ENABLED
-    mov    VM_jit(%r14), %rdx
-    test   %rdx, %rdx
-    jne    .Lcall_bail
+    mov    VM_jit(%r14), %rax
+    test   %rax, %rax
+    jz     1f                                 # no jit: regular call
+    # native callee fast path: vm_asm_jit_call_1(vm, func_idx, dest, arg)
+    sub    $32, %rsp
+    mov    %rsi, (%rsp)
+    vzeroupper
+    mov    %r14, %rdi                         # vm
+    movl   8(%rbx), %esi                      # func_idx
+    movl   4(%rbx), %edx                     # dest_reg
+    movl   12(%rbx), %ecx                     # arg reg index
+    mov    (%r15,%rcx,8), %rcx                # arg value -> rcx
+    call   vm_asm_jit_call_1@PLT
+    mov    (%rsp), %rsi
+    add    $32, %rsp
+    testb  %al, %al
+    jz     1f                                 # not native (or tagged arg): regular
+    cmpb   $0, VM_running(%r14)
+    je     .Ldone                             # callee stopped the vm
+    NEXTI
+1:
 # endif
     movl   12(%rbx), %r10d                     # arg reg
     mov    (%r15,%r10,8), %r12                  # _arg snapshot (callee-saved)
@@ -3705,9 +3783,29 @@ NEXTI
     cmpl   $(1024 - 1), %eax
     jae    .Lcall_bail
 # ifdef APEX_JIT_ENABLED
-    mov    VM_jit(%r14), %rdx
-    test   %rdx, %rdx
-    jne    .Lcall_bail
+    mov    VM_jit(%r14), %rax
+    test   %rax, %rax
+    jz     1f                                 # no jit: regular call
+    # native callee fast path: vm_asm_jit_call_2(vm, func_idx, dest, a1, a2)
+    sub    $32, %rsp
+    mov    %rsi, (%rsp)
+    vzeroupper
+    mov    %r14, %rdi                         # vm
+    movl   8(%rbx), %esi                      # func_idx
+    movl   4(%rbx), %edx                      # dest_reg
+    movl   12(%rbx), %r8d                     # arg_base
+    mov    (%r15,%r8,8), %rcx                 # a1 -> rcx (4th param)
+    inc    %r8                                 # arg_base + 1
+    mov    (%r15,%r8,8), %r8                  # a2 -> r8 (5th param)
+    call   vm_asm_jit_call_2@PLT
+    mov    (%rsp), %rsi
+    add    $32, %rsp
+    testb  %al, %al
+    jz     1f                                 # not native: regular call
+    cmpb   $0, VM_running(%r14)
+    je     .Ldone                             # callee stopped the vm
+    NEXTI
+1:
 # endif
     # args live in consecutive caller registers arg_base, arg_base+1
     movl   12(%rbx), %r10d                     # arg_base
@@ -4138,6 +4236,7 @@ NEXTI
     jmp    .Ldone
 
 .Lop_table_iter_next:
+    TRY_JIT_LOOP
     movl   VM_table_iter_depth(%r14), %eax
     shl    $5, %eax
     mov    VM_table_iters(%r14), %rdi

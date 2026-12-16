@@ -138,6 +138,7 @@ typedef struct {
 
     bool     has_basic_ops;   // body uses standard-opcode helpers (refcounted stores)
     uint64_t owned_writes;    // slots whose in-loop writes hold owned (increfed) references
+    bool     vec_only;        // refcount bookkeeping clashes
     bool     globals_via_helper;  // globals accessed through helpers, rbx stays free
 
     // transient emit state
@@ -155,6 +156,7 @@ typedef struct {
     int   vec_bails;                                  // times the simd variant bailed out
     int   vec_completes;                              // times it completed the loop natively
     int   vec_dst_tbl;                                // simd store target slot, -1 otherwise
+    bool  vec_store_grows;                            // simd variant grows the store row itself
     int   vec_src_tbl[6];                             // simd source table slots, -1 otherwise
     int   vec_src_n;                                  // number of simd source tables
     void (*native_fn_slow)(uint64_t*, uint64_t*);     // slow-path entry (base arith), NULL if not emitted

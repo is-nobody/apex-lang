@@ -6,6 +6,7 @@
 #include "jit_internal.h"
 #include "jit_ops.h"
 #include "vm.h"
+#include "array_arena.h"
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
@@ -163,7 +164,8 @@ JITContext* jit_create(BytecodeChunk* chunk) {
 
     // allocate executable memory via the backend (mmap / virtualalloc)
     size_t cap = (size_t)chunk->code_count * be->bytes_per_instruction + 16384
-               + x86_builtin_site_budget(chunk, 0, chunk->code_count);
+               + x86_builtin_site_budget(chunk, 0, chunk->code_count)
+               + 24576ULL * (uint64_t)(ctx->loop_count > 0 ? ctx->loop_count : 0);
     ctx->code = (uint8_t*)be->alloc_exec(cap);
     if (!ctx->code) {                                            // allocation failed
         return jit_fail(ctx, prev_bail);                         // cleanup
@@ -224,6 +226,7 @@ JITContext* jit_create(BytecodeChunk* chunk) {
         info->vec_entries        = 0;                            // runtime selection counters
         info->vec_bails          = 0;
         info->vec_dst_tbl         = -1;
+        info->vec_store_grows     = false;
         info->vec_src_tbl[0]      = -1;
         info->vec_src_tbl[1]      = -1;
         info->vec_src_tbl[2]      = -1;
@@ -255,6 +258,13 @@ JITContext* jit_create(BytecodeChunk* chunk) {
         }
 
         if (info->kind == JIT_LOOP_NUMERIC_FOR) {
+            if (info->vec_only) {
+                // refcount clash on a body slot: scalar variants would leak
+                if (jit_trace_enabled())
+                    fprintf(stderr, "[jit] loop #%d pc=%d kind=%s not compiled: "
+                                    "vec-only (refcount clash); scalar tiers declined\n",
+                            i, info->entry_pc, jit_trace_loop_kind(info->kind));
+            } else {
             bool want_pos = (info->step_sign >= 0);              // 0 or +1
             bool want_neg = (info->step_sign <= 0);              // 0 or -1
             void* fn_pos = NULL;
@@ -298,7 +308,8 @@ JITContext* jit_create(BytecodeChunk* chunk) {
 #endif
                 }
             }
-        } else {
+            }
+        } else if (!info->vec_only) {
             void* fn = NULL;
             size_t before = cb.len;
             (void)before;                                        // only read by trace build
@@ -320,7 +331,7 @@ JITContext* jit_create(BytecodeChunk* chunk) {
         }
 
         // also emit the slow-path variant if the backend supports it
-        if (be->emit_loop_slow && info->kind != JIT_LOOP_TABLE_ITER) {
+        if (be->emit_loop_slow && info->kind != JIT_LOOP_TABLE_ITER && !info->vec_only) {
             bool slow_want_pos = (info->kind != JIT_LOOP_NUMERIC_FOR) || info->step_sign >= 0;
             bool slow_want_neg = info->kind == JIT_LOOP_NUMERIC_FOR && info->step_sign <= 0;
             void* slow_pos = NULL;
@@ -576,6 +587,95 @@ static bool counter_write_prepare(Table* t, int end) {
     return true;
 }
 
+// ---- vec store prepare instrumentation (APEX_GROW_STATS=1) ----
+extern uint64_t g_grow_fill_elems;
+uint64_t g_vsp_calls = 0, g_vsp_grows = 0, g_vsp_fill_elems = 0;
+__attribute__((destructor)) static void vsp_stats_dump(void) {
+    if (!getenv("APEX_GROW_STATS")) return;
+    fprintf(stderr, "[vsp] prepare calls=%llu grows=%llu fill_elems=%llu\n",
+            (unsigned long long)g_vsp_calls, (unsigned long long)g_vsp_grows,
+            (unsigned long long)g_vsp_fill_elems);
+}
+
+// prepares a table row for vectorized counter-keyed stores
+bool jit_vec_row_store_prepare(Table* t, int64_t start, int64_t end, int kernel_owns) {
+    if (!t || start < 0 || end <= start || end > 2147483647) return false;
+    g_vsp_calls++;
+    if (!t->array_part) {                          // first array-part allocation
+        int cap = (int)end;                        // size from the store bound
+        Value* fresh = apex_array_alloc(cap);      // hugepage arena
+        if (!fresh) return false;
+        t->array_part = fresh;
+        t->array_capacity = cap;
+        int fill_to = kernel_owns ? (int)start : cap;   // kernel owns the window
+        for (int i = t->array_count; i < fill_to; i++)
+            fresh[i] = MAKE_NONE();                // holes below the window
+        g_vsp_fill_elems += (uint64_t)(fill_to - t->array_count);
+        return true;                               // count stays; kernel syncs it
+    }
+    if (t->array_capacity < (int)end) {          // capacity-only growth
+        g_vsp_grows++;
+        int new_cap = t->array_capacity > 0 ? t->array_capacity : 8;
+        while (new_cap < (int)end) new_cap *= 2;
+        Value* fresh = apex_array_alloc(new_cap);  // hugepage arena, no per-4KiB faults
+        if (!fresh) return false;
+        if (t->array_part) {
+            memcpy(fresh, t->array_part, (size_t)t->array_count * sizeof(Value));
+            apex_array_free(t->array_part, t->array_capacity);
+        }
+        for (int i = t->array_count; i < new_cap; i++)
+            fresh[i] = MAKE_NONE();
+        g_vsp_fill_elems += (uint64_t)(new_cap - t->array_count);
+        t->array_part = fresh;
+        t->array_capacity = new_cap;
+    }
+    int hi = (int)end < t->array_count ? (int)end : t->array_count;
+    for (int i = (int)start; i < hi; i++) {       // refcounted old values?
+        Value v = t->array_part[i];
+        if ((v & QNAN) == QNAN) {
+            uint64_t tag = (v >> TAG_SHIFT) & TAG_MASK;
+            if (tag == TAG_STRING || tag == TAG_TABLE ||
+                tag == TAG_FUNCTION || tag == TAG_FUTURE) return false;
+        }
+    }
+    return true;
+}
+
+// jam-build stats (APEX_GROW_STATS=1)
+uint64_t g_jb_rows = 0, g_jb_fill_elems = 0;
+__attribute__((destructor)) static void jb_stats_dump(void) {
+    if (!getenv("APEX_GROW_STATS")) return;
+    fprintf(stderr, "[jb] rows=%llu fill_elems=%llu\n",
+            (unsigned long long)g_jb_rows, (unsigned long long)g_jb_fill_elems);
+}
+
+Table* jit_vec_jam_build_row(Table* base, int64_t j0, int64_t k_start0,
+                             int64_t k_end) {
+    // bounds mirror the validated kernel state
+    if (!base || j0 < 0 || k_start0 < 0 ||
+        k_end < k_start0 || k_end > 2147483647) return NULL;
+    Table* row = table_create(8);                     // fresh row, ref_count = 1
+    if (!row) return NULL;
+    if (k_end > k_start0) {                          // fill window: size from it
+        Value* fresh = apex_array_alloc((int)k_end);   // hugepage arena
+        if (!fresh) {                                // OOM: release and decline
+            value_decref(MAKE_TABLE(row));             // unlinks + frees safely
+            return NULL;
+        }
+        for (int i = 0; i < (int)k_start0; i++)      // holes below the window
+            fresh[i] = MAKE_NONE();
+        row->array_part = fresh;
+        row->array_capacity = (int)k_end;
+        row->array_count = (int)k_start0;            // kernel raises it to k_end
+        g_jb_fill_elems += (uint64_t)(k_end - k_start0);
+    }
+    // store into base[j0] with TABLE_SET_NUM semantics
+    base->array_part[j0] = MAKE_TABLE(row);
+    if (j0 >= base->array_count) base->array_count = (int)j0 + 1;
+    g_jb_rows++;
+    return row;
+}
+
 // runs a compiled loop natively if its entry pc matches and all guards pass
 JitLoopResult jit_try_native_loop(JITContext* ctx, int pc, uint64_t* regs,
                                   int frame_size, int* exit_pc) {
@@ -668,7 +768,8 @@ JitLoopResult jit_try_native_loop(JITContext* ctx, int pc, uint64_t* regs,
         IS_NUMBER(regs[info->for_end_reg])) {
         // destination must already have room for every element
         int ts = info->table.slot;
-        if (ts >= 0 && ts < frame_size && IS_TABLE(regs[ts])) {
+        if (!info->vec_store_grows &&
+            ts >= 0 && ts < frame_size && IS_TABLE(regs[ts])) {
             Table* t = AS_TABLE(regs[ts]);
             if (t->array_capacity < (int)AS_NUMBER(regs[info->for_end_reg]))
                 vec_ok = false;               // would need growth: scalar jit grows
@@ -680,6 +781,8 @@ JitLoopResult jit_try_native_loop(JITContext* ctx, int pc, uint64_t* regs,
         double (*vec_fn)(uint64_t*, uint64_t*) = NULL;
         memcpy(&vec_fn, &info->native_fn_vec, sizeof(vec_fn));  // avoid cast ub
         double bail = vec_fn(regs, globals_early);
+        if (jit_trace_enabled())
+            fprintf(stderr, "[jit] vec pc=%d ret=%.1f\n", pc, bail);
         if (bail == 0.0) {                                     // completed natively
             info->vec_completes++;
             *exit_pc = info->exit_pc;

@@ -1937,8 +1937,10 @@ static void detect_loops_in_function(JITContext* ctx, int func_idx) {
         add_loop(ctx, start, end, entry, pc, exit_pc, kind,      // register the loop
                  for_var_reg, for_end_reg, for_step_reg, step_sign, step_value, nregs,
                  init_table_reg);
-        if (!basic_loop_is_consistent(ctx, &ctx->loops[ctx->loop_count - 1]))
-            ctx->loop_count--;                                   // refcount clash: leave to interpreter
+        if (!basic_loop_is_consistent(ctx, &ctx->loops[ctx->loop_count - 1])) {
+            // refcount bookkeeping the scalar tiers cannot keep straight
+            ctx->loops[ctx->loop_count - 1].vec_only = true;
+        }
     }
 }
 

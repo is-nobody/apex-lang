@@ -91,6 +91,18 @@ static bool peephole_is_local_reg(CodeGenerator* cg, int reg) {
     return false;
 }
 
+// true when `reg` currently pins a materialized constant for the const cache;
+// later cache hits read this register directly, so the load must stay put
+static bool peephole_is_const_pinned(CodeGenerator* cg, int reg) {
+    for (int i = 0; i < cg->num_cache.count; i++) {
+        if (cg->num_cache.regs[i] == reg) return true;
+    }
+    for (int i = 0; i < cg->str_cache.count; i++) {
+        if (cg->str_cache.regs[i] == reg) return true;
+    }
+    return false;
+}
+
 // fuse this instruction into the previous one; returns fused pc or -1
 int try_peephole_fuse(CodeGenerator* cg, Instruction* inst) {
     if (cg->chunk->code_count == 0) return -1;
@@ -115,12 +127,15 @@ int try_peephole_fuse(CodeGenerator* cg, Instruction* inst) {
     }
 
     // LOAD d,k + MOVE e,d  ->  LOAD e,k
+    // blocked while d pins a cached constant: future cache hits (or a second
+    // move reading d) still expect the load to define d in place
     if ((prev->opcode == OP_LOAD_NUM_IMM || prev->opcode == OP_LOAD_NUM ||
          prev->opcode == OP_LOAD_BOOL    || prev->opcode == OP_LOAD_NONE) &&
         inst->opcode == OP_MOVE &&
         prev->operands[0] == inst->operands[1] &&
         prev->operands[0] != inst->operands[0] &&
-        !peephole_is_local_reg(cg, prev->operands[0])) {
+        !peephole_is_local_reg(cg, prev->operands[0]) &&
+        !peephole_is_const_pinned(cg, prev->operands[0])) {
         prev->operands[0] = inst->operands[0];
         return cg->chunk->code_count - 1;
     }

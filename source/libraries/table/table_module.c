@@ -5,6 +5,7 @@
 
 #include "table_module.h"
 #include "vm.h"
+#include "array_arena.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -123,7 +124,7 @@ bool table_call_builtin(VM* vm, const char* name, int arg_count, Value* args, Va
                 for (int i = 0; i < table->array_count; i++) {     // iterate over array elements
                     value_decref(table->array_part[i]);            // release each array element
                 }
-                free(table->array_part);                           // free array part memory
+                apex_array_free(table->array_part, table->array_capacity);  // free array part memory
                 table->array_part = NULL;                          // clear pointer
                 table->array_capacity = 0;                         // reset capacity
                 table->array_count = 0;                            // reset count
@@ -141,7 +142,7 @@ bool table_call_builtin(VM* vm, const char* name, int arg_count, Value* args, Va
         if (table->array_count > 0) {                                                     // copy array part if exists
             dst->array_count = table->array_count;                                        // copy array count
             dst->array_capacity = table->array_capacity > 0 ? table->array_capacity : 8;  // copy capacity
-            dst->array_part = (Value*)calloc(dst->array_capacity, sizeof(Value));         // allocate array
+            dst->array_part = apex_array_alloc(dst->array_capacity);  // allocate array (arena-backed)
             for (int i = 0; i < table->array_count; i++) {                    // iterate over elements
                 dst->array_part[i] = table->array_part[i];                    // copy element
                 value_incref(dst->array_part[i]);                             // bump refcount for copied value
@@ -176,10 +177,12 @@ bool table_call_builtin(VM* vm, const char* name, int arg_count, Value* args, Va
         
         int total_array = src1->array_count + src2->array_count;                   // combined array size
         if (total_array > 0) {                                                     // copy array parts if any
+            int old_capacity = dst->array_capacity;                                // capacity the old block was sized for
             dst->array_count = total_array;                                        // set array count
             dst->array_capacity = total_array > 8 ? total_array : 8;               // set array capacity
-            if (dst->array_part) free(dst->array_part);                            // free existing array
-            dst->array_part = (Value*)calloc(dst->array_capacity, sizeof(Value));  // allocate new array
+            if (dst->array_part)
+                apex_array_free(dst->array_part, old_capacity);                     // free existing array
+            dst->array_part = apex_array_alloc(dst->array_capacity);               // allocate new array (arena-backed)
             
             for (int i = 0; i < src1->array_count; i++) {                      // copy first table array
                 dst->array_part[i] = src1->array_part[i];                      // copy element

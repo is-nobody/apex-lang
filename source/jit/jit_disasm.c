@@ -381,14 +381,15 @@ void jit_disasm_dump(const char* label, const uint8_t* code, size_t len)
         char mnem[200];                                      // decoded instruction text
         int n = disasm_one(code, len, off, mnem, sizeof(mnem));
         if (n <= 0) n = 1;                                   // never advance by zero
-        char hex[64];                                        // hex bytes column
+        char hex[80];                                        // hex bytes column
         size_t hp = 0;
-        int shown = n < 8 ? n : 8;                           // up to 8 bytes per line
+        int shown = n < 24 ? n : 24;                          // up to 24 bytes per line
         for (int i = 0; i < shown; i++)
             hp += (size_t)snprintf(hex + hp, sizeof(hex) - hp, "%02x ", code[off + i]);
-        for (int i = shown; i < 8; i++)                      // pad short instructions
-            hp += (size_t)snprintf(hex + hp, sizeof(hex) - hp, "   ");
-        fprintf(stderr, "  %04zx: %-24s %s   ; @%p\n", off, hex, mnem, (void*)(code + off));
+        if (shown < 24)
+            for (int i = shown; i < 24; i++)                   // pad short instructions
+                hp += (size_t)snprintf(hex + hp, sizeof(hex) - hp, "   ");
+        fprintf(stderr, "  %04zx: %-72s %s   ; @%p\n", off, hex, mnem, (void*)(code + off));
         off += (size_t)n;                                    // advance by decoded length
     }
 }

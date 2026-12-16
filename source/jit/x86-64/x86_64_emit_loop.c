@@ -388,7 +388,9 @@ size_t emit_loop_iteration(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
         if (out_exit_cache) *out_exit_cache = *cache;                // cache state on the branch-taken path
 
         if (is_pure && info->for_var_value_unused) {
-            // the body consumes the counter only through for_var_gpr
+            // the body consumes the counter only through for_var_gpr: skip
+            // the per-iteration register copy; the exit stub materializes
+            // frame[var] = iterator - step for the writeback
         } else {
             x86_emit_sse66_rr(cb, 0x28, xc, XMM_SCRATCH);            // movapd xc, xmm15 (R[var] = c)
             x86_cache_put(cache, xc, var_reg);                       // var became dirty
@@ -742,7 +744,9 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
                 case OP_TABLE_SET: case OP_TABLE_SET_NUM:
                     if (d == info->for_var_reg || b == info->for_var_reg) safe = false;
                     else if (a == info->for_var_reg) {
-                        // counter-keyed store on the primary table indexes with for_var_gpr directly
+                        // counter-keyed store on the primary table indexes with
+                        // for_var_gpr directly (movsd [rbx+gpr*8]): no frame read;
+                        // other tables take the guarded path, which loads frame[key]
                         bool raw = info->for_var_gpr >= 0 &&
                                    d == info->table.slot &&
                                    !info->table.volatile_slot;
@@ -761,6 +765,9 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
     }
 
     // strict counter-value scan: can the movapd counter copy be elided?
+    // only when the body never reads the counter as a value — the counter
+    // must appear exclusively as the key of gpr-indexed raw table accesses
+    // (primary, cached or derived tables), which use for_var_gpr directly
     info->for_var_value_unused = false;
     if (info->for_var_gpr >= 0 && !info->for_var_body_written &&
         info->kind == JIT_LOOP_NUMERIC_FOR) {
@@ -930,7 +937,10 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
                 break;
             }
             if (op == OP_TABLE_GET || op == OP_TABLE_GET_NUM) {        // guarded computed keys:
-                // the guarded fast path is call-free
+                // the guarded fast path is call-free, and its miss block now
+                // spills/restores xmm15 around the helper, so computed keys no
+                // longer force the iterator into memory (counter keys are
+                // guarded at the loop entry instead)
                 continue;
             }
             if (op == OP_TABLE_SET || op == OP_TABLE_SET_NUM) {        // counter-keyed stores on
@@ -966,7 +976,8 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
                 break;                                               // iterator must live in memory
             }
         }
-        // guarded_table no longer disqualifies
+        // guarded_table no longer disqualifies: the table miss blocks spill and
+        // restore xmm15 around their helper calls
         iter_in_xmm = !clobbers && !needs_helper;
     }
     info->iter_live_xmm = iter_in_xmm;                               // table emitters read this
@@ -1188,6 +1199,7 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
     if (info->kind == JIT_LOOP_NUMERIC_FOR && iter_in_xmm &&
         info->for_var_value_unused && info->for_var_reg >= 0) {
         // counter copy was elided: materialize frame[var] = iterator - step
+        // once here so the writeback publishes the final counter value
         x86_emit_sse66_rr(cb, 0x28, 0, XMM_SCRATCH);                  // movapd xmm0, xmm15
         x86_emit_sse_arith_mem(cb, 0x5C, 0,                           // subsd xmm0, [step cache]
                                x86_slot_disp(info->for_step_cache_slot));

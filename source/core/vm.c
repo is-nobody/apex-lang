@@ -4,6 +4,8 @@
 // MIT license
 
 #include "vm.h"
+#include "array_arena.h"
+#include "table_arena.h"
 #if APEX_JIT_ENABLED
 #include "jit.h"
 #include "jit_ops.h"
@@ -618,7 +620,15 @@ void vm_print_value(Value value) {
 
 // creates a new hash table with separate array part for integer keys
 Table* table_create(int capacity) {
-    Table* table = (Table*)malloc(sizeof(Table));   // allocate table struct
+    Table* table = apex_table_alloc();             // 64B header from the slab arena
+    {   // APEX_TABLE_TRACE=1: log header addresses for layout analysis
+        static int tbl_trace_state = -1;            // -1 = not yet resolved
+        if (tbl_trace_state < 0) {
+            const char* e = getenv("APEX_TABLE_TRACE");
+            tbl_trace_state = (e && e[0] == '1' && e[1] == '\0') ? 1 : 0;
+        }
+        if (tbl_trace_state) fprintf(stderr, "T %p\n", (void*)table);
+    }
     table->header.ref_count = 1;                    // fresh object starts with refcount 1
     table->header.type = VAL_TABLE;                 // mark type as table
     // normalize to a power of two >= 8: the bucket index becomes a cheap mask
@@ -684,9 +694,9 @@ void table_destroy(Table* table) {
         for (int i = 0; i < table->array_count; i++) {
             value_decref(table->array_part[i]);  // release each array element
         }
-        free(table->array_part);                 // free array part
+        apex_array_free(table->array_part, table->array_capacity);  // free array part
     }
-    free(table);                                 // free table struct
+    apex_table_free(table);                       // return header to its arena
 }
 
 // frees every table still on the vm's tracked list
@@ -728,38 +738,58 @@ static void cycle_sweep(VM* vm) {
                 Value v = t->array_part[i];
                 if (!IS_TABLE(v) && (v & QNAN) == QNAN) value_decref(v);
             }
-            free(t->array_part);
+            apex_array_free(t->array_part, t->array_capacity);
         }
-        free(t);                                  // free the table struct itself
+        apex_table_free(t);                       // return header to its arena
         t = next;                                 // advance
     }
 }
 
+// ---- growth instrumentation (APEX_GROW_STATS=1) ----
+uint64_t g_grow_calls = 0, g_grow_fresh = 0, g_grow_copy = 0;
+uint64_t g_grow_copy_elems = 0, g_grow_fill_elems = 0, g_grow_setint = 0;
+__attribute__((destructor)) static void grow_stats_dump(void) {
+    if (!getenv("APEX_GROW_STATS")) return;
+    fprintf(stderr, "[grow] array_part_grow calls=%llu fresh=%llu with_copy=%llu"
+            " copy_elems=%llu fill_elems=%llu table_set_int=%llu\n",
+            (unsigned long long)g_grow_calls, (unsigned long long)g_grow_fresh,
+            (unsigned long long)g_grow_copy,
+            (unsigned long long)g_grow_copy_elems,
+            (unsigned long long)g_grow_fill_elems,
+            (unsigned long long)g_grow_setint);
+}
+
 // grow array part to fit needed_index, doubling until large enough
 static void array_part_grow(Table* table, int needed_index) {
+    g_grow_calls++;
     if (table->array_part == NULL) {                 // array part not yet allocated
+        g_grow_fresh++;
         table->array_capacity = TABLE_ARRAY_INIT;    // start with default size
         while (table->array_capacity <= needed_index) {
             table->array_capacity *= 2;              // double until index fits
         }
-        table->array_part = (Value*)malloc(table->array_capacity * sizeof(Value));  // allocate array
+        table->array_part = apex_array_alloc(table->array_capacity); // allocate array (hugepage arena)
         for (int i = 0; i < table->array_capacity; i++) {
             table->array_part[i] = MAKE_NONE();       // fill with none (empty slot marker)
         }
+        g_grow_fill_elems += table->array_capacity;
         return;                                       // done, array was just created
     }
     int new_capacity = table->array_capacity;         // start from current capacity
     while (new_capacity <= needed_index) {
         new_capacity *= 2;                            // double until index fits
     }
-    Value* new_array = (Value*)malloc(new_capacity * sizeof(Value));  // allocate new larger array
+    g_grow_copy++;
+    Value* new_array = apex_array_alloc(new_capacity);  // allocate new larger array
     for (int i = 0; i < table->array_count; i++) {
         new_array[i] = table->array_part[i];          // copy existing elements
     }
+    g_grow_copy_elems += (uint64_t)table->array_count;
     for (int i = table->array_count; i < new_capacity; i++) {
         new_array[i] = MAKE_NONE();                   // fill remaining slots with none
     }
-    free(table->array_part);                          // free old array
+    g_grow_fill_elems += (uint64_t)(new_capacity - table->array_count);
+    apex_array_free(table->array_part, table->array_capacity);  // free old array
     table->array_part = new_array;                    // point to new array
     table->array_capacity = new_capacity;             // update capacity
 }
@@ -768,6 +798,7 @@ static void array_part_grow(Table* table, int needed_index) {
 bool table_set_int(Table* table, int index, Value value) {
     if (index < 0) return false;                 // negative indices not allowed
     if (table->array_part == NULL || index >= table->array_capacity) {
+        g_grow_setint++;
         array_part_grow(table, index);           // grow array to fit index
     }
     value_decref(table->array_part[index]);      // release old value at slot
@@ -866,7 +897,9 @@ bool table_set_concat_key(Table* t, StringObject* prefix,
         e = e->next;                                             // advance chain
     }
 
-    // fused allocation: the key string and the entry share one malloc block
+    // fused allocation: the key string and the entry share one malloc block,
+    // halving the allocator round trips on insert-heavy workloads; the block
+    // is released by the key string's refcount (entry->fused marks the layout)
     size_t key_size = sizeof(StringObject) + (size_t)total + 1;   // header + chars + nul
     size_t padded   = (key_size + 7u) & ~(size_t)7u;              // keep the entry 8-aligned
     unsigned char* block = (unsigned char*)malloc(padded + sizeof(TableEntry));
@@ -2136,6 +2169,77 @@ static Table* const_table_materialize(BytecodeChunk* chunk, Constant* c) {
 }
 
 // main execution loop with direct threaded dispatch for performance
+#if APEX_JIT_ENABLED && APEX_ASM_MATH_KERNEL
+// asm-vm jit bridges: the pure-asm dispatcher runs compiled code through
+// these small C helpers instead of parking the whole program back to the c loop
+Instruction* vm_asm_jit_loop_bridge(VM* vm, Instruction* ip) {
+    if (!apex_jit_runtime_enabled || vm->jit == NULL) return NULL;
+    int pc = (int)(ip - vm->code);
+    if (!jit_loop_at(vm->jit, pc)) return NULL;
+    int exit_pc;
+    JitLoopResult r = jit_try_native_loop(vm->jit, pc, (uint64_t*)vm->registers,
+                                          vm->frame_capacity[vm->current_frame],
+                                          &exit_pc);
+    if (r == JIT_LOOP_NOT_APPLICABLE) return NULL;         // gate failed: scalar
+    if (r == JIT_LOOP_RAN_FOR_NEXT) vm->iterator_depth--;  // native loop popped it
+    if (r == JIT_LOOP_RAN_TABLE_ITER) vm->table_iter_depth--;
+    return &vm->code[exit_pc];
+}
+
+// runs a natively-compiled zero-arg callee and boxes the result into regs[dest]
+bool vm_asm_jit_call_0(VM* vm, int func_idx, int dest_reg) {
+    if (vm->jit == NULL || !jit_has_native(vm->jit, func_idx)) return false;
+    double r = jit_call_0(vm->jit, func_idx);
+    value_decref(vm->registers[dest_reg]);
+    vm->registers[dest_reg] = jit_box_return(vm->jit, func_idx, r);
+    return true;
+}
+
+// runs a natively-compiled one-arg callee; the raw-double abi needs a number
+bool vm_asm_jit_call_1(VM* vm, int func_idx, int dest_reg, Value arg) {
+    if (vm->jit == NULL || !jit_has_native(vm->jit, func_idx)) return false;
+    if (!IS_NUMBER(arg)) return false;
+    double r = jit_call_1(vm->jit, func_idx, AS_NUMBER(arg));
+    value_decref(vm->registers[dest_reg]);
+    vm->registers[dest_reg] = jit_box_return(vm->jit, func_idx, r);
+    return true;
+}
+
+// runs a natively-compiled two-arg callee; args ride in adjacent registers
+bool vm_asm_jit_call_2(VM* vm, int func_idx, int dest_reg, Value a1, Value a2) {
+    if (vm->jit == NULL || !jit_has_native(vm->jit, func_idx)) return false;
+    if (!IS_NUMBER(a1) || !IS_NUMBER(a2)) return false;
+    double r = jit_call_2(vm->jit, func_idx, AS_NUMBER(a1), AS_NUMBER(a2));
+    value_decref(vm->registers[dest_reg]);
+    vm->registers[dest_reg] = jit_box_return(vm->jit, func_idx, r);
+    return true;
+}
+
+// runs a natively-compiled callee whose args were pushed onto vm->args_stack by OP_PUSH_ARG
+bool vm_asm_jit_call_many(VM* vm, int func_idx, int dest_reg, int arg_count) {
+    if (vm->jit == NULL || arg_count > JIT_MAX_CALL_ARITY) return false;
+    if (!jit_has_native(vm->jit, func_idx)) return false;
+    if (vm->chunk->functions[func_idx].arity != arg_count) return false;
+    bool args_ok = true;
+    if (jit_strict_pure(vm->jit, func_idx)) {              // strict callee wants raw doubles
+        for (int i = 0; i < arg_count; i++) {
+            if (!IS_NUMBER(vm->args_stack[vm->args_top - arg_count + i])) {
+                args_ok = false;
+                break;
+            }
+        }
+    }
+    if (!args_ok) return false;
+    double r = jit_call_many(vm->jit, func_idx,
+                             (uint64_t*)&vm->args_stack[vm->args_top - arg_count],
+                             arg_count);
+    vm->args_top -= arg_count;                             // refs transferred to the callee
+    value_decref(vm->registers[dest_reg]);
+    vm->registers[dest_reg] = jit_box_return(vm->jit, func_idx, r);
+    return true;
+}
+#endif
+
 bool vm_execute(VM* vm, BytecodeChunk* chunk) {
     if (!vm || !chunk) return false;                      // validate arguments
     vm->chunk = chunk;                                    // store bytecode chunk
@@ -2175,8 +2279,10 @@ bool vm_execute(VM* vm, BytecodeChunk* chunk) {
             }
         }
 
-#if APEX_JIT_ENABLED && !APEX_ASM_MATH_KERNEL
-        // asm vm owns the whole dispatch loop
+#if APEX_JIT_ENABLED
+        // the jit stays available to both dispatchers: the asm vm runs
+        // compiled loops and native callees through its C bridges, and the
+        // c vm hooks them at its own back edges
         jit_destroy(vm->jit);
         vm->jit = NULL;
 
@@ -2211,8 +2317,9 @@ bool vm_execute(VM* vm, BytecodeChunk* chunk) {
     while (vm->running) {
         Instruction* parked = vm_asm_x86_64_run(vm, ip);
         if (!vm->running) break;                    // halt / suspend / error
-        // c fallback: run from the parked ip until halt/suspend
-        vm->running = false;                       // C loop owns the flag now
+        // c fallback: run from the parked ip until halt/suspend; running
+        // stays true — the loop's own halt/suspend/error exits clear it, and
+        // the jit hooks test it after every native run
         vm_c_loop(vm, chunk, parked);               // C interpreter until halt/suspend
         break;                                      // fall to halt tail + drain
     }
@@ -3722,7 +3829,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
         Value val = vm->registers[val_reg];                 // fetch value to append
         if (table->array_part == NULL) {                    // lazy init of array part
             table->array_capacity = TABLE_ARRAY_INIT;       // set initial capacity
-            table->array_part = (Value*)calloc(TABLE_ARRAY_INIT, sizeof(Value));  // allocate array
+            table->array_part = apex_array_alloc(TABLE_ARRAY_INIT);  // allocate array (uninitialized)
             for (int i = 0; i < TABLE_ARRAY_INIT; i++) {
                 table->array_part[i] = MAKE_NONE();         // fill with none (empty slot marker)
             }

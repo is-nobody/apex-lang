@@ -8,7 +8,6 @@
 #include "vm.h"
 #include <stddef.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 // runtime cpu dispatch, resolved lazily once per process
@@ -126,6 +125,17 @@ static void vex_pd_rrr(CodeBuf* b, uint8_t op, int dst, int s1, int s2, uint8_t 
 static void vex_cmppd(CodeBuf* b, int dst, int s1, int s2, uint8_t pred) {
     vex_pd_rrr(b, 0xC2, dst, s1, s2, 0x01);
     emit_u8(b, pred);
+}
+
+// emits vroundpd dst, src, imm8 — VEX.256.66.0F3A.W0 09 /r ib (sse4.1+)
+static void vex_roundpd(CodeBuf* b, int dst, int src, uint8_t imm) {
+    emit_u8(b, 0xC4);
+    emit_u8(b, (uint8_t)((((dst >> 3) ^ 1) << 7) | (1 << 6) |
+                         (((src >> 3) ^ 1) << 5) | 0x03)); // m-mmmm: 0F3A
+    emit_u8(b, (uint8_t)((0xF << 3) | (1 << 2) | 0x01));   // vvvv=1111, L=1, 66
+    emit_u8(b, 0x09);                                     // roundpd opcode
+    emit_u8(b, 0xC0 | ((dst & 7) << 3) | (src & 7));
+    emit_u8(b, imm);
 }
 
 // emits vmovupd dst, [base+disp32] — unaligned packed load (0f 10)
@@ -265,6 +275,19 @@ typedef struct {
     int      raw_count;         // blobs staged so far
 } VecConsts;
 
+// stages a [v,v,v,v] double splat blob; returns the raw slot or -1 when full
+static int stage_dbl_splat_blob(VecConsts* c, double v) {
+    uint64_t bits;
+    memcpy(&bits, &v, 8);
+    for (int i = 0; i < c->raw_count; i++)
+        if (c->raw[i][0] == bits && c->raw[i][1] == bits &&
+            c->raw[i][2] == bits && c->raw[i][3] == bits)
+            return i;                                         // already staged
+    if (c->raw_count >= VEC_MAX_CONSTS) return -1;
+    for (int k = 0; k < 4; k++) c->raw[c->raw_count][k] = bits;
+    return c->raw_count++;
+}
+
 // registers a constant for splatting; returns its staged 32-byte-aligned slot
 static int vec_stage_const(VecConsts* c, uint64_t bits) {
     for (int i = 0; i < c->count; i++)
@@ -309,7 +332,7 @@ static const int kNodeXmm[JIT_VEC_MAX_NODES] = { 0, 1, 2, 3, 4, 5, 6, 9, 10, 12,
 
 // stores xmm `xr` to regs[slot] through the incoming frame pointer argument
 static void vec_store_reg(CodeBuf* cb, const X86_64Abi* abi, int xr, int slot) {
-    x86_emit_movsd_store_base(cb, abi->frame_reg, xr, slot * 8);
+    x86_emit_vmovsd_store_base(cb, abi->frame_reg, xr, slot * 8);
 }
 
 // width-parameterized packed move: dst <- src
@@ -434,6 +457,12 @@ static void vec_splat_const(CodeBuf* b, JitVecWidth w, int dst, uint64_t bits,
 // jit-wide abi pointer so node helpers can reach the frame register
 static const X86_64Abi* g_vec_abi = NULL;
 
+// VEX cvtsi2sd (avoids avx<->sse transition stalls); defined later
+static void esc_cvtsi2sd(CodeBuf* b, int xmm, int gpr);
+
+// staged [0..vf) lane-offset blob for counter induction, -1 when absent
+static int g_counter_blob = -1;
+
 // per-node register: default mapping, optionally overridden per chunk group
 static int vec_node_reg(int node, const int* regmap) {
     if (node < 0 || node >= JIT_VEC_MAX_NODES) return -1;    // no such node
@@ -442,15 +471,50 @@ static int vec_node_reg(int node, const int* regmap) {
     return kNodeXmm[node];                                   // default home
 }
 
+// loads a staged 32-byte lane blob rip-relatively into dst
+static void vec_load_rip_raw(CodeBuf* b, JitVecWidth w, int dst, int raw_slot,
+                             VecRipFixup* fx, int* n_fx) {
+    if (w == JIT_VEC_AVX2) {
+        emit_u8(b, 0xC5);
+        emit_u8(b, (uint8_t)((((dst >> 3) ^ 1) << 7) | (0xF << 3) | (1 << 2) | 0x01));
+        emit_u8(b, 0x28);                                    // vmovapd ymm
+        emit_u8(b, 0x05 | ((dst & 7) << 3));                 // [rip+disp32]
+    } else {
+        emit_u8(b, 0x66);
+        x86_rex_r(b, dst);
+        emit_u8(b, 0x0F); emit_u8(b, 0x28);                  // movapd xmm
+        emit_u8(b, 0x05 | ((dst & 7) << 3));                 // [rip+disp32]
+    }
+    size_t at = b->len;
+    emit_i32(b, 0);
+    fx[(*n_fx)++] = (VecRipFixup){ at, 0, raw_slot };
+}
+
 // emits one dataflow node's vector computation
 static void emit_vec_node(CodeBuf* cb, JitVecWidth w, JitVecPlan* plan,
-                          int node, const int* regmap, VecConsts* consts,
-                          VecRipFixup* fx, int* n_fx) {
+                          int node, const int* regmap, int iter_off,
+                          VecConsts* consts, VecRipFixup* fx, int* n_fx) {
     JitVecNode* n = &plan->nodes[node];
     int xd = vec_node_reg(node, regmap);                     // this node's register
+    if (n->is_counter) {                                       // induction lanes
+        // rax = iter + off + 1: the 1-based counter value of lane 0
+        emit_u8(cb, 0x49); emit_u8(cb, 0x8D); emit_u8(cb, 0x47);
+        emit_u8(cb, (uint8_t)(iter_off + 1));                  // lea rax, [r15+ib]
+        esc_cvtsi2sd(cb, xd, X86_RAX);                    // VEX: no stall
+        if (w == JIT_VEC_AVX2) {
+            vex_broadcast_sd_reg(cb, xd, xd);                  // splat lane 0
+            vec_load_rip_raw(cb, w, VX_SCRATCH, g_counter_blob, fx, n_fx);
+            vex_pd_rrr(cb, 0x58, xd, xd, VX_SCRATCH, 0x01);     // + [0,1,2,3]
+        } else {
+            sse_shufpd_low(cb, xd);                            // splat lane 0
+            vec_load_rip_raw(cb, w, VX_SCRATCH, g_counter_blob, fx, n_fx);
+            vec_op(cb, w, 0x58, xd, VX_SCRATCH);               // + [0,1]
+        }
+        return;
+    }
     if (n->is_livein) {                                       // live-in scalar
         // splat from regs[slot] once, before the chunk loop runs
-        x86_emit_movsd_load_base(cb, g_vec_abi->frame_reg, xd, n->slot * 8);
+        x86_emit_vmovsd_load_base(cb, g_vec_abi->frame_reg, xd, n->slot * 8);
         if (w == JIT_VEC_AVX2) {
             // lane0 to lanes 0,1 and lanes 2,3
             emit_u8(cb, 0xC4);
@@ -681,8 +745,9 @@ static void vex_insertf128(CodeBuf* b, int dst, int s1, int s2, uint8_t imm) {
 
 // emits cvtsi2sd xmm_dst, gpr64 (signed 64-bit int -> double)
 static void esc_cvtsi2sd(CodeBuf* b, int xmm, int gpr) {
-    // vcvtsi2sd (VEX-encoded): the legacy sse form mixed into the 256-bit chunk loop
-    // triggers an avx<->sse transition stall of hundreds of cycles per call on many cpus
+    // vcvtsi2sd (VEX-encoded): the legacy sse form mixed into the 256-bit
+    // chunk loop triggers an avx<->sse transition stall of hundreds of cycles
+    // per call on many cpus; the vex form keeps the upper state clean
     emit_u8(b, 0xC4);
     emit_u8(b, (uint8_t)((((xmm >> 3) ^ 1) << 7) | (1 << 6) |
                          (((gpr >> 3) ^ 1) << 5) | 0x01));    // 0F, no index
@@ -693,7 +758,7 @@ static void esc_cvtsi2sd(CodeBuf* b, int xmm, int gpr) {
 
 // broadcasts a live-in scalar from the frame into a 256-bit register
 static void esc_broadcast_frame(CodeBuf* cb, const X86_64Abi* abi, int dst, int slot) {
-    x86_emit_movsd_load_base(cb, abi->frame_reg, dst, slot * 8);  // lane 0 = value
+    x86_emit_vmovsd_load_base(cb, abi->frame_reg, dst, slot * 8);  // lane 0 = value
     // vshufpd dst, dst, dst, 0: low lane to lanes 0,1
     emit_u8(cb, 0xC4);
     emit_u8(cb, (uint8_t)((((dst >> 3) ^ 1) << 7) | (1 << 6) |
@@ -762,19 +827,19 @@ static bool emit_escape_shape(const X86_64Abi* abi, JITContext* ctx,
 
     // row seed and counter fold out of the frame once
     esc_broadcast_frame(cb, abi, VE_Y0, plan->esc_y0_slot);
-    x86_emit_movsd_load_base(cb, abi->frame_reg, VE_CNT, plan->esc_count_slot * 8);
+    x86_emit_vmovsd_load_base(cb, abi->frame_reg, VE_CNT, plan->esc_count_slot * 8);
 
     // trip count (r14) and 0-based element index (r15); ascending only
-    x86_emit_movsd_load_base(cb, abi->frame_reg, 0, end_reg * 8);   // xmm0 = end
-    x86_emit_movsd_load_base(cb, abi->frame_reg, 1, var_reg * 8);   // xmm1 = start
-    x86_emit_sse_arith_rr(cb, 0x5C, 0, 1);                    // subsd: end - start
+    x86_emit_vmovsd_load_base(cb, abi->frame_reg, 0, end_reg * 8);   // xmm0 = end
+    x86_emit_vmovsd_load_base(cb, abi->frame_reg, 1, var_reg * 8);   // xmm1 = start
+    x86_emit_vsse_arith_rr(cb, 0x5C, 0, 1);                    // subsd: end - start
     x86_emit_movabs_rax(cb, one_bits);                        // rax = bits of 1.0
-    x86_emit_movq_xmm_rax(cb, 2);                             // xmm2 = 1.0
-    x86_emit_sse_arith_rr(cb, 0x58, 0, 2);                    // + 1.0 -> n
-    x86_emit_cvttsd2si_gpr64(cb, VG_ACC, 0);                  // r14 = (int64)n
-    x86_emit_movsd_load_base(cb, abi->frame_reg, 1, var_reg * 8);
-    x86_emit_sse_arith_rr(cb, 0x5C, 1, 2);                    // subsd start, 1.0
-    x86_emit_cvttsd2si_gpr64(cb, VG_ITER, 1);                 // r15 = start - 1
+    x86_emit_vmovq_xmm_gpr(cb, 2, X86_RAX);                             // xmm2 = 1.0
+    x86_emit_vsse_arith_rr(cb, 0x58, 0, 2);                    // + 1.0 -> n
+    x86_emit_vcvttsd2si_gpr64(cb, VG_ACC, 0);                  // r14 = (int64)n
+    x86_emit_vmovsd_load_base(cb, abi->frame_reg, 1, var_reg * 8);
+    x86_emit_vsse_arith_rr(cb, 0x5C, 1, 2);                    // subsd start, 1.0
+    x86_emit_vcvttsd2si_gpr64(cb, VG_ITER, 1);                 // r15 = start - 1
 
     // profitability gate: short rows stay on the scalar path
     x86_emit_mov_r64_imm32(cb, X86_RAX, (uint64_t)plan->n_min);
@@ -846,7 +911,7 @@ static bool emit_escape_shape(const X86_64Abi* abi, JITContext* ctx,
         }
     }
 
-    // fast lockstep variant: with a whole-number iteration bound the per-lane iteration counters fold away
+    // fast lockstep variant
     int32_t esc_max_i = (int32_t)max_v;
     bool esc_fast_lock = (max_v == (double)esc_max_i && esc_max_i >= 1);
 
@@ -970,9 +1035,7 @@ static bool emit_escape_shape(const X86_64Abi* abi, JITContext* ctx,
     // exhausted: var = iter + 1 = end + 1; publish the counter; return 0.0
     emit_u8(cb, 0x49); emit_u8(cb, 0x8D); emit_u8(cb, 0x07);   // lea rax, [r15]
     emit_u8(cb, 0x48); emit_u8(cb, 0xFF); emit_u8(cb, 0xC0);   // inc rax
-    emit_u8(cb, 0xF2); emit_u8(cb, 0x48);
-    emit_u8(cb, 0x0F); emit_u8(cb, 0x2A);
-    emit_u8(cb, 0xC0);                                         // cvtsi2sd xmm0, rax
+    esc_cvtsi2sd(cb, 0, X86_RAX);                               // vcvtsi2sd (no sse stall)
     vec_store_reg(cb, abi, 0, var_reg);                        // regs[var] = final
     vec_store_reg(cb, abi, VE_CNT, plan->esc_count_slot);      // regs[count] = total
     x86_emit_load_r64_rbp(cb, X86_RBX, x86_slot_disp(save_rbx));
@@ -981,16 +1044,14 @@ static bool emit_escape_shape(const X86_64Abi* abi, JITContext* ctx,
     x86_emit_load_r64_rbp(cb, X86_R14, x86_slot_disp(save_r14));
     x86_emit_load_r64_rbp(cb, X86_R15, x86_slot_disp(save_r15));
     vex_zero_upper(cb);
-    emit_u8(cb, 0x66); emit_u8(cb, 0x0F); emit_u8(cb, 0x57);
-    emit_u8(cb, 0xC0);                                         // xorpd xmm0, xmm0
+    emit_u8(cb, 0xC5); emit_u8(cb, 0xF9); emit_u8(cb, 0x57);
+    emit_u8(cb, 0xC0);  // vxorpd (VEX)
     emit_leave_ret(cb, abi, base_frame);
     size_t real_bail = cb->len;
     // bail: var = iter + 1 (resume point); publish the partial counter; 1.0
     emit_u8(cb, 0x49); emit_u8(cb, 0x8D); emit_u8(cb, 0x07);   // lea rax, [r15]
     emit_u8(cb, 0x48); emit_u8(cb, 0xFF); emit_u8(cb, 0xC0);   // inc rax
-    emit_u8(cb, 0xF2); emit_u8(cb, 0x48);
-    emit_u8(cb, 0x0F); emit_u8(cb, 0x2A);
-    emit_u8(cb, 0xC0);                                         // cvtsi2sd xmm0, rax
+    esc_cvtsi2sd(cb, 0, X86_RAX);                               // vcvtsi2sd (no sse stall)
     vec_store_reg(cb, abi, 0, var_reg);                        // regs[var] = resume
     vec_store_reg(cb, abi, VE_CNT, plan->esc_count_slot);      // regs[count] partial
     x86_emit_load_r64_rbp(cb, X86_RBX, x86_slot_disp(save_rbx));
@@ -999,10 +1060,7 @@ static bool emit_escape_shape(const X86_64Abi* abi, JITContext* ctx,
     x86_emit_load_r64_rbp(cb, X86_R14, x86_slot_disp(save_r14));
     x86_emit_load_r64_rbp(cb, X86_R15, x86_slot_disp(save_r15));
     vex_zero_upper(cb);
-    emit_u8(cb, 0xF2); emit_u8(cb, 0x0F); emit_u8(cb, 0x10);   // movsd xmm0, [rip+d32]
-    emit_u8(cb, 0x05);
-    size_t one_at = cb->len;
-    emit_i32(cb, 0);
+    size_t one_at = x86_emit_vmovsd_load_rip(cb, 0);              // vmovsd xmm0, [rip+d32]
     if (n_fx < VEC_MAX_FIXUPS)
         fixups[n_fx++] = (VecRipFixup){ one_at, one_bits, -1 };    // 1.0 = bail marker
     emit_leave_ret(cb, abi, base_frame);
@@ -1075,7 +1133,8 @@ static void jr_bail(Jr* j, size_t at) {
     if (j->nb < JR_MAX_BAILS) j->bails[j->nb++] = at;
 }
 
-// records a bail from before the kernel state settled
+// records a bail from before the kernel state settled: it must not write
+// any slot, the interpreter keeps its own resume state
 static void early_bail(Jr* j, size_t at) {
     if (j->n_early < 8) j->early[j->n_early++] = at;
 }
@@ -1131,7 +1190,8 @@ static void jr_vmovupd_store(CodeBuf* b, int src, int base, int idx, int32_t dis
     emit_i32(b, disp);
 }
 
-// vmaskmovpd dst, mask, [base + idx*1 + disp32] — masked load (0F38.W0 2D)
+// vmaskmovpd dst, mask, [base + idx*1 + disp32] — masked load (0F38.W0 2D):
+// faulting is suppressed for masked-out lanes and they read as 0.0
 static void jr_vmaskmovpd_load(CodeBuf* b, int dst, int mask, int base, int idx,
                                int32_t disp) {
     emit_u8(b, 0xC4);
@@ -1145,7 +1205,8 @@ static void jr_vmaskmovpd_load(CodeBuf* b, int dst, int mask, int base, int idx,
     emit_i32(b, disp);
 }
 
-// vmaskmovpd [base + idx*1 + disp32], src, mask — masked store (0F38.W0 2F)
+// vmaskmovpd [base + idx*1 + disp32], src, mask — masked store (0F38.W0 2F):
+// only lanes selected by the mask are written
 static void jr_vmaskmovpd_store(CodeBuf* b, int src, int mask, int base, int idx,
                                 int32_t disp) {
     emit_u8(b, 0xC4);
@@ -1179,7 +1240,8 @@ static void jr_load_r64_idx8(CodeBuf* b, int dst, int base, int idx) {
     emit_u8(b, (uint8_t)((3 << 6) | ((idx & 7) << 3) | (base & 7)));
 }
 
-// vmovsd xmm, [base + idx*8] — the vex form zero-extends the upper half
+// vmovsd xmm, [base + idx*8] — the vex form zero-extends the upper half, so
+// the 256-bit kernel never pays a legacy-sse dirty-upper transition stall
 static void jr_vmovsd_idx8(CodeBuf* b, int xmm, int base, int idx) {
     emit_u8(b, 0xC4);
     emit_u8(b, (uint8_t)((((xmm >> 3) ^ 1) << 7) | (((idx >> 3) ^ 1) << 6) |
@@ -1232,15 +1294,9 @@ static size_t jr_vmovapd_rip(CodeBuf* b, int dst) {
     return at;
 }
 
-// movsd xmm, [rip + disp32]; returns the patch site
+// vmovsd xmm, [rip + disp32]; returns the patch site (VEX: no sse transition)
 static size_t jr_movsd_rip(CodeBuf* b, int dst) {
-    emit_u8(b, 0xF2);
-    x86_rex_r(b, dst);
-    emit_u8(b, 0x0F); emit_u8(b, 0x10);
-    emit_u8(b, 0x05 | ((dst & 7) << 3));
-    size_t at = b->len;
-    emit_i32(b, 0);
-    return at;
+    return x86_emit_vmovsd_load_rip(b, dst);
 }
 
 // mov [frame_reg + slot*8], gpr — writeback into the value frame
@@ -1252,13 +1308,15 @@ static void jr_store_gpr_frame(CodeBuf* b, int frame_reg, int slot, int gpr) {
     emit_i32(b, slot * 8);
 }
 
-// loads frame slot `slot` as a whole number in [1, 2^31-1] into gpr
+// loads frame slot `slot` as a whole number in [1, 2^31-1] into gpr, made
+// 0-based when `dec`; bails on anything else (the interpreter keeps the
+// semantics)
 static void jr_load_whole_slot(Jr* j, CodeBuf* b, int frame_reg, int slot,
                                int gpr, bool dec) {
-    x86_emit_movsd_load_base(b, frame_reg, 0, slot * 8);       // xmm0 = raw
+    x86_emit_vmovsd_load_base(b, frame_reg, 0, slot * 8);       // xmm0 = raw
     x86_emit_cvttsd2si_gpr64(b, gpr, 0);
     esc_cvtsi2sd(b, 1, gpr);                                    // xmm1 = (double)v
-    x86_emit_ucomisd_rr(b, 1, 0);
+    x86_emit_vucomisd_rr(b, 1, 0);
     jr_bail(j, jr_jcc(b, 0x85));                               // jne: not whole
     emit_u8(b, gpr >= 8 ? 0x49 : 0x48);                        // cmp gpr, 1
     emit_u8(b, 0x83); emit_u8(b, 0xC0 | 7 << 3 | (gpr & 7)); emit_u8(b, 0x01);
@@ -1272,7 +1330,10 @@ static void jr_load_whole_slot(Jr* j, CodeBuf* b, int frame_reg, int slot,
     }
 }
 
-// register allocation for the jam dag
+// register allocation for the jam dag: invariant nodes (evaluated once per
+// k) map to ymm8..10, varying nodes (evaluated per chunk) to ymm12..14;
+// both freed after their last consumer. nodes needing a splatted immediate
+// or sign mask take a transient second register
 typedef struct {
     bool varying[JIT_VEC_MAX_NODES];
     int  inv_reg[JIT_VEC_MAX_NODES];      // -1: not emitted / no reg
@@ -1281,7 +1342,8 @@ typedef struct {
     int  var_tmp[JIT_VEC_MAX_NODES];
 } JamAlloc;
 
-// computes the varying classification and both register assignments
+// computes the varying classification and both register assignments;
+// returns false when the dag needs more registers than the kernel has
 static bool jam_alloc(JitVecPlan* plan, JamAlloc* A) {
     int n = plan->n_nodes;
     for (int i = 0; i < n; i++) {
@@ -1302,7 +1364,8 @@ static bool jam_alloc(JitVecPlan* plan, JamAlloc* A) {
             if (v) { A->varying[i] = true; changed = true; }
         }
     }
-    // last use of each node
+    // last use of each node: consumers with higher order, or the chunk
+    // loop itself for nodes the accumulator update reads
     int last[JIT_VEC_MAX_NODES];
     for (int i = 0; i < n; i++) last[i] = i;
     if (plan->jam_term_node >= 0 && plan->jam_term_node < n)
@@ -1406,12 +1469,14 @@ static void jam_emit_node(CodeBuf* cb, const JitVecPlan* plan, const JamAlloc* A
         double v = nd->const_value;
         memcpy(&bits, &v, 8);
         x86_emit_movabs_rax(cb, bits);
-        x86_emit_movq_xmm_rax(cb, reg);
+        // VEX vmovq: the legacy form writes xmm and forces an avx<->sse
+        // transition stall against the 256-bit chunk code around this node
+        x86_emit_vmovq_xmm_gpr(cb, reg, X86_RAX);
         vex_broadcast_sd_reg(cb, reg, reg);
         return;
     }
     if (nd->is_livein) {                                      // splat a frame scalar
-        x86_emit_movsd_load_base(cb, frame_reg, reg, nd->slot * 8);
+        x86_emit_vmovsd_load_base(cb, frame_reg, reg, nd->slot * 8);
         vex_broadcast_sd_reg(cb, reg, reg);
         return;
     }
@@ -1434,7 +1499,7 @@ static void jam_emit_node(CodeBuf* cb, const JitVecPlan* plan, const JamAlloc* A
             int t = A->varying[n] ? A->var_tmp[n] : A->inv_tmp[n];
             uint64_t sbits = 0x8000000000000000ULL;
             x86_emit_movabs_rax(cb, sbits);
-            x86_emit_movq_xmm_rax(cb, t);
+            x86_emit_vmovq_xmm_gpr(cb, t, X86_RAX);  // VEX: no sse transition
             vex_broadcast_sd_reg(cb, t, t);
             vex_pd_rrr(cb, 0x57, reg, lr, t, 0x01);            // vxorpd
             return;
@@ -1448,7 +1513,7 @@ static void jam_emit_node(CodeBuf* cb, const JitVecPlan* plan, const JamAlloc* A
             double v = (double)nd->imm;
             uint64_t bits; memcpy(&bits, &v, 8);
             x86_emit_movabs_rax(cb, bits);
-            x86_emit_movq_xmm_rax(cb, reg);
+            x86_emit_vmovq_xmm_gpr(cb, reg, X86_RAX); // VEX: no sse transition
             vex_broadcast_sd_reg(cb, reg, reg);
             vex_pd_rrr(cb, op, reg, reg, lr, 0x01);
         } else {                                                // sub/div: reg=lhs
@@ -1456,7 +1521,7 @@ static void jam_emit_node(CodeBuf* cb, const JitVecPlan* plan, const JamAlloc* A
             double v = (double)nd->imm;
             uint64_t bits; memcpy(&bits, &v, 8);
             x86_emit_movabs_rax(cb, bits);
-            x86_emit_movq_xmm_rax(cb, t);
+            x86_emit_vmovq_xmm_gpr(cb, t, X86_RAX);  // VEX: no sse transition
             vex_broadcast_sd_reg(cb, t, t);
             vex_pd_rrr(cb, op, reg, lr, t, 0x01);
         }
@@ -1504,7 +1569,7 @@ static void jam_k_step(CodeBuf* cb, const JitVecPlan* plan, const JamAlloc* A,
                 x86_emit_load_r64_rbp(b, X86_RAX, x86_slot_disp(base_part_slot[bi]));
                 jr_vmovsd_idx8(b, reg, X86_RAX, JR_KIDX);       // elem = part[k]
             }
-            x86_emit_ucomisd_rr(b, reg, reg);
+            x86_emit_vucomisd_rr(b, reg, reg);
             jr_bail(j, jr_jcc(b, 0x8A));                        // jp: nan / tagged
             vex_broadcast_sd_reg(b, reg, reg);                 // all lanes
             continue;
@@ -1525,7 +1590,8 @@ static void jam_chunk_eval(CodeBuf* cb, const JitVecPlan* plan, const JamAlloc* 
         if (!A->varying[n] || nd->jam_row_k) continue;
         int reg = A->var_reg[n];
         if (nd->jam_lane_j) {
-            // the row part: per-k vtab row
+            // the row part: per-k vtab row (register-resident when there is
+            // only one) or a stable base row
             if (nd->jam_row_node >= 0) {
                 for (int v = 0; v < plan->jam_n_vtabs; v++)
                     if (plan->jam_vtab[v].row_node == nd->jam_row_node) {
@@ -1665,10 +1731,10 @@ static bool emit_jam_reduce_shape(const X86_64Abi* abi, JITContext* ctx,
 
     // outer bounds: r15 = j_start0, r9 = j_end0
     {
-        x86_emit_movsd_load_base(cb, abi->frame_reg, 0, info->for_var_reg * 8);
+        x86_emit_vmovsd_load_base(cb, abi->frame_reg, 0, info->for_var_reg * 8);
         x86_emit_cvttsd2si_gpr64(cb, X86_R15, 0);
         esc_cvtsi2sd(cb, 1, X86_R15);
-        x86_emit_ucomisd_rr(cb, 1, 0);
+        x86_emit_vucomisd_rr(cb, 1, 0);
         early_bail(&jr, jr_jcc(cb, 0x85));                    // jne: not whole
         emit_u8(cb, 0x49); emit_u8(cb, 0x83); emit_u8(cb, 0xFF); // cmp r15, 1
         emit_u8(cb, 0x01);
@@ -1683,13 +1749,13 @@ static bool emit_jam_reduce_shape(const X86_64Abi* abi, JITContext* ctx,
         double v = plan->jam_j_end_value;                    // validated whole
         memcpy(&bits, &v, 8);
         x86_emit_movabs_rax(cb, bits);
-        x86_emit_movq_xmm_rax(cb, 0);                        // xmm0 = literal
+        x86_emit_vmovq_xmm_gpr(cb, 0, X86_RAX);       // VEX: no sse transition
         x86_emit_cvttsd2si_gpr64(cb, X86_R9, 0);
     } else {
-        x86_emit_movsd_load_base(cb, abi->frame_reg, 0, plan->jam_j_end_slot * 8);
+        x86_emit_vmovsd_load_base(cb, abi->frame_reg, 0, plan->jam_j_end_slot * 8);
         x86_emit_cvttsd2si_gpr64(cb, X86_R9, 0);
         esc_cvtsi2sd(cb, 1, X86_R9);
-        x86_emit_ucomisd_rr(cb, 1, 0);
+        x86_emit_vucomisd_rr(cb, 1, 0);
         jr_bail(&jr, jr_jcc(cb, 0x85));                      // jne: not whole
     }
     emit_u8(cb, 0x49); emit_u8(cb, 0x81); emit_u8(cb, 0xF9);
@@ -1716,10 +1782,10 @@ static bool emit_jam_reduce_shape(const X86_64Abi* abi, JITContext* ctx,
         emit_u8(cb, 0x49); emit_u8(cb, 0xC7); emit_u8(cb, 0xC3);
         emit_i32(cb, (int32_t)(long long)plan->jam_k_last_value); // mov r11, imm
     } else {
-        x86_emit_movsd_load_base(cb, abi->frame_reg, 0, plan->jam_k_last_slot * 8);
+        x86_emit_vmovsd_load_base(cb, abi->frame_reg, 0, plan->jam_k_last_slot * 8);
         x86_emit_cvttsd2si_gpr64(cb, X86_R11, 0);
         esc_cvtsi2sd(cb, 1, X86_R11);
-        x86_emit_ucomisd_rr(cb, 1, 0);
+        x86_emit_vucomisd_rr(cb, 1, 0);
         jr_bail(&jr, jr_jcc(cb, 0x85));                      // jne: not whole
         emit_u8(cb, 0x49); emit_u8(cb, 0x81); emit_u8(cb, 0xFB);
         emit_u32(cb, 0x7FFFFFFFU);                           // cmp r11, 0x7FFFFFFF
@@ -1897,7 +1963,6 @@ static bool emit_jam_reduce_shape(const X86_64Abi* abi, JITContext* ctx,
         x86_emit_store_r64_rbp(cb, X86_RCX, x86_slot_disp(crow_part));
     } else if (plan->jam_store_fetch_idx >= 0) {
         // crow comes from a prologue row fetch: the value and part are set
-        // (a store-only fetch row has its part staged in the loop above)
     } else {
         // live-in row slot: guard it, then take its part
         int rslot = plan->jam_store_row_slot;
@@ -1973,10 +2038,10 @@ static bool emit_jam_reduce_shape(const X86_64Abi* abi, JITContext* ctx,
         double v = plan->jam_seed_value;
         memcpy(&bits, &v, 8);
         x86_emit_movabs_rax(cb, bits);
-        x86_emit_movq_xmm_rax(cb, 11);
+        x86_emit_vmovq_xmm_gpr(cb, 11, X86_RAX);      // VEX: no sse transition
         vex_broadcast_sd_reg(cb, 11, 11);
     } else {
-        x86_emit_movsd_load_base(cb, abi->frame_reg, 11, plan->jam_seed_slot * 8);
+        x86_emit_vmovsd_load_base(cb, abi->frame_reg, 11, plan->jam_seed_slot * 8);
         vex_broadcast_sd_reg(cb, 11, 11);
     }
 
@@ -2064,7 +2129,8 @@ static bool emit_jam_reduce_shape(const X86_64Abi* abi, JITContext* ctx,
 
     // masked chunk: the final 1..3 lanes
     size_t masked_entry = cb->len;
-    emit_u8(cb, 0x41); emit_u8(cb, 0x83); emit_u8(cb, 0xE0); emit_u8(cb, 0x03);
+    emit_u8(cb, 0x4D); emit_u8(cb, 0x89); emit_u8(cb, 0xC8);  // mov %r9,%r8
+    emit_u8(cb, 0x4D); emit_u8(cb, 0x2B); emit_u8(cb, 0xC7);  // sub %r15,%r8
     size_t to_complete = jr_jcc(cb, 0x84);                    // jz → complete
     // j_hi covers the active lanes only
     emit_u8(cb, 0x4F); emit_u8(cb, 0x8D); emit_u8(cb, 0x14); emit_u8(cb, 0x07);
@@ -2132,7 +2198,7 @@ static bool emit_jam_reduce_shape(const X86_64Abi* abi, JITContext* ctx,
     }
     jam_commit_chunk(cb, &jr, crow_part, 0, true);
 
-    // completion: sync counts, publish observable slots
+    // ---- completion: sync counts, publish observable slots ----------------
     size_t complete_lbl = cb->len;
     // crow->array_count = max(count, j_end0 + 1)
     x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(crow_val));
@@ -2146,7 +2212,7 @@ static bool emit_jam_reduce_shape(const X86_64Abi* abi, JITContext* ctx,
     // regs[j] = j_end (the last value the scalar body would see)
     emit_u8(cb, 0x49); emit_u8(cb, 0x8D); emit_u8(cb, 0x41); emit_u8(cb, 0x01);
     esc_cvtsi2sd(cb, 0, X86_RAX);
-    x86_emit_movsd_store_base(cb, abi->frame_reg, 0, info->for_var_reg * 8);
+    x86_emit_vmovsd_store_base(cb, abi->frame_reg, 0, info->for_var_reg * 8);
     // regs[k] = k_first0 + max(trip, 1): the last k the scalar body saw
     x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(JR_KFIRST0));
     x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(JR_KTRIP0));
@@ -2155,11 +2221,11 @@ static bool emit_jam_reduce_shape(const X86_64Abi* abi, JITContext* ctx,
     emit_u8(cb, 0x48); emit_u8(cb, 0x0F); emit_u8(cb, 0x4C); emit_u8(cb, 0xCA);
     emit_u8(cb, 0x48); emit_u8(cb, 0x01); emit_u8(cb, 0xC8);  // add rax, rcx
     esc_cvtsi2sd(cb, 0, X86_RAX);
-    x86_emit_movsd_store_base(cb, abi->frame_reg, 0, plan->jam_inner_var * 8);
+    x86_emit_vmovsd_store_base(cb, abi->frame_reg, 0, plan->jam_inner_var * 8);
     // regs[acc] = the last lane's sum, read back from the committed row
     x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(crow_part));
     jr_vmovsd_idx8(cb, 0, X86_RCX, X86_R9);
-    x86_emit_movsd_store_base(cb, abi->frame_reg, 0, plan->jam_acc_slot * 8);
+    x86_emit_vmovsd_store_base(cb, abi->frame_reg, 0, plan->jam_acc_slot * 8);
     // the per-iteration row fetches publish their row values
     if (plan->jam_rowfetch_n > 0 || plan->jam_store_fetch)
         x86_emit_store_r64_rbp(cb, X86_RDI, x86_slot_disp(JR_WB_FRAME));
@@ -2169,8 +2235,8 @@ static bool emit_jam_reduce_shape(const X86_64Abi* abi, JITContext* ctx,
         jam_writeback_slot(cb, ctx, crow_val, plan->jam_store_row_slot);
     if (plan->jam_rowfetch_n > 0 || plan->jam_store_fetch)
         x86_emit_load_r64_rbp(cb, X86_RDI, x86_slot_disp(JR_WB_FRAME));
-    emit_u8(cb, 0x66); emit_u8(cb, 0x0F); emit_u8(cb, 0x57);
-    emit_u8(cb, 0xC0);                                         // xorpd xmm0 (0.0)
+    emit_u8(cb, 0xC5); emit_u8(cb, 0xF9); emit_u8(cb, 0x57);
+    emit_u8(cb, 0xC0);  // vxorpd (VEX)
 
     // shared restore; the caller reads the double return from xmm0
     size_t restore_lbl = cb->len;
@@ -2184,8 +2250,8 @@ static bool emit_jam_reduce_shape(const X86_64Abi* abi, JITContext* ctx,
 
     // empty-trip completion: nothing observable happened; return 0.0
     size_t empty_stub = cb->len;
-    emit_u8(cb, 0x66); emit_u8(cb, 0x0F); emit_u8(cb, 0x57);
-    emit_u8(cb, 0xC0);                                         // xorpd xmm0, xmm0
+    emit_u8(cb, 0xC5); emit_u8(cb, 0xF9); emit_u8(cb, 0x57);
+    emit_u8(cb, 0xC0);  // vxorpd (VEX)
     {
         emit_u8(cb, 0xE9);
         emit_i32(cb, (int32_t)restore_lbl - (int32_t)(cb->len + 4));
@@ -2195,7 +2261,7 @@ static bool emit_jam_reduce_shape(const X86_64Abi* abi, JITContext* ctx,
     size_t bail_lbl = cb->len;
     emit_u8(cb, 0x49); emit_u8(cb, 0x8D); emit_u8(cb, 0x47); emit_u8(cb, 0x01);
     esc_cvtsi2sd(cb, 0, X86_RAX);
-    x86_emit_movsd_store_base(cb, abi->frame_reg, 0, info->for_var_reg * 8);
+    x86_emit_vmovsd_store_base(cb, abi->frame_reg, 0, info->for_var_reg * 8);
     {
         size_t at = jr_movsd_rip(cb, 0);                        // xmm0 = 1.0
         if (jr.n_fx < (int)(sizeof(jr.fx) / sizeof(jr.fx[0]))) {
@@ -2241,6 +2307,1430 @@ static bool emit_jam_reduce_shape(const X86_64Abi* abi, JITContext* ctx,
     return true;
 }
 
+// jam-build kernel: the construction-phase analog of jam-reduce
+enum {
+    JB_SAVE_R13 = 0,       // callee-saved register homes
+    JB_SAVE_R14,
+    JB_SAVE_R15,
+    JB_SAVE_R12,
+    JB_SAVE_RBX,
+    JB_KFIRST0,            // 0-based inner start
+    JB_KTRIP0,             // inner trip count, clamped >= 0
+    JB_KEND0,              // 0-based inner exclusive end (fill bound)
+    JB_FRAME,              // incoming frame pointer across calls
+    JB_ROW,                // current row Table*
+    JB_SLOTS,
+};
+
+// vmovupd [base + idx*8], ymm — 256-bit unaligned store, scale 8
+static void jb_vmovupd_store_idx8(CodeBuf* b, int src, int base, int idx) {
+    emit_u8(b, 0xC4);
+    emit_u8(b, (uint8_t)((((src >> 3) ^ 1) << 7) | (((idx >> 3) ^ 1) << 6) |
+                         (((base >> 3) ^ 1) << 5) | 0x01));
+    emit_u8(b, (uint8_t)((0xF << 3) | (1 << 2) | 0x01));
+    emit_u8(b, 0x11);
+    emit_u8(b, 0x04 | ((src & 7) << 3));                    // modrm: rm=SIB
+    emit_u8(b, (uint8_t)((3 << 6) | ((idx & 7) << 3) | (base & 7)));
+}
+
+// vmaskmovpd [base + idx*8], ymm, ymmask — masked store, scale 8
+static void jb_vmaskmovpd_store_idx8(CodeBuf* b, int src, int mask, int base,
+                                     int idx) {
+    emit_u8(b, 0xC4);
+    emit_u8(b, (uint8_t)((((src >> 3) ^ 1) << 7) | (((idx >> 3) ^ 1) << 6) |
+                         (((base >> 3) ^ 1) << 5) | 0x02));  // m-mmmm: 0F38
+    emit_u8(b, (uint8_t)(((~mask & 0xF) << 3) | (1 << 2) | 0x01)); // vvvv=mask
+    emit_u8(b, 0x2F);
+    emit_u8(b, 0x04 | ((src & 7) << 3));
+    emit_u8(b, (uint8_t)((3 << 6) | ((idx & 7) << 3) | (base & 7)));
+}
+
+// maps a jam-build node to its j-scalar home register, -1 when trivial
+static int jb_home_of(const JitVecPlan* plan, int node) {
+    for (int q = 0; q < plan->jb_n_jnodes; q++)
+        if (plan->jb_jnode[q] == node) return q;
+    return -1;
+}
+
+// materializes one operand value
+static int jb_emit_operand(CodeBuf* cb, const JitVecPlan* plan,
+                           const X86_64Abi* abi, int node, int tmp) {
+    int home = jb_home_of(plan, node);
+    if (home >= 0) return home;                              // j-scalar home
+    const JitVecNode* n = &plan->nodes[node];
+    if (n->constant) {                                       // splat a literal
+        uint64_t bits;
+        double v = n->const_value;
+        memcpy(&bits, &v, 8);
+        x86_emit_movabs_rax(cb, bits);
+        x86_emit_vmovq_xmm_gpr(cb, tmp, X86_RAX);              // VEX: no stall
+        return tmp;
+    }
+    if (n->jb_is_j) {                                        // outer counter
+        emit_u8(cb, 0x49); emit_u8(cb, 0x8D); emit_u8(cb, 0x47);
+        emit_u8(cb, 0x01);                                    // lea rax, [r15+1]
+        esc_cvtsi2sd(cb, tmp, X86_RAX);
+        return tmp;
+    }
+    x86_emit_vmovsd_load_base(cb, abi->frame_reg, tmp, n->slot * 8);  // live-in
+    return tmp;
+}
+
+// emits one jam-build kernel; avx2 only
+static bool emit_jam_build_shape(const X86_64Abi* abi, JITContext* ctx,
+                                 CodeBuf* cb, JitLoopInfo* info, JitVecPlan* plan,
+                                 bool avx, void** out_fn) {
+    if (!avx) return false;                                  // avx2 kernel only
+    if (cb->len + 20480 > cb->cap)
+        JIT_FATAL("code buffer too small for jam-build loop at pc=%d", info->entry_pc);
+
+    // literal bounds must be whole numbers in range at compile time
+    if (plan->jb_k_first_const &&
+        (!(plan->jb_k_first_value == (double)(long long)plan->jb_k_first_value) ||
+         plan->jb_k_first_value < 1.0 || plan->jb_k_first_value > 2147483647.0))
+        return false;
+    if (plan->jb_k_last_const &&
+        (!(plan->jb_k_last_value == (double)(long long)plan->jb_k_last_value) ||
+         plan->jb_k_last_value < -2147483647.0 ||
+         plan->jb_k_last_value > 2147483647.0))
+        return false;
+    if (plan->jb_j_end_const &&
+        (!(plan->jb_j_end_value == (double)(long long)plan->jb_j_end_value) ||
+         plan->jb_j_end_value < -2147483647.0 ||
+         plan->jb_j_end_value > 2147483647.0))
+        return false;
+
+    int base_frame = align16(8 * JB_SLOTS);
+    int frame_size = align16(base_frame + abi->frame_extra);
+
+    VecConsts consts = { 0 };
+    Jr jr;
+    jr.cb = cb;
+    jr.nb = 0;
+    jr.n_early = 0;
+    jr.n_fx = 0;
+    jr.consts = &consts;
+    size_t mark = cb->len;                                     // rollback point
+
+    emit_prologue(cb, abi, frame_size, base_frame);
+    x86_emit_store_r64_rbp(cb, X86_R13, x86_slot_disp(JB_SAVE_R13));
+    x86_emit_store_r64_rbp(cb, X86_R14, x86_slot_disp(JB_SAVE_R14));
+    x86_emit_store_r64_rbp(cb, X86_R15, x86_slot_disp(JB_SAVE_R15));
+    x86_emit_store_r64_rbp(cb, X86_R12, x86_slot_disp(JB_SAVE_R12));
+    x86_emit_store_r64_rbp(cb, X86_RBX, x86_slot_disp(JB_SAVE_RBX));
+    x86_emit_store_r64_rbp(cb, abi->frame_reg, x86_slot_disp(JB_FRAME));
+
+    // outer bounds: r15 = j_start0, r12 = j_end0
+    {
+        x86_emit_vmovsd_load_base(cb, abi->frame_reg, 0, info->for_var_reg * 8);
+        x86_emit_cvttsd2si_gpr64(cb, X86_R15, 0);
+        esc_cvtsi2sd(cb, 1, X86_R15);
+        x86_emit_vucomisd_rr(cb, 1, 0);
+        early_bail(&jr, jr_jcc(cb, 0x85));                    // jne: not whole
+        emit_u8(cb, 0x49); emit_u8(cb, 0x83); emit_u8(cb, 0xFF); // cmp r15, 1
+        emit_u8(cb, 0x01);
+        early_bail(&jr, jr_jcc(cb, 0x8C));                    // jl
+        emit_u8(cb, 0x49); emit_u8(cb, 0x81);
+        emit_u8(cb, 0xFF); emit_u32(cb, 0x7FFFFFFFU);         // cmp r15, 0x7FFFFFFF
+        early_bail(&jr, jr_jcc(cb, 0x8F));                    // jg
+        emit_u8(cb, 0x49); emit_u8(cb, 0xFF); emit_u8(cb, 0xCF); // dec r15 (0-based)
+    }
+    if (plan->jb_j_end_const) {
+        uint64_t bits;
+        double v = plan->jb_j_end_value;                      // validated whole
+        memcpy(&bits, &v, 8);
+        x86_emit_movabs_rax(cb, bits);
+        x86_emit_vmovq_xmm_gpr(cb, 0, X86_RAX);                // VEX: no transition
+        x86_emit_cvttsd2si_gpr64(cb, X86_R12, 0);
+    } else {
+        x86_emit_vmovsd_load_base(cb, abi->frame_reg, 0, plan->jb_j_end_slot * 8);
+        x86_emit_cvttsd2si_gpr64(cb, X86_R12, 0);
+        esc_cvtsi2sd(cb, 1, X86_R12);
+        x86_emit_vucomisd_rr(cb, 1, 0);
+        jr_bail(&jr, jr_jcc(cb, 0x85));                      // jne: not whole
+    }
+    emit_u8(cb, 0x49); emit_u8(cb, 0x81); emit_u8(cb, 0xFC);
+    emit_u32(cb, 0x7FFFFFFFU);                                // cmp r12, 0x7FFFFFFF
+    jr_bail(&jr, jr_jcc(cb, 0x8F));                          // jg
+    emit_u8(cb, 0x49); emit_u8(cb, 0xFF); emit_u8(cb, 0xCC);  // dec r12 (0-based incl.)
+
+    // trip_j = j_end0 - j_start0 + 1; empty trips leave now
+    emit_u8(cb, 0x49); emit_u8(cb, 0x8D); emit_u8(cb, 0x44);
+    emit_u8(cb, 0x24); emit_u8(cb, 0x01);                     // lea rax,[r12+1] (SIB)
+    emit_u8(cb, 0x49); emit_u8(cb, 0x2B); emit_u8(cb, 0xC7);   // sub rax, r15
+    emit_u8(cb, 0x48); emit_u8(cb, 0x85); emit_u8(cb, 0xC0);  // test rax, rax
+    size_t empty_at = jr_jcc(cb, 0x8E);                       // jle → empty done
+
+    // inner bounds: kfirst0 / ktrip0 / kend0
+    if (plan->jb_k_first_const) {
+        emit_u8(cb, 0x49); emit_u8(cb, 0xC7); emit_u8(cb, 0xC2);
+        emit_i32(cb, (int32_t)(long long)plan->jb_k_first_value); // mov r10, imm
+    } else {
+        jr_load_whole_slot(&jr, cb, abi->frame_reg, plan->jb_k_first_slot,
+                           X86_R10, false);
+    }
+    if (plan->jb_k_last_const) {
+        emit_u8(cb, 0x49); emit_u8(cb, 0xC7); emit_u8(cb, 0xC3);
+        emit_i32(cb, (int32_t)(long long)plan->jb_k_last_value); // mov r11, imm
+    } else {
+        x86_emit_vmovsd_load_base(cb, abi->frame_reg, 0, plan->jb_k_last_slot * 8);
+        x86_emit_cvttsd2si_gpr64(cb, X86_R11, 0);
+        esc_cvtsi2sd(cb, 1, X86_R11);
+        x86_emit_vucomisd_rr(cb, 1, 0);
+        jr_bail(&jr, jr_jcc(cb, 0x85));                      // jne: not whole
+        emit_u8(cb, 0x49); emit_u8(cb, 0x81);
+        emit_u8(cb, 0xFB); emit_u32(cb, 0x7FFFFFFFU);        // cmp r11, 0x7FFFFFFF
+        jr_bail(&jr, jr_jcc(cb, 0x8F));                      // jg
+        emit_u8(cb, 0x49); emit_u8(cb, 0x81);
+        emit_u8(cb, 0xFB); emit_u32(cb, 0x80000001U);        // cmp r11, -2147483647
+        jr_bail(&jr, jr_jcc(cb, 0x8C));                      // jl
+    }
+    // rax = k_last - k_first + 1 clamped >= 0; rcx = kend0 (exclusive)
+    emit_u8(cb, 0x49); emit_u8(cb, 0x8D); emit_u8(cb, 0x43); emit_u8(cb, 0x01);
+    emit_u8(cb, 0x49); emit_u8(cb, 0x2B); emit_u8(cb, 0xC2);  // lea rax,[r11+1]; sub rax,r10
+    emit_u8(cb, 0x31); emit_u8(cb, 0xC9);                     // xor ecx, ecx
+    emit_u8(cb, 0x48); emit_u8(cb, 0x85); emit_u8(cb, 0xC0);  // test rax, rax
+    emit_u8(cb, 0x48); emit_u8(cb, 0x0F); emit_u8(cb, 0x4C); emit_u8(cb, 0xC1);
+    emit_u8(cb, 0x49); emit_u8(cb, 0xFF); emit_u8(cb, 0xCA);  // cmovl rax, rcx; dec r10
+    emit_u8(cb, 0x49); emit_u8(cb, 0x8D); emit_u8(cb, 0x0C); emit_u8(cb, 0x02);
+    // lea rcx,[r10+rax]; mov [KFIRST0], r10; [KTRIP0], rax; [KEND0], rcx
+    x86_emit_store_r64_rbp(cb, X86_R10, x86_slot_disp(JB_KFIRST0));
+    x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(JB_KTRIP0));
+    x86_emit_store_r64_rbp(cb, X86_RCX, x86_slot_disp(JB_KEND0));
+
+    // resolve the base: frame slot, then invariant-keyed hops
+    if (plan->jb_n_hops > 0) {
+        x86_emit_load_r64_base(cb, X86_RAX, abi->frame_reg, plan->jb_hop[0].tbl * 8);
+        emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xC1); // mov rcx, rax
+        emit_u8(cb, 0x48); emit_u8(cb, 0xC1); emit_u8(cb, 0xE9); emit_u8(cb, 0x30);
+        emit_u8(cb, 0x81); emit_u8(cb, 0xF9); emit_u32(cb, 0x7FFCU);
+        jr_bail(&jr, jr_jcc(cb, 0x85));                          // jne: not a table
+        jr_untag_rax(&jr, cb);                                   // rax = Table*
+        for (int h = 0; h < plan->jb_n_hops; h++) {
+            // whole 1-based key in [1, 2^31-1] -> r11 (0-based via dec)
+            x86_emit_vmovsd_load_base(cb, abi->frame_reg, 0, plan->jb_hop[h].key * 8);
+            x86_emit_cvttsd2si_gpr64(cb, X86_R11, 0);
+            esc_cvtsi2sd(cb, 1, X86_R11);
+            x86_emit_vucomisd_rr(cb, 1, 0);
+            jr_bail(&jr, jr_jcc(cb, 0x85));                  // jne: not whole
+            emit_u8(cb, 0x49); emit_u8(cb, 0x83); emit_u8(cb, 0xFB); emit_u8(cb, 0x01);
+            jr_bail(&jr, jr_jcc(cb, 0x8C));                  // jl: key < 1
+            emit_u8(cb, 0x49); emit_u8(cb, 0x81); emit_u8(cb, 0xFB);
+            emit_u32(cb, 0x7FFFFFFFU);
+            jr_bail(&jr, jr_jcc(cb, 0x8F));                  // jg: key huge
+            emit_u8(cb, 0x49); emit_u8(cb, 0xFF); emit_u8(cb, 0xCB); // dec r11
+            emit_u8(cb, 0x44); emit_u8(cb, 0x3B); emit_u8(cb, 0x58); emit_u8(cb, 0x24);
+            jr_bail(&jr, jr_jcc(cb, 0x83));                  // jae: > count
+            emit_u8(cb, 0x48); emit_u8(cb, 0x8B); emit_u8(cb, 0x48); emit_u8(cb, 0x18);
+            emit_u8(cb, 0x48); emit_u8(cb, 0x85); emit_u8(cb, 0xC9);
+            jr_bail(&jr, jr_jcc(cb, 0x84));                  // jz: null part
+            jr_load_r64_idx8(cb, X86_RDX, X86_RCX, X86_R11); // rdx = row Value
+            emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xD1); // mov rcx, rdx
+            emit_u8(cb, 0x48); emit_u8(cb, 0xC1); emit_u8(cb, 0xE9); emit_u8(cb, 0x30);
+            emit_u8(cb, 0x81); emit_u8(cb, 0xF9); emit_u32(cb, 0x7FFCU);
+            jr_bail(&jr, jr_jcc(cb, 0x85));                  // jne: row not table
+            emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xD0); // mov rax, rdx
+            jr_untag_rax(&jr, cb);                             // rax = row Table*
+        }
+    } else {
+        x86_emit_load_r64_base(cb, X86_RAX, abi->frame_reg, plan->jb_base_slot * 8);
+        emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xC1); // mov rcx, rax
+        emit_u8(cb, 0x48); emit_u8(cb, 0xC1); emit_u8(cb, 0xE9); emit_u8(cb, 0x30);
+        emit_u8(cb, 0x81); emit_u8(cb, 0xF9); emit_u32(cb, 0x7FFCU);
+        jr_bail(&jr, jr_jcc(cb, 0x85));                      // jne: not a table
+        jr_untag_rax(&jr, cb);                                 // rax = Table*
+    }
+    // a hash part could shadow the counter keys of the creation store
+    emit_u8(cb, 0x83); emit_u8(cb, 0x78); emit_u8(cb, 0x14); emit_u8(cb, 0x00);
+    jr_bail(&jr, jr_jcc(cb, 0x85));                          // jne: hash entries
+    emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xC3); // mov rbx, rax (base)
+
+    // grow the base once per entry: prepare(base, j_start0, j_end0+1)
+    emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xDF);  // mov rdi, rbx
+    emit_u8(cb, 0x4C); emit_u8(cb, 0x89); emit_u8(cb, 0xFE);  // mov rsi, r15
+    emit_u8(cb, 0x49); emit_u8(cb, 0x8D); emit_u8(cb, 0x54);
+    emit_u8(cb, 0x24); emit_u8(cb, 0x01);                     // lea rdx,[r12+1] (SIB)
+    emit_u8(cb, 0xB9); emit_i32(cb, 1);                        // mov ecx, owns
+    x86_pool_call_fn(cb, ctx, (uint64_t)(uintptr_t)&jit_vec_row_store_prepare);
+    emit_u8(cb, 0x84); emit_u8(cb, 0xC0);                      // test al, al
+    jr_bail(&jr, jr_jcc(cb, 0x84));                          // jz: prepare declined
+
+    // stage the lane-offset blob and the three tail masks
+    int lane_blob = -1, mask_blob[3] = { -1, -1, -1 };
+    if (consts.raw_count + 4 > VEC_MAX_CONSTS) return false;   // pool exhausted
+    {
+        double lanes[4] = { 0.0, 1.0, 2.0, 3.0 };
+        memcpy(consts.raw[consts.raw_count], lanes, 32);
+        lane_blob = consts.raw_count++;
+        uint64_t ones = 0xFFFFFFFFFFFFFFFFULL;
+        for (int m = 0; m < 3; m++) {
+            for (int k = 0; k < 4; k++)
+                consts.raw[consts.raw_count][k] = (k <= m) ? ones : 0ULL;
+            mask_blob[m] = consts.raw_count++;
+        }
+    }
+
+    // the j loop: create the row, evaluate the dag, fill, sync
+    size_t j_top = cb->len;
+    emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xDF);  // mov rdi, rbx
+    emit_u8(cb, 0x4C); emit_u8(cb, 0x89); emit_u8(cb, 0xFE);  // mov rsi, r15
+    x86_emit_load_r64_rbp(cb, X86_RDX, x86_slot_disp(JB_KFIRST0));
+    x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(JB_KEND0));
+    x86_pool_call_fn(cb, ctx, (uint64_t)(uintptr_t)&jit_vec_jam_build_row);
+    emit_u8(cb, 0x48); emit_u8(cb, 0x85); emit_u8(cb, 0xC0);  // test rax, rax
+    jr_bail(&jr, jr_jcc(cb, 0x84));                          // jz: helper declined
+    x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(JB_ROW));
+    x86_emit_load_r64_rbp(cb, X86_R14, x86_slot_disp(JB_KTRIP0));
+    emit_u8(cb, 0x45); emit_u8(cb, 0x85); emit_u8(cb, 0xF6);  // test r14d, r14d
+    size_t k_empty_at = jr_jcc(cb, 0x84);                     // jz → j_advance
+
+    // per-j scalar dag into xmm homes
+    x86_emit_load_r64_rbp(cb, abi->frame_reg, x86_slot_disp(JB_FRAME));
+    for (int q = 0; q < plan->jb_n_jnodes; q++) {
+        const JitVecNode* nd = &plan->nodes[plan->jb_jnode[q]];
+        int home = q;                                          // xmm q
+        int lreg = jb_emit_operand(cb, plan, abi, nd->lhs, 6);
+        int rreg = -1;
+        int itmp = (lreg == 6) ? 7 : 6;                        // free materializer
+        switch (nd->op) {
+            case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: {
+                rreg = jb_emit_operand(cb, plan, abi, nd->rhs, itmp);
+                uint8_t op = nd->op == OP_ADD ? 0x58 : nd->op == OP_SUB ? 0x5C :
+                            nd->op == OP_MUL ? 0x59 : 0x5E;
+                vex_sd_rrr(cb, op, home, lreg, rreg);
+                break;
+            }
+            case OP_ADD_IMM: case OP_SUB_IMM: case OP_MUL_IMM: case OP_DIV_IMM: {
+                uint64_t bits;
+                double v = (double)nd->imm;                     // fused immediate
+                memcpy(&bits, &v, 8);
+                x86_emit_movabs_rax(cb, bits);
+                x86_emit_vmovq_xmm_gpr(cb, itmp, X86_RAX);
+                uint8_t op = nd->op == OP_ADD_IMM ? 0x58 : nd->op == OP_SUB_IMM ? 0x5C :
+                            nd->op == OP_MUL_IMM ? 0x59 : 0x5E;
+                vex_sd_rrr(cb, op, home, lreg, itmp);
+                break;
+            }
+            case OP_NEG: {                                      // 0 - x
+                emit_u8(cb, 0xC5); emit_u8(cb, 0x41); emit_u8(cb, 0x57);
+                emit_u8(cb, 0xFF);                              // vxorpd xmm7
+                vex_sd_rrr(cb, 0x5C, home, 7, lreg);
+                break;
+            }
+            default:
+                return false;                                  // unreachable
+        }
+    }
+
+    // the fill value: ymm8 = per-j scalar splat (forms 0 and 2)
+    if (plan->jb_val_form != 1) {
+        int r = jb_emit_operand(cb, plan, abi, plan->jb_inv_node, 6);
+        vex_broadcast_sd_reg(cb, 8, r);                        // ymm8 = splat
+    }
+
+    // k chunk loop: r13 = 0-based chunk start, r14 = iterations remaining
+    x86_emit_load_r64_rbp(cb, X86_R13, x86_slot_disp(JB_KFIRST0));
+    x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(JB_ROW));
+    emit_u8(cb, 0x48); emit_u8(cb, 0x8B); emit_u8(cb, 0x48); emit_u8(cb, 0x18);
+    // mov rcx, [rax+0x18]: rcx = row->array_part (the fill store base)
+    size_t k_top = cb->len;
+    emit_u8(cb, 0x49); emit_u8(cb, 0x83); emit_u8(cb, 0xFE); emit_u8(cb, 0x04);
+    size_t to_tail = jr_jcc(cb, 0x8C);                        // jl → tail
+    // ymm9 = [k, k+1, k+2, k+3] lanes in exact scalar order
+    emit_u8(cb, 0x49); emit_u8(cb, 0x8D); emit_u8(cb, 0x45); emit_u8(cb, 0x01);
+    esc_cvtsi2sd(cb, 9, X86_RAX);                              // lea rax,[r13+1]
+    vex_broadcast_sd_reg(cb, 9, 9);
+    {
+        size_t at = jr_vmovapd_rip(cb, 10);                    // lane offset blob
+        if (jr.n_fx < (int)(sizeof(jr.fx) / sizeof(jr.fx[0])))
+            jr.fx[jr.n_fx++] = (VecRipFixup){ at, 0, lane_blob };
+    }
+    vex_pd_rrr(cb, 0x58, 9, 9, 10, 0x01);                      // + [0,1,2,3]
+    switch (plan->jb_val_form) {
+        case 0: vec_mov(cb, JIT_VEC_AVX2, 0, 8); break;        // splat value
+        case 1: vec_mov(cb, JIT_VEC_AVX2, 0, 9); break;        // k only
+        default: {                                             // combine(j, k)
+            uint8_t op = plan->nodes[plan->jb_knode].op == OP_ADD ? 0x58 :
+                         plan->nodes[plan->jb_knode].op == OP_SUB ? 0x5C :
+                         plan->nodes[plan->jb_knode].op == OP_DIV ? 0x5E : 0x59;
+            if (plan->jb_k_on_lhs)
+                vex_pd_rrr(cb, op, 0, 9, 8, 0x01);             // k op inv
+            else
+                vex_pd_rrr(cb, op, 0, 8, 9, 0x01);             // inv op k
+            break;
+        }
+    }
+    jb_vmovupd_store_idx8(cb, 0, X86_RCX, X86_R13);            // [part + k0*8]
+    emit_u8(cb, 0x49); emit_u8(cb, 0x83); emit_u8(cb, 0xC5); emit_u8(cb, 0x04);
+    emit_u8(cb, 0x49); emit_u8(cb, 0x83); emit_u8(cb, 0xEE); emit_u8(cb, 0x04);
+    {
+        emit_u8(cb, 0xE9);                                     // jmp k_top
+        emit_i32(cb, (int32_t)k_top - (int32_t)(cb->len + 4));
+    }
+    // masked tail: the final 1..3 lanes
+    size_t k_tail = cb->len;
+    emit_u8(cb, 0x45); emit_u8(cb, 0x85); emit_u8(cb, 0xF6);  // test r14d
+    size_t k_done_at = jr_jcc(cb, 0x84);                      // jz → k done
+    {
+        emit_u8(cb, 0x49); emit_u8(cb, 0x83); emit_u8(cb, 0xFE); emit_u8(cb, 0x01);
+        size_t m1 = jr_jcc(cb, 0x84);                          // r14 == 1
+        emit_u8(cb, 0x49); emit_u8(cb, 0x83); emit_u8(cb, 0xFE); emit_u8(cb, 0x02);
+        size_t m2 = jr_jcc(cb, 0x84);                          // r14 == 2
+        {
+            size_t at = jr_vmovapd_rip(cb, 15);                // 3 lanes
+            if (jr.n_fx < (int)(sizeof(jr.fx) / sizeof(jr.fx[0])))
+                jr.fx[jr.n_fx++] = (VecRipFixup){ at, 0, mask_blob[2] };
+        }
+        size_t mdone = jr_jmp(cb);
+        jr_patch(cb, m2, cb->len);
+        {
+            size_t at = jr_vmovapd_rip(cb, 15);                // 2 lanes
+            if (jr.n_fx < (int)(sizeof(jr.fx) / sizeof(jr.fx[0])))
+                jr.fx[jr.n_fx++] = (VecRipFixup){ at, 0, mask_blob[1] };
+        }
+        size_t mdone2 = jr_jmp(cb);
+        jr_patch(cb, m1, cb->len);
+        {
+            size_t at = jr_vmovapd_rip(cb, 15);                // 1 lane
+            if (jr.n_fx < (int)(sizeof(jr.fx) / sizeof(jr.fx[0])))
+                jr.fx[jr.n_fx++] = (VecRipFixup){ at, 0, mask_blob[0] };
+        }
+        jr_patch(cb, mdone, cb->len);
+        jr_patch(cb, mdone2, cb->len);
+    }
+    emit_u8(cb, 0x49); emit_u8(cb, 0x8D); emit_u8(cb, 0x45); emit_u8(cb, 0x01);
+    esc_cvtsi2sd(cb, 9, X86_RAX);                              // lanes
+    vex_broadcast_sd_reg(cb, 9, 9);
+    {
+        size_t at = jr_vmovapd_rip(cb, 10);
+        if (jr.n_fx < (int)(sizeof(jr.fx) / sizeof(jr.fx[0])))
+            jr.fx[jr.n_fx++] = (VecRipFixup){ at, 0, lane_blob };
+    }
+    vex_pd_rrr(cb, 0x58, 9, 9, 10, 0x01);
+    switch (plan->jb_val_form) {
+        case 0: vec_mov(cb, JIT_VEC_AVX2, 0, 8); break;
+        case 1: vec_mov(cb, JIT_VEC_AVX2, 0, 9); break;
+        default: {
+            uint8_t op = plan->nodes[plan->jb_knode].op == OP_ADD ? 0x58 :
+                         plan->nodes[plan->jb_knode].op == OP_SUB ? 0x5C :
+                         plan->nodes[plan->jb_knode].op == OP_DIV ? 0x5E : 0x59;
+            if (plan->jb_k_on_lhs)
+                vex_pd_rrr(cb, op, 0, 9, 8, 0x01);
+            else
+                vex_pd_rrr(cb, op, 0, 8, 9, 0x01);
+            break;
+        }
+    }
+    jb_vmaskmovpd_store_idx8(cb, 0, 15, X86_RCX, X86_R13);     // masked store
+    size_t k_done_lbl = cb->len;
+    jr_patch(cb, k_done_at, k_done_lbl);
+    // row->array_count = kend0: the window is fully written
+    x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(JB_ROW));
+    x86_emit_load_r64_rbp(cb, X86_RDX, x86_slot_disp(JB_KEND0));
+    emit_u8(cb, 0x89); emit_u8(cb, 0x50); emit_u8(cb, 0x24);   // mov [rax+36], edx
+
+    size_t j_advance = cb->len;
+    jr_patch(cb, k_empty_at, j_advance);
+    emit_u8(cb, 0x49); emit_u8(cb, 0xFF); emit_u8(cb, 0xC7);  // inc r15
+    emit_u8(cb, 0x4D); emit_u8(cb, 0x39); emit_u8(cb, 0xE7);  // cmp r15, r12
+    {
+        emit_u8(cb, 0x0F); emit_u8(cb, 0x8E);                 // jle j_top
+        emit_i32(cb, (int32_t)j_top - (int32_t)(cb->len + 4));
+    }
+
+    // completion: publish the counters
+    size_t complete_lbl = cb->len;
+    x86_emit_load_r64_rbp(cb, abi->frame_reg, x86_slot_disp(JB_FRAME));
+    emit_u8(cb, 0x49); emit_u8(cb, 0x8D); emit_u8(cb, 0x44);
+    emit_u8(cb, 0x24); emit_u8(cb, 0x01);                     // lea rax,[r12+1] (SIB)
+    esc_cvtsi2sd(cb, 0, X86_RAX);                              // j_end (1-based)
+    x86_emit_vmovsd_store_base(cb, abi->frame_reg, 0, info->for_var_reg * 8);
+    // regs[k] = k_first0 + max(trip, 1): the last k the scalar body saw
+    x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(JB_KFIRST0));
+    x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(JB_KTRIP0));
+    emit_u8(cb, 0xBA); emit_u32(cb, 1);                       // mov edx, 1
+    emit_u8(cb, 0x48); emit_u8(cb, 0x83); emit_u8(cb, 0xF9); emit_u8(cb, 0x01);
+    emit_u8(cb, 0x48); emit_u8(cb, 0x0F); emit_u8(cb, 0x4C); emit_u8(cb, 0xCA);
+    emit_u8(cb, 0x48); emit_u8(cb, 0x01); emit_u8(cb, 0xC8);  // add rax, rcx
+    esc_cvtsi2sd(cb, 0, X86_RAX);
+    x86_emit_vmovsd_store_base(cb, abi->frame_reg, 0, plan->jb_inner_var * 8);
+    emit_u8(cb, 0xC5); emit_u8(cb, 0xF9); emit_u8(cb, 0x57);
+    emit_u8(cb, 0xC0);  // vxorpd (VEX)
+
+    // shared restore; the caller reads the double return from xmm0
+    size_t restore_lbl = cb->len;
+    x86_emit_load_r64_rbp(cb, X86_RBX, x86_slot_disp(JB_SAVE_RBX));
+    x86_emit_load_r64_rbp(cb, X86_R12, x86_slot_disp(JB_SAVE_R12));
+    x86_emit_load_r64_rbp(cb, X86_R13, x86_slot_disp(JB_SAVE_R13));
+    x86_emit_load_r64_rbp(cb, X86_R14, x86_slot_disp(JB_SAVE_R14));
+    x86_emit_load_r64_rbp(cb, X86_R15, x86_slot_disp(JB_SAVE_R15));
+    vex_zero_upper(cb);
+    emit_leave_ret(cb, abi, base_frame);
+
+    // empty-trip completion: nothing observable happened; return 0.0
+    size_t empty_stub = cb->len;
+    emit_u8(cb, 0xC5); emit_u8(cb, 0xF9); emit_u8(cb, 0x57);
+    emit_u8(cb, 0xC0);  // vxorpd (VEX)
+    {
+        emit_u8(cb, 0xE9);
+        emit_i32(cb, (int32_t)restore_lbl - (int32_t)(cb->len + 4));
+    }
+
+    // resume bail: regs[j] = first uncommitted outer iteration (1-based)
+    size_t bail_lbl = cb->len;
+    x86_emit_load_r64_rbp(cb, abi->frame_reg, x86_slot_disp(JB_FRAME));
+    emit_u8(cb, 0x49); emit_u8(cb, 0x8D); emit_u8(cb, 0x47); emit_u8(cb, 0x01);
+    esc_cvtsi2sd(cb, 0, X86_RAX);                              // lea rax, [r15+1]
+    x86_emit_vmovsd_store_base(cb, abi->frame_reg, 0, info->for_var_reg * 8);
+    {
+        size_t at = jr_movsd_rip(cb, 0);                        // xmm0 = 1.0
+        if (jr.n_fx < (int)(sizeof(jr.fx) / sizeof(jr.fx[0]))) {
+            uint64_t one = 0x3FF0000000000000ULL;
+            jr.fx[jr.n_fx++] = (VecRipFixup){ at, one, -1 };
+            vec_stage_const(&consts, one);
+        }
+        emit_u8(cb, 0xE9);
+        emit_i32(cb, (int32_t)restore_lbl - (int32_t)(cb->len + 4));
+    }
+
+    // raw bail: kernel state never settled, leave the frame untouched
+    size_t raw_bail_lbl = cb->len;
+    {
+        size_t at = jr_movsd_rip(cb, 0);                        // xmm0 = 1.0
+        if (jr.n_fx < (int)(sizeof(jr.fx) / sizeof(jr.fx[0]))) {
+            uint64_t one = 0x3FF0000000000000ULL;
+            jr.fx[jr.n_fx++] = (VecRipFixup){ at, one, -1 };
+            vec_stage_const(&consts, one);
+        }
+        emit_u8(cb, 0xE9);
+        emit_i32(cb, (int32_t)restore_lbl - (int32_t)(cb->len + 4));
+    }
+
+    // patch the pending cross-region branches
+    jr_patch(cb, empty_at, empty_stub);
+    jr_patch(cb, to_tail, k_tail);
+    for (int i = 0; i < jr.nb; i++)
+        jr_patch(cb, jr.bails[i], bail_lbl);
+    for (int i = 0; i < jr.n_early; i++)                        // pre-settlement
+        jr_patch(cb, jr.early[i], raw_bail_lbl);                // failures
+
+    vec_flush_consts(cb, &consts, jr.fx, jr.n_fx);
+
+    info->vec_dst_tbl = -1;
+    info->vec_store_grows = true;                              // base prepare
+    info->vec_src_n = 0;                                        // dispatcher guards
+    if (plan->jb_n_hops > 0) {
+        info->vec_src_tbl[info->vec_src_n++] = plan->jb_hop[0].tbl;
+    } else if (plan->jb_base_slot >= 0) {
+        info->vec_src_tbl[info->vec_src_n++] = plan->jb_base_slot;
+    }
+
+    *out_fn = (void*)(cb->buf + mark);
+    return true;
+}
+
+static void nest_vmovupd_idx8(CodeBuf* b, int dst, int base, int idx) {
+    emit_u8(b, 0xC4);
+    emit_u8(b, (uint8_t)((((dst >> 3) ^ 1) << 7) | (((idx >> 3) ^ 1) << 6) |
+                         (((base >> 3) ^ 1) << 5) | 0x01));
+    emit_u8(b, (uint8_t)((0xF << 3) | (1 << 2) | 0x01));
+    emit_u8(b, 0x10);
+    emit_u8(b, 0x04 | ((dst & 7) << 3));                  // modrm: rm=SIB
+    emit_u8(b, (uint8_t)((3 << 6) | ((idx & 7) << 3) | (base & 7)));
+}
+
+// vmovupd dst, [base + idx*8 + disp32] — as above, with a byte displacement
+static void nest_vmovupd_idx8_d32(CodeBuf* b, int dst, int base, int idx,
+                                 int32_t disp) {
+    emit_u8(b, 0xC4);
+    emit_u8(b, (uint8_t)((((dst >> 3) ^ 1) << 7) | (((idx >> 3) ^ 1) << 6) |
+                         (((base >> 3) ^ 1) << 5) | 0x01));
+    emit_u8(b, (uint8_t)((0xF << 3) | (1 << 2) | 0x01));
+    emit_u8(b, 0x10);                                     // vmovupd opcode
+    emit_u8(b, 0x80 | ((dst & 7) << 3) | 0x04);           // mod=10, reg, rm=SIB
+    emit_u8(b, (uint8_t)((3 << 6) | ((idx & 7) << 3) | (base & 7)));
+    emit_i32(b, disp);
+}
+
+// nest-reduce kernel register map; avx2 only
+enum {
+    NR_JIDX  = X86_R15,     // 0-based outer index (j) of the current row
+    NR_KTRIP = X86_R14,     // inner iterations remaining
+    NR_KIDX  = X86_R13,     // 0-based inner index of the current chunk
+    NR_JREM  = X86_R9,      // outer iterations remaining
+    NR_KBOUND = X86_R10,    // 0-based exclusive inner end (count needed)
+};
+#define NR_ACC      0       // ymm: inner vector accumulator (first of the pair)
+#define NR_LOAD     1       // ymm: the row[k] load
+#define NR_S        11      // xmm: the carried scalar accumulator
+#define NR_TAIL     14      // xmm: scalar k-tail partial
+#define NR_ABS      8       // ymm: |x| mask splat
+#define NR_MAX      9       // ymm: term bound splat (trip budget or 2^53-1)
+#define NR_P52      10      // ymm: +2^52 splat
+#define NR_N52      12      // ymm: -2^52 splat
+#define NR_BOUND    13      // ymm: 2^50-1 lane bound splat (dynamic trips only)
+#define NR_H0       6       // ymm: first hoisted splat home
+#define NR_H1       7       // ymm: second hoisted splat home
+#define NR_LOAD2    4       // ymm: second raw load, grouped dual-chunk loop only
+#define NR_ACC1     5       // ymm: second accumulator, grouped dual-chunk loop only
+
+// grouped fast path: the row parts for four j-iterations ride in these gprs,
+#define NRG_P0      X86_RCX
+#define NRG_P1      X86_RDX
+#define NRG_P2      X86_RBX
+#define NRG_P3      X86_R12
+
+// emits the complete nest-reduce variant
+static bool emit_nest_reduce_shape(const X86_64Abi* abi, JITContext* ctx,
+                                   CodeBuf* cb, JitLoopInfo* info, JitVecPlan* plan,
+                                   bool avx, void** out_fn) {
+    if (!avx) return false;                                  // avx2 kernel only
+    (void)ctx;
+    if (cb->len + 20480 > cb->cap)
+        JIT_FATAL("code buffer too small for nest loop at pc=%d", info->entry_pc);
+
+    // dag budget: the load plus at most four varying ops, two hoisted splats
+    int var_reg[JIT_VEC_MAX_NODES];
+    int home_reg[JIT_VEC_MAX_NODES];
+    int n_hoist = 0, next_var = 2;
+    for (int i = 0; i < plan->n_nodes; i++) {
+        var_reg[i] = -1;
+        home_reg[i] = -1;
+        JitVecNode* n = &plan->nodes[i];
+        if (n->is_load) { var_reg[i] = NR_LOAD; continue; }
+        if (n->is_livein || n->constant) {                   // hoisted splat
+            if (n_hoist >= 2) return false;                  // too wide
+            home_reg[i] = NR_H0 + n_hoist++;
+            continue;
+        }
+        if (next_var > 5) return false;                      // too many temps
+        var_reg[i] = next_var++;
+    }
+    if (plan->jam_term_node < 0 || plan->jam_term_node >= plan->n_nodes)
+        return false;
+    int term = plan->nodes[plan->jam_term_node].is_livein ||
+               plan->nodes[plan->jam_term_node].constant
+        ? home_reg[plan->jam_term_node] : var_reg[plan->jam_term_node];
+    if (term < 0) return false;                              // unresolvable term
+
+    // frame slots: saves, inner bounds, lane part, post keys
+    enum { NS_SAVE_R13 = 0, NS_SAVE_R14, NS_SAVE_R15, NS_SAVE_RBX, NS_SAVE_R12,
+           NS_KFIRST0, NS_KTRIP0, NS_LANE_PART, NS_POST0 };
+    int total_slots = NS_POST0 + plan->nr_lane_post_n;
+    int base_frame = align16(8 * total_slots);
+    int frame_size = align16(base_frame + abi->frame_extra);
+
+    VecConsts consts = { 0 };
+    Jr jr;
+    jr.cb = cb;
+    jr.nb = 0;
+    jr.n_early = 0;
+    jr.n_fx = 0;
+    jr.consts = &consts;
+    size_t mark = cb->len;                                     // rollback point
+
+    emit_prologue(cb, abi, frame_size, base_frame);
+    x86_emit_store_r64_rbp(cb, X86_R13, x86_slot_disp(NS_SAVE_R13));
+    x86_emit_store_r64_rbp(cb, X86_R14, x86_slot_disp(NS_SAVE_R14));
+    x86_emit_store_r64_rbp(cb, X86_R15, x86_slot_disp(NS_SAVE_R15));
+    x86_emit_store_r64_rbp(cb, X86_RBX, x86_slot_disp(NS_SAVE_RBX));
+    x86_emit_store_r64_rbp(cb, X86_R12, x86_slot_disp(NS_SAVE_R12));
+
+    // the carried accumulator rides in xmm11 from the very start
+    x86_emit_vmovsd_load_base(cb, abi->frame_reg, NR_S, plan->jam_acc_slot * 8);
+
+    // outer bounds: r15 = j_start0, r9 = j_end0 (whole numbers)
+    {
+        x86_emit_vmovsd_load_base(cb, abi->frame_reg, 0, info->for_var_reg * 8);
+        x86_emit_cvttsd2si_gpr64(cb, NR_JIDX, 0);
+        esc_cvtsi2sd(cb, 1, NR_JIDX);
+        x86_emit_vucomisd_rr(cb, 1, 0);
+        early_bail(&jr, jr_jcc(cb, 0x85));                    // jne: not whole
+        emit_u8(cb, 0x49); emit_u8(cb, 0x83); emit_u8(cb, 0xFF);
+        emit_u8(cb, 0x01);                                     // cmp r15, 1
+        early_bail(&jr, jr_jcc(cb, 0x8C));                     // jl
+        emit_u8(cb, 0x49); emit_u8(cb, 0x81); emit_u8(cb, 0xFF);
+        emit_u32(cb, 0x7FFFFFFFU);                             // cmp r15, max
+        early_bail(&jr, jr_jcc(cb, 0x8F));                     // jg
+        emit_u8(cb, 0x49); emit_u8(cb, 0xFF); emit_u8(cb, 0xCF); // dec (0-based)
+    }
+    if (plan->jam_j_end_const) {
+        uint64_t bits;
+        double v = plan->jam_j_end_value;                    // validated whole
+        memcpy(&bits, &v, 8);
+        x86_emit_movabs_rax(cb, bits);
+        x86_emit_vmovq_xmm_gpr(cb, 0, X86_RAX);       // VEX: no sse transition
+        x86_emit_cvttsd2si_gpr64(cb, NR_JREM, 0);
+    } else {
+        x86_emit_vmovsd_load_base(cb, abi->frame_reg, 0, plan->jam_j_end_slot * 8);
+        x86_emit_cvttsd2si_gpr64(cb, NR_JREM, 0);
+        esc_cvtsi2sd(cb, 1, NR_JREM);
+        x86_emit_vucomisd_rr(cb, 1, 0);
+        early_bail(&jr, jr_jcc(cb, 0x85));                    // jne: not whole
+    }
+    emit_u8(cb, 0x49); emit_u8(cb, 0x81); emit_u8(cb, 0xF9);
+    emit_u32(cb, 0x7FFFFFFFU);                                // cmp r9, max
+    early_bail(&jr, jr_jcc(cb, 0x8F));                        // jg
+    emit_u8(cb, 0x49); emit_u8(cb, 0xFF); emit_u8(cb, 0xC9);  // dec r9 (0-based)
+
+    // trip_j = j_end0 - j_start0 + 1; empty or tiny trips leave now
+    emit_u8(cb, 0x4D); emit_u8(cb, 0x8D); emit_u8(cb, 0x41); emit_u8(cb, 0x01);
+    emit_u8(cb, 0x4D); emit_u8(cb, 0x2B); emit_u8(cb, 0xC7); // r8 = r9-r15+1
+    emit_u8(cb, 0x45); emit_u8(cb, 0x85); emit_u8(cb, 0xC0);  // test r8d, r8d
+    size_t empty_at = jr_jcc(cb, 0x8E);                      // jle -> empty done
+    emit_u8(cb, 0x41); emit_u8(cb, 0x81); emit_u8(cb, 0xF8);
+    emit_u32(cb, (uint32_t)plan->n_min);                      // cmp r8d, n_min
+    size_t tiny_at = jr_jcc(cb, 0x8C);                       // jl: tiny -> resume
+
+    // the carried accumulator rides in xmm11 for the whole kernel
+    x86_emit_vmovsd_load_base(cb, abi->frame_reg, NR_S, plan->jam_acc_slot * 8);
+
+    // inner bounds: kfirst0 / ktrip0 resolved and spilled
+    if (plan->jam_k_first_const) {
+        emit_u8(cb, 0x49); emit_u8(cb, 0xC7); emit_u8(cb, 0xC2);
+        emit_i32(cb, (int32_t)(long long)plan->jam_k_first_value); // mov r10, imm
+    } else {
+        jr_load_whole_slot(&jr, cb, abi->frame_reg, plan->jam_k_first_slot,
+                           X86_R10, true);                   // 0-based
+    }
+    if (plan->jam_k_last_const) {
+        emit_u8(cb, 0x49); emit_u8(cb, 0xC7); emit_u8(cb, 0xC3);
+        emit_i32(cb, (int32_t)(long long)plan->jam_k_last_value); // mov r11, imm
+    } else {
+        x86_emit_vmovsd_load_base(cb, abi->frame_reg, 0, plan->jam_k_last_slot * 8);
+        x86_emit_cvttsd2si_gpr64(cb, X86_R11, 0);
+        esc_cvtsi2sd(cb, 1, X86_R11);
+        x86_emit_vucomisd_rr(cb, 1, 0);
+        early_bail(&jr, jr_jcc(cb, 0x85));                    // jne: not whole
+        emit_u8(cb, 0x49); emit_u8(cb, 0x81); emit_u8(cb, 0xFB);
+        emit_u32(cb, 0x7FFFFFFFU);                            // cmp r11, max
+        early_bail(&jr, jr_jcc(cb, 0x8F));                    // jg
+        emit_u8(cb, 0x49); emit_u8(cb, 0x81); emit_u8(cb, 0xFB);
+        emit_u32(cb, 0x80000001U);                            // cmp r11, min
+        early_bail(&jr, jr_jcc(cb, 0x8C));                    // jl
+    }
+    // rax = k_last0 - k_first0 + 1 clamped to >= 0; r10 = k_first0
+    emit_u8(cb, 0x49); emit_u8(cb, 0x8D); emit_u8(cb, 0x43); emit_u8(cb, 0x01);
+    emit_u8(cb, 0x49); emit_u8(cb, 0x2B); emit_u8(cb, 0xC2); // sub rax, r10
+    emit_u8(cb, 0x31); emit_u8(cb, 0xD2);                    // xor edx, edx
+    emit_u8(cb, 0x48); emit_u8(cb, 0x85); emit_u8(cb, 0xC0);  // test rax, rax
+    emit_u8(cb, 0x48); emit_u8(cb, 0x0F); emit_u8(cb, 0x4C); emit_u8(cb, 0xC2);
+    emit_u8(cb, 0x49); emit_u8(cb, 0xFF); emit_u8(cb, 0xCA);  // dec r10 (0-based)
+    x86_emit_store_r64_rbp(cb, X86_R10, x86_slot_disp(NS_KFIRST0));
+    x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(NS_KTRIP0));
+    // kbound = k_first0 + ktrip0 (0-based exclusive end): rows must cover it
+    emit_u8(cb, 0x49); emit_u8(cb, 0x01); emit_u8(cb, 0xC2); // add r10, rax
+
+    // resolve the invariant prefix fetches in chain order; rax ends holding
+    // the final fetched row's Table* (untagged)
+    for (int q = 0; q < plan->jam_rowfetch_n; q++) {
+        int tbl = plan->jam_rowfetch[q].tbl;
+        int key = plan->jam_rowfetch[q].key;
+        if (q == 0) {                                        // root from the frame
+            x86_emit_load_r64_base(cb, X86_RAX, abi->frame_reg, tbl * 8);
+            emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xC1);
+            emit_u8(cb, 0x48); emit_u8(cb, 0xC1); emit_u8(cb, 0xE9); emit_u8(cb, 0x30);
+            emit_u8(cb, 0x81); emit_u8(cb, 0xF9); emit_u32(cb, 0x7FFCU);
+            early_bail(&jr, jr_jcc(cb, 0x85));                // not a table
+            jr_untag_rax(&jr, cb);                             // rax = Table*
+        }
+        // hop: row = tbl[key] for every fetch, including the first
+        jr_load_whole_slot(&jr, cb, abi->frame_reg, key, X86_R11, true);
+        emit_u8(cb, 0x44); emit_u8(cb, 0x3B); emit_u8(cb, 0x58);
+        emit_u8(cb, 0x24);                                // cmp r11d, [rax+36]
+        early_bail(&jr, jr_jcc(cb, 0x83));                // jae: out of range
+        emit_u8(cb, 0x48); emit_u8(cb, 0x8B); emit_u8(cb, 0x48); emit_u8(cb, 0x18);
+        emit_u8(cb, 0x48); emit_u8(cb, 0x85); emit_u8(cb, 0xC9);
+        early_bail(&jr, jr_jcc(cb, 0x84));                // jz: null part
+        jr_load_r64_idx8(cb, X86_RDX, X86_RCX, X86_R11);  // row Value
+        emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xD1);
+        emit_u8(cb, 0x48); emit_u8(cb, 0xC1); emit_u8(cb, 0xE9); emit_u8(cb, 0x30);
+        emit_u8(cb, 0x81); emit_u8(cb, 0xF9); emit_u32(cb, 0x7FFCU);
+        early_bail(&jr, jr_jcc(cb, 0x85));                // row not a table
+        emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xD0); // rax = value
+        jr_untag_rax(&jr, cb);                             // rax = Table*
+    }
+
+    // the lane base: the fetched row above, or a live-in table slot
+    if (plan->nr_lane_base_live) {
+        int slot = plan->nr_lane_base_slot;
+        x86_emit_load_r64_base(cb, X86_RAX, abi->frame_reg, slot * 8);
+        emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xC1);
+        emit_u8(cb, 0x48); emit_u8(cb, 0xC1); emit_u8(cb, 0xE9); emit_u8(cb, 0x30);
+        emit_u8(cb, 0x81); emit_u8(cb, 0xF9); emit_u32(cb, 0x7FFCU);
+        early_bail(&jr, jr_jcc(cb, 0x85));                    // not a table
+        jr_untag_rax(&jr, cb);                                 // rax = Table*
+    }
+    // rows for every j must exist: count >= j_end0 + 1, then part -> spill
+    emit_u8(cb, 0x44); emit_u8(cb, 0x39); emit_u8(cb, 0x48);
+    emit_u8(cb, 0x24);                                         // cmp [rax+36], r9d
+    early_bail(&jr, jr_jcc(cb, 0x8E));                        // jle: too few rows
+    emit_u8(cb, 0x48); emit_u8(cb, 0x8B); emit_u8(cb, 0x48); emit_u8(cb, 0x18);
+    emit_u8(cb, 0x48); emit_u8(cb, 0x85); emit_u8(cb, 0xC9);
+    early_bail(&jr, jr_jcc(cb, 0x84));                        // jz: null part
+    x86_emit_store_r64_rbp(cb, X86_RCX, x86_slot_disp(NS_LANE_PART));
+
+    // stable post hops: resolve their invariant keys once, 0-based
+    for (int q = 0; q < plan->nr_lane_post_n; q++) {
+        jr_load_whole_slot(&jr, cb, abi->frame_reg, plan->nr_lane_post_key[q],
+                           X86_RAX, true);                   // 0-based index
+        x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(NS_POST0 + q));
+    }
+
+    // hoisted dag splats: live-in scalars and folded constants
+    for (int i = 0; i < plan->n_nodes; i++) {
+        JitVecNode* n = &plan->nodes[i];
+        if (home_reg[i] < 0) continue;
+        if (n->is_livein) {
+            x86_emit_vmovsd_load_base(cb, abi->frame_reg, home_reg[i], n->slot * 8);
+            vex_broadcast_sd_reg(cb, home_reg[i], home_reg[i]);
+        } else {
+            uint64_t bits;
+            double v = n->const_value;
+            memcpy(&bits, &v, 8);
+            x86_emit_movabs_rax(cb, bits);
+            x86_emit_vmovq_xmm_gpr(cb, home_reg[i], X86_RAX); // VEX: no transition
+            vex_broadcast_sd_reg(cb, home_reg[i], home_reg[i]);
+        }
+    }
+
+    // static inner trip (both bounds literal)
+    bool nr_static_trip = plan->jam_k_first_const && plan->jam_k_last_const;
+    double nr_bterm = 0.0;
+    if (nr_static_trip) {
+        double trip = plan->jam_k_last_value - plan->jam_k_first_value + 1.0;
+        nr_bterm = 9007199254740990.0 / (trip + 4.0);   // (2^53-2)/(trip+4)
+        if (!(trip >= 1.0 && trip <= 1.0e9) || !(nr_bterm >= 2.0))
+            nr_static_trip = false;                    // insane trip: dynamic path
+    }
+    uint64_t nr_tbound_bits;                           // term bound bits
+    if (nr_static_trip) {
+        memcpy(&nr_tbound_bits, &nr_bterm, 8);
+    } else {
+        nr_tbound_bits = 0x433FFFFFFFFFFFFFULL;        // 2^53-1
+    }
+    uint64_t nr_tail_acc_bits;                        // tail partial bound
+    if (nr_static_trip) {
+        double tb4 = 4.0 * nr_bterm;                   // tail holds < 3 terms
+        memcpy(&nr_tail_acc_bits, &tb4, 8);
+    } else {
+        nr_tail_acc_bits = 0x431FFFFFFFFFFFFFULL;      // 2^51-1
+    }
+
+    // exactness splats for the inner reduction
+    vec_splat_const(cb, JIT_VEC_AVX2, NR_ABS, 0x7FFFFFFFFFFFFFFFULL,
+                    &consts, jr.fx, &jr.n_fx);
+    vec_splat_const(cb, JIT_VEC_AVX2, NR_MAX, nr_tbound_bits,
+                    &consts, jr.fx, &jr.n_fx);
+    vec_splat_const(cb, JIT_VEC_AVX2, NR_P52, 0x4330000000000000ULL,
+                    &consts, jr.fx, &jr.n_fx);
+    vec_splat_const(cb, JIT_VEC_AVX2, NR_N52, 0xC330000000000000ULL,
+                    &consts, jr.fx, &jr.n_fx);
+    if (!nr_static_trip) {          // per-block lane bound needed only then
+        vec_splat_const(cb, JIT_VEC_AVX2, NR_BOUND, 0x432FFFFFFFFFFFFFULL,
+                        &consts, jr.fx, &jr.n_fx);   // 2^50-1: fold stays exact
+    }
+
+    // the carried accumulator must be a whole number
+    {
+        vex_sd_rrr(cb, 0x58, 2, NR_S, NR_P52);        // s + 2^52
+        vex_sd_rrr(cb, 0x58, 2, 2, NR_N52);           // - 2^52
+        x86_emit_vucomisd_rr(cb, 2, NR_S);            // round trip == s?
+        early_bail(&jr, jr_jcc(cb, 0x85));             // jne: not whole
+    }
+
+    // grouped fast path: four rows share one interleaved k-loop
+    size_t grp_to_rows = 0;
+    bool nr_group = plan->nodes[plan->jam_term_node].is_load &&
+                    n_hoist == 0 && next_var == 2 &&
+                    plan->nr_lane_post_n == 0 && nr_static_trip;
+    if (nr_group) {
+        static const int gpart[4] = { NRG_P0, NRG_P1, NRG_P2, NRG_P3 };
+        size_t grp_top = cb->len;
+        emit_u8(cb, 0x49); emit_u8(cb, 0x83); emit_u8(cb, 0xF8);
+        emit_u8(cb, 0x04);                                     // cmp r8d, 4
+        grp_to_rows = jr_jcc(cb, 0x8C);                         // jl -> per-row
+        // fetch the four rows
+        x86_emit_load_r64_rbp(cb, X86_R9, x86_slot_disp(NS_LANE_PART));
+        for (int q = 0; q < 4; q++) {
+            if (q == 0) {
+                jr_load_r64_idx8(cb, X86_RAX, X86_R9, NR_JIDX);   // part[j]
+            } else {
+                emit_u8(cb, 0x4D); emit_u8(cb, 0x8D);             // lea r11, [r15+q]
+                emit_u8(cb, 0x5F); emit_u8(cb, (uint8_t)q);
+                jr_load_r64_idx8(cb, X86_RAX, X86_R9, X86_R11);  // part[j+q]
+            }
+            // tag check through r11
+            emit_u8(cb, 0x49); emit_u8(cb, 0x89); emit_u8(cb, 0xC3);
+            emit_u8(cb, 0x49); emit_u8(cb, 0xC1); emit_u8(cb, 0xEB); emit_u8(cb, 0x30);
+            emit_u8(cb, 0x41); emit_u8(cb, 0x81); emit_u8(cb, 0xFB);
+            emit_u32(cb, 0x7FFCU);                                 // cmp r11d, tag
+            jr_bail(&jr, jr_jcc(cb, 0x85));                      // not a table
+            jr_untag_rax(&jr, cb);                                // rax = Table*
+            emit_u8(cb, 0x44); emit_u8(cb, 0x39); emit_u8(cb, 0x50);
+            emit_u8(cb, 0x24);                                    // cmp [rax+36], r10d
+            jr_bail(&jr, jr_jcc(cb, 0x82));                      // jb: row too short
+            x86_emit_load_r64_base(cb, gpart[q], X86_RAX, 0x18); // row part
+            emit_u8(cb, gpart[q] >= 8 ? 0x4D : 0x48);             // test part, part
+            emit_u8(cb, 0x85);
+            emit_u8(cb, (uint8_t)(0xC0 | ((gpart[q] & 7) << 3) | (gpart[q] & 7)));
+            jr_bail(&jr, jr_jcc(cb, 0x84));                       // jz: null part
+        }
+        // four rows, one at a time, from the batched part pointers
+        for (int q = 0; q < 4; q++) {
+            if (q > 0) {                                         // r15 = row q
+                emit_u8(cb, 0x49); emit_u8(cb, 0xFF); emit_u8(cb, 0xC7); // inc r15
+            }
+            // inner chunk loop for this row
+            static int dualacc_state = -1;             // -1 = not yet resolved
+            if (dualacc_state < 0) {
+                const char* e = getenv("APEX_DUALACC");
+                dualacc_state = (e && e[0] >= '0' && e[0] <= '2' && e[1] == '\0')
+                                   ? e[0] - '0' : 0;   // 0 legacy, 1 dual+rpd, 2 dual+rtrip
+            }
+            bool dualacc = dualacc_state != 0;
+            if (!dualacc) {
+                jr_vpxor(cb, NR_ACC);
+                x86_emit_load_r64_rbp(cb, NR_KIDX, x86_slot_disp(NS_KFIRST0));
+                x86_emit_load_r64_rbp(cb, NR_KTRIP, x86_slot_disp(NS_KTRIP0));
+                {
+                    size_t k_top = cb->len;
+                    emit_u8(cb, 0x45); emit_u8(cb, 0x83); emit_u8(cb, 0xFE);
+                    emit_u8(cb, 0x04);                           // cmp r14d, 4
+                    size_t k_tail_at = jr_jcc(cb, 0x8C);         // jl -> tail
+                    nest_vmovupd_idx8(cb, NR_LOAD, gpart[q], NR_KIDX); // t = row[k]
+                    vex_pd_rrr(cb, 0x54, 2, NR_LOAD, NR_ABS, 0x01);  // |t|
+                    vex_cmppd(cb, 3, 2, NR_MAX, 5);              // nlt bound
+                    vex_pd_rrr(cb, 0x58, 2, NR_LOAD, NR_P52, 0x01);  // t + 2^52
+                    vex_pd_rrr(cb, 0x58, 2, 2, NR_N52, 0x01);    // - 2^52
+                    vex_cmppd(cb, 2, 2, NR_LOAD, 4);             // != t
+                    vex_pd_rrr(cb, 0x56, 3, 3, 2, 0x01);         // verdict
+                    vex_movmskpd(cb, 3);
+                    emit_u8(cb, 0x85); emit_u8(cb, 0xC0);
+                    jr_bail(&jr, jr_jcc(cb, 0x85));
+                    vex_pd_rrr(cb, plan->jam_sub ? 0x5C : 0x58,
+                               NR_ACC, NR_ACC, NR_LOAD, 0x01);   // commit
+                    emit_u8(cb, 0x49); emit_u8(cb, 0x83); emit_u8(cb, 0xC5);
+                    emit_u8(cb, 0x04);                           // add r13, 4
+                    emit_u8(cb, 0x49); emit_u8(cb, 0x83); emit_u8(cb, 0xEE);
+                    emit_u8(cb, 0x04);                           // sub r14, 4
+                    {
+                        emit_u8(cb, 0x0F); emit_u8(cb, 0x85);    // jnz k_top
+                        emit_i32(cb, (int32_t)k_top - (int32_t)(cb->len + 4));
+                    }
+                    jr_patch(cb, k_tail_at, cb->len);             // r13/r14 leftover
+                }
+            } else {
+            jr_vpxor(cb, NR_ACC);
+            jr_vpxor(cb, NR_ACC1);
+            x86_emit_load_r64_rbp(cb, NR_KIDX, x86_slot_disp(NS_KFIRST0));
+            x86_emit_load_r64_rbp(cb, NR_KTRIP, x86_slot_disp(NS_KTRIP0));
+            {
+                size_t k_top = cb->len;
+                emit_u8(cb, 0x45); emit_u8(cb, 0x83); emit_u8(cb, 0xFE);
+                emit_u8(cb, 0x08);                               // cmp r14d, 8
+                size_t k_tail8_at = jr_jcc(cb, 0x8C);            // jl -> 4-chunk
+                nest_vmovupd_idx8(cb, NR_LOAD, gpart[q], NR_KIDX);    // t0 = row[k]
+                nest_vmovupd_idx8_d32(cb, NR_LOAD2, gpart[q], NR_KIDX, 32); // t1 = row[k+4]
+                // exactness verdict for t0: |t| < bound and whole
+                vex_pd_rrr(cb, 0x54, 2, NR_LOAD, NR_ABS, 0x01);  // |t0|
+                vex_cmppd(cb, 3, 2, NR_MAX, 5);                  // nlt bound
+                if (dualacc_state != 2)
+                    vex_roundpd(cb, 2, NR_LOAD, 0x0B);          // trunc(t0)
+                else {
+                    vex_pd_rrr(cb, 0x58, 2, NR_LOAD, NR_P52, 0x01);  // t0 + 2^52
+                    vex_pd_rrr(cb, 0x58, 2, 2, NR_N52, 0x01);        // - 2^52
+                }
+                vex_cmppd(cb, 2, 2, NR_LOAD, 4);                 // != t0
+                vex_pd_rrr(cb, 0x56, 3, 3, 2, 0x01);             // verdict |=
+                // exactness verdict for t1, folded into the same ymm3
+                vex_pd_rrr(cb, 0x54, 2, NR_LOAD2, NR_ABS, 0x01); // |t1|
+                vex_cmppd(cb, 2, 2, NR_MAX, 5);                  // nlt bound
+                vex_pd_rrr(cb, 0x56, 3, 3, 2, 0x01);             // verdict |=
+                if (dualacc_state != 2)
+                    vex_roundpd(cb, 2, NR_LOAD2, 0x0B);         // trunc(t1)
+                else {
+                    vex_pd_rrr(cb, 0x58, 2, NR_LOAD2, NR_P52, 0x01); // t1 + 2^52
+                    vex_pd_rrr(cb, 0x58, 2, 2, NR_N52, 0x01);        // - 2^52
+                }
+                vex_cmppd(cb, 2, 2, NR_LOAD2, 4);                // != t1
+                vex_pd_rrr(cb, 0x56, 3, 3, 2, 0x01);             // verdict |=
+                vex_movmskpd(cb, 3);                             // one branch for 8
+                emit_u8(cb, 0x85); emit_u8(cb, 0xC0);
+                jr_bail(&jr, jr_jcc(cb, 0x85));
+                vex_pd_rrr(cb, plan->jam_sub ? 0x5C : 0x58,
+                           NR_ACC, NR_ACC, NR_LOAD, 0x01);        // acc0 ± t0
+                vex_pd_rrr(cb, plan->jam_sub ? 0x5C : 0x58,
+                           NR_ACC1, NR_ACC1, NR_LOAD2, 0x01);    // acc1 ± t1
+                emit_u8(cb, 0x49); emit_u8(cb, 0x83); emit_u8(cb, 0xC5);
+                emit_u8(cb, 0x08);                               // add r13, 8
+                emit_u8(cb, 0x49); emit_u8(cb, 0x83); emit_u8(cb, 0xEE);
+                emit_u8(cb, 0x08);                               // sub r14, 8
+                {
+                    emit_u8(cb, 0x0F); emit_u8(cb, 0x85);        // jnz k_top
+                    emit_i32(cb, (int32_t)k_top - (int32_t)(cb->len + 4));
+                }
+                jr_patch(cb, k_tail8_at, cb->len);                // 4..7 left over
+                // leftover 4-chunk (at most one after the 8-loop)
+                emit_u8(cb, 0x45); emit_u8(cb, 0x83); emit_u8(cb, 0xFE);
+                emit_u8(cb, 0x04);                               // cmp r14d, 4
+                size_t k_tail_at = jr_jcc(cb, 0x8C);             // jl -> tail
+                nest_vmovupd_idx8(cb, NR_LOAD, gpart[q], NR_KIDX); // t = row[k]
+                vex_pd_rrr(cb, 0x54, 2, NR_LOAD, NR_ABS, 0x01);  // |t|
+                vex_cmppd(cb, 3, 2, NR_MAX, 5);                  // nlt bound
+                vex_roundpd(cb, 2, NR_LOAD, 0x0B);              // trunc(t)
+                vex_cmppd(cb, 2, 2, NR_LOAD, 4);                 // != t
+                vex_pd_rrr(cb, 0x56, 3, 3, 2, 0x01);             // verdict
+                vex_movmskpd(cb, 3);
+                emit_u8(cb, 0x85); emit_u8(cb, 0xC0);
+                jr_bail(&jr, jr_jcc(cb, 0x85));
+                vex_pd_rrr(cb, plan->jam_sub ? 0x5C : 0x58,
+                           NR_ACC, NR_ACC, NR_LOAD, 0x01);       // commit
+                emit_u8(cb, 0x49); emit_u8(cb, 0x83); emit_u8(cb, 0xC5);
+                emit_u8(cb, 0x04);                               // add r13, 4
+                emit_u8(cb, 0x49); emit_u8(cb, 0x83); emit_u8(cb, 0xEE);
+                emit_u8(cb, 0x04);                               // sub r14, 4
+                jr_patch(cb, k_tail_at, cb->len);                 // r13/r14 leftover
+            }
+                // merge the pair: acc0 = acc0 + acc1
+                vex_pd_rrr(cb, 0x58, NR_ACC, NR_ACC, NR_ACC1, 0x01);
+            }
+            // scalar k-tail: r13/r14 sit at the leftover window already
+            jr_vpxor(cb, NR_TAIL);
+            {
+                size_t tail_top = cb->len;
+                emit_u8(cb, 0x45); emit_u8(cb, 0x85); emit_u8(cb, 0xF6); // test r14d
+                size_t tail_done = jr_jcc(cb, 0x84);              // jz -> fold
+                {
+                    size_t elem_top = cb->len;
+                    jr_vmovsd_idx8(cb, XMM_SCRATCH, gpart[q], NR_KIDX); // t
+                    x86_emit_vmovq_gpr_xmm(cb, X86_RAX, 15);
+                    emit_u8(cb, 0x48); emit_u8(cb, 0xC1); emit_u8(cb, 0xE0);
+                    emit_u8(cb, 0x01);                            // shl rax, 1
+                    emit_u8(cb, 0x48); emit_u8(cb, 0xC1); emit_u8(cb, 0xE8);
+                    emit_u8(cb, 0x01);                            // shr rax, 1
+                    emit_u8(cb, 0x49); emit_u8(cb, 0xBB);         // movabs r11, bound
+                    emit_u64(cb, nr_tbound_bits);
+                    emit_u8(cb, 0x4C); emit_u8(cb, 0x39); emit_u8(cb, 0xD8);
+                    jr_bail(&jr, jr_jcc(cb, 0x83));               // jae: bad term
+                    vex_sd_rrr(cb, 0x58, 2, XMM_SCRATCH, NR_P52); // + 2^52
+                    vex_sd_rrr(cb, 0x58, 2, 2, NR_N52);           // - 2^52
+                    x86_emit_vucomisd_rr(cb, 2, XMM_SCRATCH);     // == t?
+                    jr_bail(&jr, jr_jcc(cb, 0x85));               // jne: not whole
+                    vex_sd_rrr(cb, 0x58, 2, NR_TAIL, XMM_SCRATCH);// tail + t
+                    x86_emit_vmovq_gpr_xmm(cb, X86_RAX, 2);
+                    emit_u8(cb, 0x48); emit_u8(cb, 0xC1); emit_u8(cb, 0xE0);
+                    emit_u8(cb, 0x01);
+                    emit_u8(cb, 0x48); emit_u8(cb, 0xC1); emit_u8(cb, 0xE8);
+                    emit_u8(cb, 0x01);
+                    emit_u8(cb, 0x49); emit_u8(cb, 0xBB);         // movabs r11
+                    emit_u64(cb, nr_tail_acc_bits);
+                    emit_u8(cb, 0x4C); emit_u8(cb, 0x39); emit_u8(cb, 0xD8);
+                    jr_bail(&jr, jr_jcc(cb, 0x83));               // jae: bad sum
+                    vex_sd_rrr(cb, plan->jam_sub ? 0x5C : 0x58, NR_TAIL,
+                               NR_TAIL, XMM_SCRATCH);            // tail ±= t
+                    emit_u8(cb, 0x49); emit_u8(cb, 0xFF); emit_u8(cb, 0xC5); // inc r13
+                    emit_u8(cb, 0x49); emit_u8(cb, 0xFF); emit_u8(cb, 0xCE); // dec r14
+                    {
+                        emit_u8(cb, 0x0F); emit_u8(cb, 0x85);     // jnz elem_top
+                        emit_i32(cb, (int32_t)elem_top - (int32_t)(cb->len + 4));
+                    }
+                    jr_patch(cb, tail_done, cb->len);
+                }
+            }
+            // fold the lane and commit
+            vex_pd_rrr(cb, 0x7C, 2, NR_ACC, NR_ACC, 0x01);      // vhaddpd
+            emit_u8(cb, 0xC4);
+            emit_u8(cb, (uint8_t)((1 << 7) | (1 << 6) | 1 << 5 | 0x03));
+            emit_u8(cb, (uint8_t)((0xF << 3) | (1 << 2) | 0x01));
+            emit_u8(cb, 0x19);                                    // vextractf128
+            emit_u8(cb, 0xC0 | ((2 & 7) << 3) | (3 & 7));
+            emit_u8(cb, 0x01);
+            vex_sd_rrr(cb, 0x58, 2, 2, 3);                        // (a0+a1)+(a2+a3)
+            vex_sd_rrr(cb, 0x58, 2, 2, NR_TAIL);                  // + tail
+            vex_sd_rrr(cb, 0x58, 2, NR_S, 2);                     // s + r
+            x86_emit_vmovq_gpr_xmm(cb, X86_RAX, 2);               // rax = bits
+            emit_u8(cb, 0x48); emit_u8(cb, 0xC1); emit_u8(cb, 0xE0); emit_u8(cb, 0x01);
+            emit_u8(cb, 0x48); emit_u8(cb, 0xC1); emit_u8(cb, 0xE8); emit_u8(cb, 0x01);
+            emit_u8(cb, 0x49); emit_u8(cb, 0xBB);                  // movabs r11
+            emit_u64(cb, 0x433FFFFFFFFFFFFEULL);                  // bits(2^53-2)
+            emit_u8(cb, 0x4C); emit_u8(cb, 0x39); emit_u8(cb, 0xD8);
+            jr_bail(&jr, jr_jcc(cb, 0x83));                       // jae: would round
+            vex_sd_rrr(cb, 0x10, NR_S, NR_S, 2);                  // s = s + r
+        }
+        emit_u8(cb, 0x49); emit_u8(cb, 0xFF); emit_u8(cb, 0xC7);  // inc r15
+        emit_u8(cb, 0x49); emit_u8(cb, 0x83); emit_u8(cb, 0xC0);
+        emit_u8(cb, 0xFC);                                       // sub r8, 4
+        {
+            emit_u8(cb, 0xE9);                                   // jmp grp_top
+            emit_i32(cb, (int32_t)grp_top - (int32_t)(cb->len + 4));
+        }
+    }
+
+    // outer loop: one row per j, reduced with contiguous vector loads
+    size_t j_top = cb->len;
+    size_t rows_done_at = 0;
+    if (nr_group) {
+        // the grouped loop lands here with r8 possibly zero
+        emit_u8(cb, 0x45); emit_u8(cb, 0x85); emit_u8(cb, 0xC0);  // test r8d, r8d
+        rows_done_at = jr_jcc(cb, 0x84);                       // jz -> complete
+        jr_patch(cb, grp_to_rows, j_top);      // rows below 4 land here
+    }
+    {
+        // fetch the lane row: rdx = part; rax = part[j] Value
+        x86_emit_load_r64_rbp(cb, X86_RDX, x86_slot_disp(NS_LANE_PART));
+        jr_load_r64_idx8(cb, X86_RAX, X86_RDX, NR_JIDX);
+        emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xC1);
+        emit_u8(cb, 0x48); emit_u8(cb, 0xC1); emit_u8(cb, 0xE9); emit_u8(cb, 0x30);
+        emit_u8(cb, 0x81); emit_u8(cb, 0xF9); emit_u32(cb, 0x7FFCU);
+        jr_bail(&jr, jr_jcc(cb, 0x85));                       // row not a table
+        jr_untag_rax(&jr, cb);                                 // rax = Table*
+        // post hops chained on the lane row
+        for (int q = 0; q < plan->nr_lane_post_n; q++) {
+            x86_emit_load_r64_rbp(cb, X86_R11, x86_slot_disp(NS_POST0 + q));
+            emit_u8(cb, 0x44); emit_u8(cb, 0x3B); emit_u8(cb, 0x58);
+            emit_u8(cb, 0x24);                                 // cmp r11d, count
+            jr_bail(&jr, jr_jcc(cb, 0x83));                   // jae: out of range
+            emit_u8(cb, 0x48); emit_u8(cb, 0x8B); emit_u8(cb, 0x48); emit_u8(cb, 0x18);
+            emit_u8(cb, 0x48); emit_u8(cb, 0x85); emit_u8(cb, 0xC9);
+            jr_bail(&jr, jr_jcc(cb, 0x84));                   // jz: null part
+            jr_load_r64_idx8(cb, X86_RDX, X86_RCX, X86_R11);   // next row Value
+            emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xC1);
+            emit_u8(cb, 0x48); emit_u8(cb, 0xC1); emit_u8(cb, 0xE9); emit_u8(cb, 0x30);
+            emit_u8(cb, 0x81); emit_u8(cb, 0xF9); emit_u32(cb, 0x7FFCU);
+            jr_bail(&jr, jr_jcc(cb, 0x85));                   // not a table
+            emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xD0); // rax = value
+            jr_untag_rax(&jr, cb);                             // rax = Table*
+        }
+        // the row must cover the whole inner range, then rcx = its part
+        emit_u8(cb, 0x44); emit_u8(cb, 0x39); emit_u8(cb, 0x50); emit_u8(cb, 0x24);
+        //                                              cmp [rax+36], r10d
+        jr_bail(&jr, jr_jcc(cb, 0x82));                       // jb: row too short
+        emit_u8(cb, 0x48); emit_u8(cb, 0x8B); emit_u8(cb, 0x48); emit_u8(cb, 0x18);
+        emit_u8(cb, 0x48); emit_u8(cb, 0x85); emit_u8(cb, 0xC9);
+        jr_bail(&jr, jr_jcc(cb, 0x84));                       // jz: null part
+
+        // inner vector loop: whole 4-chunks of row[k]
+        jr_vpxor(cb, NR_ACC);
+        x86_emit_load_r64_rbp(cb, NR_KIDX, x86_slot_disp(NS_KFIRST0));
+        x86_emit_load_r64_rbp(cb, NR_KTRIP, x86_slot_disp(NS_KTRIP0));
+        {
+            size_t k_top = cb->len;
+            emit_u8(cb, 0x45); emit_u8(cb, 0x83); emit_u8(cb, 0xFE); emit_u8(cb, 0x04);
+            size_t k_tail_at = jr_jcc(cb, 0x8C);               // jl -> scalar tail
+            // the term dag: load then varying arith
+            nest_vmovupd_idx8(cb, NR_LOAD, X86_RCX, NR_KIDX);
+            for (int i = 0; i < plan->n_nodes; i++) {
+                JitVecNode* n = &plan->nodes[i];
+                if (var_reg[i] <= 0 || n->is_load) continue;   // load already read
+                int lr = n->lhs >= 0 ? (plan->nodes[n->lhs].is_livein ||
+                                       plan->nodes[n->lhs].constant
+                                       ? home_reg[n->lhs] : var_reg[n->lhs]) : -1;
+                int rr = n->rhs >= 0 ? (plan->nodes[n->rhs].is_livein ||
+                                        plan->nodes[n->rhs].constant
+                                        ? home_reg[n->rhs] : var_reg[n->rhs]) : -1;
+                uint8_t op;
+                switch (n->op) {
+                    case OP_ADD: case OP_ADD_IMM: op = 0x58; break;
+                    case OP_SUB: case OP_SUB_IMM: op = 0x5C; break;
+                    case OP_MUL: case OP_MUL_IMM: op = 0x59; break;
+                    case OP_DIV: case OP_DIV_IMM: op = 0x5E; break;
+                    case OP_NEG: {
+                        vec_splat_const(cb, JIT_VEC_AVX2, XMM_SCRATCH,
+                                        0x8000000000000000ULL, &consts, jr.fx, &jr.n_fx);
+                        vex_pd_rrr(cb, 0x57, var_reg[i], lr, XMM_SCRATCH, 0x01);
+                        continue;                              // vxorpd sign flip
+                    }
+                    default: op = 0x58; break;
+                }
+                if (n->has_imm) {                              // splat the imm
+                    double v = (double)n->imm;
+                    uint64_t bits; memcpy(&bits, &v, 8);
+                    vec_splat_const(cb, JIT_VEC_AVX2, XMM_SCRATCH, bits,
+                                    &consts, jr.fx, &jr.n_fx);
+                    vex_pd_rrr(cb, op, var_reg[i], lr, XMM_SCRATCH, 0x01);
+                } else {
+                    vex_pd_rrr(cb, op, var_reg[i], lr, rr, 0x01);
+                }
+            }
+            // exactness: |term| < bound and trunc(term) == term
+            vex_pd_rrr(cb, 0x54, 2, term, NR_ABS, 0x01);        // |term|
+            vex_cmppd(cb, 3, 2, NR_MAX, 5);                     // bad: nlt bound
+            vex_roundpd(cb, 2, term, 0x0B);                    // trunc(term)
+            vex_cmppd(cb, 2, 2, term, 4);                       // bad: neq term
+            vex_pd_rrr(cb, 0x56, 3, 3, 2, 0x01);               // fold verdicts
+            if (!nr_static_trip) {
+                // dynamic trip: lane bound |acc + term| < 2^50-1 keeps every
+                // lane, the fold, and the tail commit exact
+                vex_pd_rrr(cb, 0x58, 2, NR_ACC, term, 0x01);
+                vex_pd_rrr(cb, 0x54, 2, 2, NR_ABS, 0x01);
+                vex_cmppd(cb, 2, 2, NR_BOUND, 5);               // bad: nlt
+                vex_pd_rrr(cb, 0x56, 3, 3, 2, 0x01);
+            }
+            vex_movmskpd(cb, 3);                                // eax = bad bits
+            emit_u8(cb, 0x85); emit_u8(cb, 0xC0);               // test eax, eax
+            jr_bail(&jr, jr_jcc(cb, 0x85));                     // jnz: drop lane
+            // commit: acc = acc ± term
+            vex_pd_rrr(cb, plan->jam_sub ? 0x5C : 0x58, NR_ACC, NR_ACC, term, 0x01);
+            emit_u8(cb, 0x49); emit_u8(cb, 0x83); emit_u8(cb, 0xC5); emit_u8(cb, 0x04);
+            emit_u8(cb, 0x49); emit_u8(cb, 0x83); emit_u8(cb, 0xEE); emit_u8(cb, 0x04);
+            {
+                emit_u8(cb, 0x0F); emit_u8(cb, 0x85);          // jnz k_top
+                emit_i32(cb, (int32_t)k_top - (int32_t)(cb->len + 4));
+            }
+            jr_patch(cb, k_tail_at, cb->len);
+        }
+        // scalar k-tail: at most 3 leftover elements fold into NR_TAIL
+        {
+            // zero every row, before the skip test
+            jr_vpxor(cb, NR_TAIL);
+            size_t tail_top = cb->len;
+            emit_u8(cb, 0x45); emit_u8(cb, 0x85); emit_u8(cb, 0xF6); // test r14d
+            size_t tail_done = jr_jcc(cb, 0x84);                // jz -> fold
+            {
+                size_t elem_top = cb->len;
+                jr_vmovsd_idx8(cb, XMM_SCRATCH, X86_RCX, NR_KIDX); // t = row[k]
+                // magnitude + tagged: |bits(t)| < bits(2^53-1)
+                x86_emit_vmovq_gpr_xmm(cb, X86_RAX, 15);         // vmovq rax, xmm15
+                emit_u8(cb, 0x48); emit_u8(cb, 0xC1); emit_u8(cb, 0xE0);
+                emit_u8(cb, 0x01);                               // shl rax, 1
+                emit_u8(cb, 0x48); emit_u8(cb, 0xC1); emit_u8(cb, 0xE8);
+                emit_u8(cb, 0x01);                               // shr rax, 1
+                emit_u8(cb, 0x48); emit_u8(cb, 0xBA);           // movabs rdx, bound
+                emit_u64(cb, nr_tbound_bits);
+                emit_u8(cb, 0x48); emit_u8(cb, 0x39); emit_u8(cb, 0xD0);
+                jr_bail(&jr, jr_jcc(cb, 0x83));                  // jae: bad term
+                // integer-ness: (t + 2^52) - 2^52 == t
+                vex_sd_rrr(cb, 0x58, 2, XMM_SCRATCH, NR_P52);   // t + 2^52
+                vex_sd_rrr(cb, 0x58, 2, 2, NR_N52);            // + (-2^52)
+                x86_emit_vucomisd_rr(cb, 2, XMM_SCRATCH);        // == t?
+                jr_bail(&jr, jr_jcc(cb, 0x85));                 // jne: not whole
+                // tail bound: |tail + t| < 2^51-1 via bit magnitude
+                vex_sd_rrr(cb, 0x58, 2, NR_TAIL, XMM_SCRATCH); // tail + t
+                x86_emit_vmovq_gpr_xmm(cb, X86_RAX, 2);          // vmovq rax, xmm2
+                emit_u8(cb, 0x48); emit_u8(cb, 0xC1); emit_u8(cb, 0xE0);
+                emit_u8(cb, 0x01);                               // shl rax, 1
+                emit_u8(cb, 0x48); emit_u8(cb, 0xC1); emit_u8(cb, 0xE8);
+                emit_u8(cb, 0x01);                               // shr rax, 1
+                emit_u8(cb, 0x48); emit_u8(cb, 0xBA);
+                emit_u64(cb, nr_tail_acc_bits);
+                emit_u8(cb, 0x48); emit_u8(cb, 0x39); emit_u8(cb, 0xD0);
+                jr_bail(&jr, jr_jcc(cb, 0x83));                  // jae: bad sum
+                // tail ±= t: the fold adds the tail partial to s
+                vex_sd_rrr(cb, plan->jam_sub ? 0x5C : 0x58, NR_TAIL, NR_TAIL,
+                           XMM_SCRATCH);
+                emit_u8(cb, 0x49); emit_u8(cb, 0xFF); emit_u8(cb, 0xC5); // inc r13
+                emit_u8(cb, 0x49); emit_u8(cb, 0xFF); emit_u8(cb, 0xCE); // dec r14
+                {
+                    emit_u8(cb, 0x0F); emit_u8(cb, 0x85);       // jnz elem_top
+                    emit_i32(cb, (int32_t)elem_top - (int32_t)(cb->len + 4));
+                }
+                jr_patch(cb, tail_done, cb->len);
+            }
+        }
+        {
+            // vhaddpd ymm2, ymm0, ymm0: [a0+a1, _, a2+a3, _]
+            vex_pd_rrr(cb, 0x7C, 2, NR_ACC, NR_ACC, 0x01);
+            // vextractf128 xmm3, ymm2, 1: low = a2+a3
+            emit_u8(cb, 0xC4);
+            emit_u8(cb, (uint8_t)((1 << 7) | (1 << 6) | (((NR_ACC >> 3) ^ 1) << 5) | 0x03));
+            emit_u8(cb, (uint8_t)((0xF << 3) | (1 << 2) | 0x01));
+            emit_u8(cb, 0x19);
+            emit_u8(cb, 0xC0 | ((2 & 7) << 3) | (3 & 7));       // src ymm2 -> xmm3
+            emit_u8(cb, 0x01);
+            vex_sd_rrr(cb, 0x58, 2, 2, 3);                      // r = (a0+a1)+(a2+a3)
+            vex_sd_rrr(cb, 0x58, 2, 2, NR_TAIL);                // r += tail
+            vex_sd_rrr(cb, 0x58, 2, NR_S, 2);                   // s2 = s + r
+            x86_emit_vmovq_gpr_xmm(cb, X86_RAX, 2);             // rax = s2 bits
+            emit_u8(cb, 0x48); emit_u8(cb, 0xC1); emit_u8(cb, 0xE0); emit_u8(cb, 0x01);
+            emit_u8(cb, 0x48); emit_u8(cb, 0xC1); emit_u8(cb, 0xE8); emit_u8(cb, 0x01);
+            emit_u8(cb, 0x48); emit_u8(cb, 0xBA);
+            emit_u64(cb, 0x433FFFFFFFFFFFFEULL);                // bits(2^53-2)
+            emit_u8(cb, 0x48); emit_u8(cb, 0x39); emit_u8(cb, 0xD0);
+            jr_bail(&jr, jr_jcc(cb, 0x83));                     // jae: would round
+            vex_sd_rrr(cb, 0x10, NR_S, NR_S, 2);               // s = s2 (guarded sum)
+        }
+        emit_u8(cb, 0x49); emit_u8(cb, 0xFF); emit_u8(cb, 0xC7);  // inc r15
+        emit_u8(cb, 0x49); emit_u8(cb, 0xFF); emit_u8(cb, 0xC8);  // dec r8
+        {
+            emit_u8(cb, 0x0F); emit_u8(cb, 0x85);               // jnz j_top
+            emit_i32(cb, (int32_t)j_top - (int32_t)(cb->len + 4));
+        }
+    }
+
+    // completion: publish the carried accumulator and both counters
+    size_t complete_lbl = cb->len;
+    if (rows_done_at) jr_patch(cb, rows_done_at, complete_lbl);
+    x86_emit_vmovsd_store_base(cb, abi->frame_reg, NR_S, plan->jam_acc_slot * 8);
+    // regs[j] = the last executed j (1-based)
+    emit_u8(cb, 0x4C); emit_u8(cb, 0x89); emit_u8(cb, 0xF8);    // mov rax, r15
+    esc_cvtsi2sd(cb, 0, X86_RAX);
+    x86_emit_vmovsd_store_base(cb, abi->frame_reg, 0, info->for_var_reg * 8);
+    // regs[k] = k_first0 + max(trip, 1): the last k the scalar body saw
+    x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(NS_KFIRST0));
+    x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(NS_KTRIP0));
+    emit_u8(cb, 0xBA); emit_u32(cb, 1);                       // mov edx, 1
+    emit_u8(cb, 0x48); emit_u8(cb, 0x83); emit_u8(cb, 0xF9); emit_u8(cb, 0x01);
+    emit_u8(cb, 0x48); emit_u8(cb, 0x0F); emit_u8(cb, 0x4C); emit_u8(cb, 0xCA);
+    emit_u8(cb, 0x48); emit_u8(cb, 0x01); emit_u8(cb, 0xC8);  // add rax, rcx
+    esc_cvtsi2sd(cb, 0, X86_RAX);
+    x86_emit_vmovsd_store_base(cb, abi->frame_reg, 0, plan->jam_inner_var * 8);
+    emit_u8(cb, 0xC5); emit_u8(cb, 0xF9); emit_u8(cb, 0x57);
+    emit_u8(cb, 0xC0);  // vxorpd (VEX)
+
+    // shared restore; the caller reads the double return from xmm0
+    size_t restore_lbl = cb->len;
+    x86_emit_load_r64_rbp(cb, X86_R13, x86_slot_disp(NS_SAVE_R13));
+    x86_emit_load_r64_rbp(cb, X86_R14, x86_slot_disp(NS_SAVE_R14));
+    x86_emit_load_r64_rbp(cb, X86_R15, x86_slot_disp(NS_SAVE_R15));
+    x86_emit_load_r64_rbp(cb, X86_RBX, x86_slot_disp(NS_SAVE_RBX));
+    x86_emit_load_r64_rbp(cb, X86_R12, x86_slot_disp(NS_SAVE_R12));
+    vex_zero_upper(cb);
+    emit_leave_ret(cb, abi, base_frame);
+
+    // empty-trip completion: nothing observable happened; return 0.0
+    size_t empty_stub = cb->len;
+    emit_u8(cb, 0xC5); emit_u8(cb, 0xF9); emit_u8(cb, 0x57);
+    emit_u8(cb, 0xC0);  // vxorpd (VEX)
+    {
+        emit_u8(cb, 0xE9);
+        emit_i32(cb, (int32_t)restore_lbl - (int32_t)(cb->len + 4));
+    }
+
+    // resume bail: s holds the committed part; regs[j] = first uncommitted j
+    size_t bail_lbl = cb->len;
+    x86_emit_vmovsd_store_base(cb, abi->frame_reg, NR_S, plan->jam_acc_slot * 8);
+    emit_u8(cb, 0x49); emit_u8(cb, 0x8D); emit_u8(cb, 0x47); emit_u8(cb, 0x01);
+    esc_cvtsi2sd(cb, 0, X86_RAX);
+    x86_emit_vmovsd_store_base(cb, abi->frame_reg, 0, info->for_var_reg * 8);
+    {
+        size_t at = jr_movsd_rip(cb, 0);                        // xmm0 = 1.0
+        if (jr.n_fx < (int)(sizeof(jr.fx) / sizeof(jr.fx[0]))) {
+            uint64_t one = 0x3FF0000000000000ULL;
+            jr.fx[jr.n_fx++] = (VecRipFixup){ at, one, -1 };
+            vec_stage_const(&consts, one);
+        }
+        emit_u8(cb, 0xE9);
+        emit_i32(cb, (int32_t)restore_lbl - (int32_t)(cb->len + 4));
+    }
+
+    // raw bail: kernel state never settled, leave the frame untouched
+    size_t raw_bail_lbl = cb->len;
+    {
+        size_t at = jr_movsd_rip(cb, 0);                        // xmm0 = 1.0
+        if (jr.n_fx < (int)(sizeof(jr.fx) / sizeof(jr.fx[0]))) {
+            uint64_t one = 0x3FF0000000000000ULL;
+            jr.fx[jr.n_fx++] = (VecRipFixup){ at, one, -1 };
+            vec_stage_const(&consts, one);
+        }
+        emit_u8(cb, 0xE9);
+        emit_i32(cb, (int32_t)restore_lbl - (int32_t)(cb->len + 4));
+    }
+
+    // patch the pending cross-region branches
+    jr_patch(cb, empty_at, empty_stub);
+    jr_patch(cb, tiny_at, bail_lbl);
+    for (int i = 0; i < jr.nb; i++)
+        jr_patch(cb, jr.bails[i], bail_lbl);
+    for (int i = 0; i < jr.n_early; i++)                        // pre-settlement
+        jr_patch(cb, jr.early[i], raw_bail_lbl);                // failures
+
+    vec_flush_consts(cb, &consts, jr.fx, jr.n_fx);
+
+    info->vec_dst_tbl = -1;
+    info->vec_store_grows = false;
+    // dispatcher guards: rowfetch sources and the live-in lane base
+    info->vec_src_n = 0;
+    for (int q = 0; q < plan->jam_rowfetch_n && info->vec_src_n < 6; q++) {
+        bool listed = false;
+        for (int k = 0; k < info->vec_src_n; k++)
+            if (info->vec_src_tbl[k] == plan->jam_rowfetch[q].tbl) listed = true;
+        if (!listed) info->vec_src_tbl[info->vec_src_n++] = plan->jam_rowfetch[q].tbl;
+    }
+    if (plan->nr_lane_base_live && info->vec_src_n < 6) {
+        bool listed = false;
+        for (int k = 0; k < info->vec_src_n; k++)
+            if (info->vec_src_tbl[k] == plan->nr_lane_base_slot) listed = true;
+        if (!listed) info->vec_src_tbl[info->vec_src_n++] = plan->nr_lane_base_slot;
+    }
+
+    *out_fn = (void*)(cb->buf + mark);
+    return true;
+}
+
+// records a row-chain check failure as a rel32 bail to the loop's slow exit
+static void vec_chain_jcc(CodeBuf* cb, uint8_t op, size_t* fails, int* n_fails) {
+    emit_u8(cb, 0x0F); emit_u8(cb, op);
+    if (*n_fails < 16) fails[(*n_fails)++] = cb->len;
+    emit_i32(cb, 0);
+}
+
+// loads a chain root table from its frame slot into rax with a tag check
+static void vec_emit_chain_root(CodeBuf* cb, const X86_64Abi* abi, int slot,
+                                size_t* fails, int* n_fails) {
+    x86_emit_load_r64_base(cb, X86_RAX, abi->frame_reg, slot * 8);  // raw Value
+    emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xC1);        // mov rcx, rax
+    emit_u8(cb, 0x48); emit_u8(cb, 0xC1); emit_u8(cb, 0xE9); emit_u8(cb, 0x30);
+    emit_u8(cb, 0x81); emit_u8(cb, 0xF9); emit_u32(cb, 0x7FFCU);
+    vec_chain_jcc(cb, 0x85, fails, n_fails);                        // jne: not a table
+    x86_emit_clear_high16_rax(cb);                                  // rax = Table*
+}
+
+// resolves one row-chain hop: rax = base Table*, key in `key_slot` -> rax =
+// row Table*; whole-key, bounds, part and table-tag checks bail to scalar
+static void vec_emit_chain_hop(CodeBuf* cb, const X86_64Abi* abi, int frame_reg,
+                               int key_slot, size_t* fails, int* n_fails) {
+    // whole 1-based key in [1, 2^31-1] -> r11 (index = key-1 via disp8)
+    x86_emit_vmovsd_load_base(cb, frame_reg, 0, key_slot * 8);      // xmm0 = key
+    x86_emit_cvttsd2si_gpr64(cb, X86_R11, 0);
+    esc_cvtsi2sd(cb, 1, X86_R11);                                   // xmm1 = (double)v
+    x86_emit_vucomisd_rr(cb, 1, 0);
+    vec_chain_jcc(cb, 0x85, fails, n_fails);                        // jne: not whole
+    emit_u8(cb, 0x49); emit_u8(cb, 0x83); emit_u8(cb, 0xFB); emit_u8(cb, 0x01);
+    vec_chain_jcc(cb, 0x8C, fails, n_fails);                        // jl: key < 1
+    emit_u8(cb, 0x49); emit_u8(cb, 0x81); emit_u8(cb, 0xFB);
+    emit_u32(cb, 0x7FFFFFFFU);
+    vec_chain_jcc(cb, 0x8F, fails, n_fails);                        // jg: key huge
+    emit_u8(cb, 0x49); emit_u8(cb, 0xFF); emit_u8(cb, 0xCB);  // dec r11 (0-based)
+    emit_u8(cb, 0x44); emit_u8(cb, 0x3B); emit_u8(cb, 0x58); emit_u8(cb, 0x24);
+    vec_chain_jcc(cb, 0x83, fails, n_fails);                        // jae: > count
+    emit_u8(cb, 0x48); emit_u8(cb, 0x8B); emit_u8(cb, 0x48); emit_u8(cb, 0x18);
+    emit_u8(cb, 0x48); emit_u8(cb, 0x85); emit_u8(cb, 0xC9);        // part; test
+    vec_chain_jcc(cb, 0x84, fails, n_fails);                        // jz: null part
+    emit_u8(cb, 0x4A); emit_u8(cb, 0x8B); emit_u8(cb, 0x14);       // mov rdx, [rcx
+    emit_u8(cb, 0xD9);                                             //  + r11*8]
+    emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xD1);        // mov rcx, rdx
+    emit_u8(cb, 0x48); emit_u8(cb, 0xC1); emit_u8(cb, 0xE9); emit_u8(cb, 0x30);
+    emit_u8(cb, 0x81); emit_u8(cb, 0xF9); emit_u32(cb, 0x7FFCU);
+    vec_chain_jcc(cb, 0x85, fails, n_fails);                        // jne: not table
+    emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xD0);        // mov rax, rdx
+    x86_emit_clear_high16_rax(cb);                                  // rax = Table*
+}
+
+// picks the base gpr serving one load node: frame sources first, then chains
+static int vec_src_base_gpr(const JitVecPlan* plan, int node) {
+    const JitVecNode* n = &plan->nodes[node];
+    if (n->rb_base_node >= 0 && plan->n_rb_loads > 0)
+        for (int k = 0; k < plan->n_rb_loads; k++)
+            if (n->rb_base_node == plan->rb_load_node[k])
+                return (plan->n_srcs + k) == 0 ? VG_SRC0 : VG_SRC1;
+    return (n->src_tbl == plan->src_tbls[0] && plan->n_srcs > 0) ? VG_SRC0 : VG_SRC1;
+}
+
+// syncs a chain store row's array_count to ecx when smaller
+static void vec_emit_count_sync(CodeBuf* cb, int row_slot) {
+    x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(row_slot));    // Table*
+    emit_u8(cb, 0x48); emit_u8(cb, 0x85); emit_u8(cb, 0xC0);       // test rax, rax
+    emit_u8(cb, 0x74);                                           // jz skip
+    size_t jz_at = cb->len;
+    emit_u8(cb, 0);                                               // patched below
+    emit_u8(cb, 0x8B); emit_u8(cb, 0x50); emit_u8(cb, 0x24);      // mov edx, count
+    emit_u8(cb, 0x39); emit_u8(cb, 0xCA);                         // cmp edx, ecx
+    emit_u8(cb, 0x7D); emit_u8(cb, 0x03);                        // jge +3
+    emit_u8(cb, 0x89); emit_u8(cb, 0x48); emit_u8(cb, 0x24);    // count = ecx
+    cb->buf[jz_at] = (uint8_t)(cb->len - (jz_at + 1));           // rel8
+}
+
 bool x86_64_emit_vectorized_loop(const X86_64Abi* abi, JITContext* ctx,
                                   CodeBuf* cb, JitLoopInfo* info, void** out_fn) {
     JitVecPlan plan;
@@ -2262,6 +3752,14 @@ bool x86_64_emit_vectorized_loop(const X86_64Abi* abi, JITContext* ctx,
     if (plan.shape == JIT_VECSHAPE_JAM_REDUCE)
         return emit_jam_reduce_shape(abi, ctx, cb, info, &plan, avx, out_fn);
 
+    // so is the nest-reduce variant: a carried-accumulator row walk
+    if (plan.shape == JIT_VECSHAPE_NEST_REDUCE)
+        return emit_nest_reduce_shape(abi, ctx, cb, info, &plan, avx, out_fn);
+
+    // so is the jam-build nest: row creation plus the inner store
+    if (plan.shape == JIT_VECSHAPE_JAM_BUILD)
+        return emit_jam_build_shape(abi, ctx, cb, info, &plan, avx, out_fn);
+
     int nregs = info->nregs;
     int var_reg = info->for_var_reg;
     int end_reg = info->for_end_reg;
@@ -2274,6 +3772,14 @@ bool x86_64_emit_vectorized_loop(const X86_64Abi* abi, JITContext* ctx,
     int save_r14 = nregs + 3;                                 // caller's r14
     int save_r15 = nregs + 4;                                 // caller's r15
     int frame_slots = nregs + 5;
+    // row-chain homes: one spill per resolved row Table* + the call temp
+    int rb_home[JIT_VEC_MAX_NODES];
+    for (int i = 0; i < JIT_VEC_MAX_NODES; i++) rb_home[i] = -1;
+    for (int i = 0; i < plan.n_nodes; i++)
+        if (plan.nodes[i].is_rowbase) rb_home[i] = frame_slots++;
+    int chain_freg_home = -1;                          // frame reg across the call
+    if (plan.store_rowbase >= 0 || plan.n_rb_loads > 0)
+        chain_freg_home = frame_slots++;
     int base_frame = align16(8 * frame_slots);
     int frame_size = align16(base_frame + abi->frame_extra);
 
@@ -2289,6 +3795,19 @@ bool x86_64_emit_vectorized_loop(const X86_64Abi* abi, JITContext* ctx,
     size_t exhausted_patch = (size_t)-1;                  // chunks-done exhaustion split
     size_t reduce_fail_ats[8];                             // reduce exactness bails
     int n_reduce_fails = 0;
+    size_t chain_fail_ats[16];                             // row-chain check bails
+    int n_chain_fails = 0;
+
+    // stage the [0..vf) lane-offset blob when counter induction appears
+    g_counter_blob = -1;
+    for (int i = 0; i < plan.n_nodes; i++) {
+        if (!plan.nodes[i].is_counter) continue;
+        if (consts.raw_count >= VEC_MAX_CONSTS) return false;   // pool exhausted
+        double lanes[4] = { 0.0, 1.0, 2.0, 3.0 };
+        memcpy(consts.raw[consts.raw_count], lanes, 32);
+        g_counter_blob = consts.raw_count++;
+        break;
+    }
 
     size_t mark = cb->len;                                    // rollback point
 
@@ -2299,6 +3818,134 @@ bool x86_64_emit_vectorized_loop(const X86_64Abi* abi, JITContext* ctx,
     x86_emit_store_r64_rbp(cb, X86_R13, x86_slot_disp(save_r13));
     x86_emit_store_r64_rbp(cb, X86_R14, x86_slot_disp(save_r14));
     x86_emit_store_r64_rbp(cb, X86_R15, x86_slot_disp(save_r15));
+
+    // a pure-store FILL plan that finishes natively
+    bool store_row_atomic =
+        plan.store_rowbase >= 0 && plan.shape == JIT_VECSHAPE_FILL &&
+        plan.n_rb_loads == 0 && plan.n_srcs == 0 && avx && !descending;
+    if (store_row_atomic)
+        for (int i = 0; i < plan.n_nodes; i++)
+            if (plan.nodes[i].is_load) { store_row_atomic = false; break; }
+    // the masked tail's lane-mask blobs must never fail to stage for such a plan
+    int atomic_full_blob = -1, atomic_lane_blob[3] = { -1, -1, -1 };
+    if (store_row_atomic) {
+        if (consts.raw_count + 4 > VEC_MAX_CONSTS) {
+            store_row_atomic = false;                // no headroom: fill fully
+        } else {
+            uint64_t ones = 0xFFFFFFFFFFFFFFFFULL;
+            for (int k = 0; k < 4; k++)
+                consts.raw[consts.raw_count][k] = ones;      // full mask
+            atomic_full_blob = consts.raw_count++;
+            for (int m = 0; m < 3; m++) {                    // 1..3 active lanes
+                for (int k = 0; k < 4; k++)
+                    consts.raw[consts.raw_count][k] = (k <= m) ? ones : 0ULL;
+                atomic_lane_blob[m] = consts.raw_count++;
+            }
+        }
+    }
+
+    // resolve row chains first: fetched rows feeding loads or the store
+    if (plan.store_rowbase >= 0 || plan.n_rb_loads > 0) {
+        if (plan.store_rowbase >= 0) {                   // null row = no sync
+            emit_u8(cb, 0x48); emit_u8(cb, 0xC7); emit_u8(cb, 0x85);
+            emit_i32(cb, x86_slot_disp(rb_home[plan.store_rowbase]));
+            emit_i32(cb, 0);                             // mov qword [slot], 0
+        }
+        bool need[JIT_VEC_MAX_NODES];
+        for (int i = 0; i < JIT_VEC_MAX_NODES; i++) need[i] = false;
+        for (int k = 0; k < plan.n_rb_loads; k++)           // load-row ancestors
+            for (int i = plan.rb_load_node[k]; i >= 0; ) {
+                need[i] = true;
+                i = plan.nodes[i].rb_base_node;
+            }
+        if (plan.store_rowbase >= 0)                        // store-row ancestors
+            for (int i = plan.store_rowbase; i >= 0; ) {
+                need[i] = true;
+                i = plan.nodes[i].rb_base_node;
+            }
+        for (int i = 0; i < plan.n_nodes; i++) {             // bytecode order
+            if (!plan.nodes[i].is_rowbase || !need[i]) continue;
+            if (plan.nodes[i].rb_base_node < 0)               // root: frame table
+                vec_emit_chain_root(cb, abi, plan.nodes[i].src_tbl,
+                                    chain_fail_ats, &n_chain_fails);
+            else
+                x86_emit_load_r64_rbp(cb, X86_RAX,           // prior hop
+                        x86_slot_disp(rb_home[plan.nodes[i].rb_base_node]));
+            vec_emit_chain_hop(cb, abi, abi->frame_reg, plan.nodes[i].rb_key_slot,
+                               chain_fail_ats, &n_chain_fails);
+            x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(rb_home[i]));
+        }
+        if (plan.store_rowbase >= 0) {                      // grow the store row
+            int cmp_slot = descending ? var_reg : end_reg;
+            x86_emit_vmovsd_load_base(cb, abi->frame_reg, 1, cmp_slot * 8);
+            x86_emit_cvttsd2si_gpr64(cb, X86_RCX, 1);        // rcx = bound
+            // iter0 = var - 1 (0-based store start), locally computed
+            x86_emit_movabs_rax(cb, 0x3FF0000000000000ULL);  // 1.0
+            if (avx) x86_emit_vmovq_xmm_gpr(cb, 0, X86_RAX);  // VEX: keep
+            else     x86_emit_movq_xmm_rax(cb, 0);            // upper state clean
+            x86_emit_vmovsd_load_base(cb, abi->frame_reg, 1, var_reg * 8);
+            x86_emit_vsse_arith_rr(cb, 0x5C, 1, 0);           // subsd xmm1, 1.0
+            x86_emit_cvttsd2si_gpr64(cb, X86_RDX, 1);       // rdx = iter0
+            x86_emit_load_r64_rbp(cb, X86_RAX,
+                    x86_slot_disp(rb_home[plan.store_rowbase]));
+            size_t grow_jmp[2];
+            emit_u8(cb, 0x39); emit_u8(cb, 0x48); emit_u8(cb, 0x20);
+            // cmp [rax+32], ecx (capacity); jl -> grow
+            emit_u8(cb, 0x0F); emit_u8(cb, 0x8C); grow_jmp[0] = cb->len; emit_i32(cb, 0);
+            emit_u8(cb, 0x39); emit_u8(cb, 0x50); emit_u8(cb, 0x24);
+            // cmp [rax+36], edx (count vs iter0); jg -> scan needed
+            emit_u8(cb, 0x0F); emit_u8(cb, 0x8F); grow_jmp[1] = cb->len; emit_i32(cb, 0);
+            emit_u8(cb, 0xE9);                               // jmp past the call
+            size_t grow_skip = cb->len; emit_i32(cb, 0);
+            size_t grow_at = cb->len;
+            // spill the frame reg; rdi = row, rsi = iter0, rdx = bound
+            x86_emit_store_r64_rbp(cb, X86_RDI, x86_slot_disp(chain_freg_home));
+            x86_emit_load_r64_rbp(cb, X86_RDI,
+                    x86_slot_disp(rb_home[plan.store_rowbase]));
+            emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xD6);  // mov rsi, rdx
+            emit_u8(cb, 0x48); emit_u8(cb, 0x89); emit_u8(cb, 0xCA);  // mov rdx, rcx
+            emit_u8(cb, 0xB9);                                       // mov ecx, owns
+            emit_i32(cb, store_row_atomic ? 1 : 0);
+            x86_pool_call_fn(cb, ctx, (uint64_t)(uintptr_t)&jit_vec_row_store_prepare);
+            x86_emit_load_r64_rbp(cb, X86_RDI, x86_slot_disp(chain_freg_home));
+            emit_u8(cb, 0x84); emit_u8(cb, 0xC0);            // test al, al
+            vec_chain_jcc(cb, 0x84, chain_fail_ats, &n_chain_fails); // jz: reject
+            int32_t rel;
+            rel = (int32_t)grow_at - (int32_t)(grow_jmp[0] + 4);
+            memcpy(cb->buf + grow_jmp[0], &rel, 4);
+            rel = (int32_t)grow_at - (int32_t)(grow_jmp[1] + 4);
+            memcpy(cb->buf + grow_jmp[1], &rel, 4);
+            rel = (int32_t)cb->len - (int32_t)(grow_skip + 4);
+            memcpy(cb->buf + grow_skip, &rel, 4);
+        }
+        // chain load rows: part into their base gprs, bounds-checked
+        if (plan.n_rb_loads > 0) {
+            int cmp_slot = descending ? var_reg : end_reg;
+            for (int k = 0; k < plan.n_rb_loads; k++) {
+                int node = plan.rb_load_node[k];
+                x86_emit_vmovsd_load_base(cb, abi->frame_reg, 1, cmp_slot * 8);
+                x86_emit_cvttsd2si_gpr64(cb, X86_RCX, 1);    // rcx = bound
+                x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(rb_home[node]));
+                emit_u8(cb, 0x3B); emit_u8(cb, 0x48); emit_u8(cb, 0x24);
+                // cmp ecx, [rax+36]: bound vs count
+                vec_chain_jcc(cb, 0x87, chain_fail_ats, &n_chain_fails); // ja
+                emit_u8(cb, 0x48); emit_u8(cb, 0x8B); emit_u8(cb, 0x48);
+                emit_u8(cb, 0x18);                            // rcx = array_part
+                emit_u8(cb, 0x48); emit_u8(cb, 0x85); emit_u8(cb, 0xC9);
+                vec_chain_jcc(cb, 0x84, chain_fail_ats, &n_chain_fails);
+                int gpr = (plan.n_srcs + k) == 0 ? VG_SRC0 : VG_SRC1;
+                emit_u8(cb, gpr >= 8 ? 0x49 : 0x48);         // mov gpr, rcx
+                emit_u8(cb, 0x89); emit_u8(cb, 0xC0 | (1 << 3) | (gpr & 7));
+            }
+        }
+        // store row's array_part into the destination base
+        if (plan.store_rowbase >= 0) {
+            x86_emit_load_r64_rbp(cb, X86_RAX,
+                    x86_slot_disp(rb_home[plan.store_rowbase]));
+            x86_emit_load_r64_base(cb, VG_DST, X86_RAX,
+                                    (int32_t)offsetof(Table, array_part));
+        }
+    }
 
     // resolve the array_part pointers from the incoming frame
     size_t cap_bail_at = (size_t)-1;
@@ -2315,10 +3962,9 @@ bool x86_64_emit_vectorized_loop(const X86_64Abi* abi, JITContext* ctx,
         x86_emit_load_r64_base(cb, gpr, X86_RAX, (int32_t)offsetof(Table, array_part));
     }
 
-    // reduce accumulates in a zeroed vector and folds the horizontal sum into
-    // the live-in scalar at exit, so no lane ever holds a partial sum alone
+    // reduce accumulates in a zeroed vector and folds the horizontal sum into the live-in scalar at exit
     if (plan.shape == JIT_VECSHAPE_REDUCE) {
-        x86_emit_movsd_load_base(cb, abi->frame_reg, VX_ACC_SCALAR, plan.acc_slot * 8);
+        x86_emit_vmovsd_load_base(cb, abi->frame_reg, VX_ACC_SCALAR, plan.acc_slot * 8);
         if (avx) {
             // vpxor acc, acc, acc zero-loads all 4 lanes
             emit_u8(cb, 0xC4);
@@ -2336,30 +3982,31 @@ bool x86_64_emit_vectorized_loop(const X86_64Abi* abi, JITContext* ctx,
         }
     }
     if (plan.shape == JIT_VECSHAPE_COUNT)
-        x86_emit_movsd_load_base(cb, abi->frame_reg, VX_ACC, plan.acc_slot * 8);
+        x86_emit_vmovsd_load_base(cb, abi->frame_reg, VX_ACC, plan.acc_slot * 8);
 
     // trip count and element index; gate against the profitability minimum
-    x86_emit_movsd_load_base(cb, abi->frame_reg, 0, end_reg * 8);   // xmm0 = end
-    x86_emit_movsd_load_base(cb, abi->frame_reg, 1, var_reg * 8);   // xmm1 = start
-    if (!descending) x86_emit_sse_arith_rr(cb, 0x5C, 0, 1);   // subsd: end - start
-    else             x86_emit_sse_arith_rr(cb, 0x5C, 1, 0);   // subsd: start - end
+    x86_emit_vmovsd_load_base(cb, abi->frame_reg, 0, end_reg * 8);   // xmm0 = end
+    x86_emit_vmovsd_load_base(cb, abi->frame_reg, 1, var_reg * 8);   // xmm1 = start
+    if (!descending) x86_emit_vsse_arith_rr(cb, 0x5C, 0, 1);   // subsd: end - start
+    else             x86_emit_vsse_arith_rr(cb, 0x5C, 1, 0);   // subsd: start - end
     x86_emit_movabs_rax(cb, 0x3FF0000000000000ULL);           // bits of 1.0
-    x86_emit_movq_xmm_rax(cb, 2);                              // xmm2 = 1.0
-    x86_emit_sse_arith_rr(cb, 0x58, 0, 2);                    // + 1.0
-    x86_emit_cvttsd2si_gpr64(cb, VG_ACC, 0);                  // r14 = (int64)n
+    x86_emit_vmovq_xmm_gpr(cb, 2, X86_RAX);                              // xmm2 = 1.0
+    x86_emit_vsse_arith_rr(cb, 0x58, 0, 2);                    // + 1.0
+    x86_emit_vcvttsd2si_gpr64(cb, VG_ACC, 0);                  // r14 = (int64)n
     // iter = start - 1: computed before any bail
-    x86_emit_movsd_load_base(cb, abi->frame_reg, 1, var_reg * 8);
-    x86_emit_sse_arith_rr(cb, 0x5C, 1, 2);                   // subsd xmm1, 1.0
-    x86_emit_cvttsd2si_gpr64(cb, VG_ITER, 1);                // r15 = iter
+    x86_emit_vmovsd_load_base(cb, abi->frame_reg, 1, var_reg * 8);
+    x86_emit_vsse_arith_rr(cb, 0x5C, 1, 2);                   // subsd xmm1, 1.0
+    x86_emit_vcvttsd2si_gpr64(cb, VG_ITER, 1);                // r15 = iter
     // a resumed loop (var > 1) must start at its first element
     {
         // rax = iter (mov rax, r15)
         emit_u8(cb, 0x4C); emit_u8(cb, 0x89); emit_u8(cb, 0xF8);   // mov rax, r15
-        if (plan.dst_tbl >= 0) {                                   // rbx += rax*8
+        if (plan.dst_tbl >= 0 || plan.store_rowbase >= 0) {        // rbx += rax*8
             emit_u8(cb, 0x48); emit_u8(cb, 0x8D); emit_u8(cb, 0x1C);
             emit_u8(cb, 0xC3);                                     // lea rbx, [rbx+rax*8]
         }
-        for (int k = 0; k < plan.n_srcs; k++) {                    // srcs += rax*8
+        int n_bases = plan.n_srcs + plan.n_rb_loads;               // frame + chains
+        for (int k = 0; k < n_bases; k++) {                        // srcs += rax*8
             int gpr = k == 0 ? VG_SRC0 : VG_SRC1;
             // lea gpr, [gpr + rax*8]: dest and base both extend (R+B bits),
             // so the resume offset lands in the iterating base itself
@@ -2378,25 +4025,25 @@ bool x86_64_emit_vectorized_loop(const X86_64Abi* abi, JITContext* ctx,
         x86_emit_clear_high16_rax(cb);
         x86_emit_load_r64_base(cb, X86_RAX, X86_RAX, cap_field);  // rax = capacity
         emit_u8(cb, 0x48); emit_u8(cb, 0x63); emit_u8(cb, 0xC0);  // movsxd rax, eax
-        x86_emit_movsd_load_base(cb, abi->frame_reg, 1, cmp_slot * 8);
+        x86_emit_vmovsd_load_base(cb, abi->frame_reg, 1, cmp_slot * 8);
         x86_emit_cvttsd2si_gpr64(cb, X86_RCX, 1);                  // rcx = bound
         emit_u8(cb, 0x48); emit_u8(cb, 0x39); emit_u8(cb, 0xC8);  // cmp rax, rcx
         emit_u8(cb, 0x0F); emit_u8(cb, 0x8C);                     // jl capacity bail
         cap_bail_at = cb->len;
         emit_i32(cb, 0);
     }
+    // hoisted nodes: emitted before the trip gate so masked tails
+    for (int i = 0; i < plan.n_nodes; i++) {
+        if (plan.nodes[i].is_load || plan.nodes[i].is_counter) continue;
+        if (plan.nodes[i].is_livein || plan.nodes[i].constant)
+            emit_vec_node(cb, w, &plan, i, NULL, 0, &consts, fixups, &n_fx);
+    }
+
     x86_emit_mov_r64_imm32(cb, X86_RAX, (uint64_t)plan.n_min);
     emit_u8(cb, 0x49); emit_u8(cb, 0x39); emit_u8(cb, 0xC6);  // cmp r14, rax
     emit_u8(cb, 0x0F); emit_u8(cb, 0x8C);                     // jl short_trips
     size_t gate_patch = cb->len;
     emit_i32(cb, 0);
-
-    // hoisted nodes
-    for (int i = 0; i < plan.n_nodes; i++) {
-        if (plan.nodes[i].is_load) continue;
-        if (plan.nodes[i].is_livein || plan.nodes[i].constant)
-            emit_vec_node(cb, w, &plan, i, NULL, &consts, fixups, &n_fx);
-    }
 
     // load lanes for the source tables
     int load_nodes[JIT_VEC_MAX_NODES];
@@ -2408,6 +4055,7 @@ bool x86_64_emit_vectorized_loop(const X86_64Abi* abi, JITContext* ctx,
     int red_home[5] = { -1, -1, -1, -1, -1 };
     bool red_batched = avx && plan.shape == JIT_VECSHAPE_REDUCE &&
                        !descending && n_loads == 1 &&
+                       plan.n_rb_loads == 0 &&
                        plan.red_term_node >= 0 &&
                        plan.nodes[plan.red_term_node].is_load;
     if (red_batched) {
@@ -2461,7 +4109,7 @@ bool x86_64_emit_vectorized_loop(const X86_64Abi* abi, JITContext* ctx,
         for (int c = 0; regs_fit && c < n_cand; c++) {       // skip g0's own homes
             bool used = false;
             for (int i = 0; i < plan.n_nodes; i++) {
-                if (plan.nodes[i].is_livein || plan.nodes[i].constant) continue;
+                // hoisted live-in/constant nodes keep their home register across the whole chunk loop
                 if (kNodeXmm[i] == cand[c]) { used = true; break; }
             }
             if (!used) pool[n_pool++] = cand[c];
@@ -2497,6 +4145,29 @@ bool x86_64_emit_vectorized_loop(const X86_64Abi* abi, JITContext* ctx,
                         &consts, fixups, &n_fx);              // 2^51-1 partial bound
     }
 
+    // strength-reduced induction lanes: the base lanes are built once here
+    bool has_counter = false;
+    for (int i = 0; i < plan.n_nodes; i++)
+        if (plan.nodes[i].is_counter) { has_counter = true; break; }
+    bool counter_sr = (w == JIT_VEC_AVX2) && !descending && has_counter;
+    int sr_advance_blob = -1;
+    int sr_off_blob[3] = { -1, -1, -1 };
+    if (counter_sr) {
+        for (int g = 1; g < unroll && g <= 3; g++) {
+            sr_off_blob[g - 1] = stage_dbl_splat_blob(&consts, (double)(g * vf));
+            if (sr_off_blob[g - 1] < 0) { counter_sr = false; break; }
+        }
+        if (counter_sr) {
+            sr_advance_blob = stage_dbl_splat_blob(&consts, (double)(unroll * vf));
+            if (sr_advance_blob < 0) counter_sr = false;
+        }
+    }
+    if (counter_sr)
+        for (int i = 0; i < plan.n_nodes; i++) {
+            if (!plan.nodes[i].is_counter) continue;
+            emit_vec_node(cb, w, &plan, i, NULL, 0, &consts, fixups, &n_fx);
+        }
+
     // vector chunk loop: while (r14 >= unroll * vf)
     size_t loop_top = cb->len;
     emit_u8(cb, 0x41); emit_u8(cb, 0x83); emit_u8(cb, 0xFE);
@@ -2510,8 +4181,7 @@ bool x86_64_emit_vectorized_loop(const X86_64Abi* abi, JITContext* ctx,
         const int* regmap = (g == 0) ? NULL : alt_map[g - 1];
         for (int i = 0; i < n_loads; i++) {
             int node = load_nodes[i];
-            int base = (plan.nodes[node].src_tbl == plan.src_tbls[0] && plan.n_srcs > 0)
-                     ? VG_SRC0 : VG_SRC1;
+            int base = vec_src_base_gpr(&plan, node);
             int xd = vec_node_reg(node, regmap);
             vec_load(cb, w, xd, base, g * vf * 8);
             if (descending) {
@@ -2562,9 +4232,20 @@ bool x86_64_emit_vectorized_loop(const X86_64Abi* abi, JITContext* ctx,
     for (int g = 0; g < unroll; g++) {
         const int* regmap = (g == 0) ? NULL : alt_map[g - 1];
         for (int i = 0; i < plan.n_nodes; i++) {
+            if (!plan.nodes[i].is_counter) continue;             // induction first
+            if (counter_sr) {
+                if (g == 0) continue;       // the home register already holds the base
+                vec_load_rip_raw(cb, w, VX_SCRATCH, sr_off_blob[g - 1], fixups, &n_fx);
+                vex_pd_rrr(cb, 0x58, vec_node_reg(i, regmap), kNodeXmm[i],
+                           VX_SCRATCH, 0x01);   // alt = base + [g*vf] lanes
+                continue;
+            }
+            emit_vec_node(cb, w, &plan, i, regmap, g * vf, &consts, fixups, &n_fx);
+        }
+        for (int i = 0; i < plan.n_nodes; i++) {
             if (plan.nodes[i].is_load || plan.nodes[i].is_livein ||
-                plan.nodes[i].constant) continue;
-            emit_vec_node(cb, w, &plan, i, regmap, &consts, fixups, &n_fx);
+                plan.nodes[i].constant || plan.nodes[i].is_counter) continue;
+            emit_vec_node(cb, w, &plan, i, regmap, g * vf, &consts, fixups, &n_fx);
         }
     }
 
@@ -2579,7 +4260,7 @@ bool x86_64_emit_vectorized_loop(const X86_64Abi* abi, JITContext* ctx,
                 memcpy(&bits, &fv, 8);
                 vec_splat_const(cb, w, v, bits, &consts, fixups, &n_fx);
             } else {
-                x86_emit_movsd_load_base(cb, abi->frame_reg, v, plan.fill_slot * 8);
+                x86_emit_vmovsd_load_base(cb, abi->frame_reg, v, plan.fill_slot * 8);
             }
             if (descending) reverse_lanes(cb, w, v);
             for (int g = 0; g < unroll; g++)
@@ -2601,7 +4282,7 @@ bool x86_64_emit_vectorized_loop(const X86_64Abi* abi, JITContext* ctx,
                 memcpy(&bits, &fv, 8);
                 vec_splat_const(cb, w, VX_SCRATCH, bits, &consts, fixups, &n_fx);
             } else {
-                x86_emit_movsd_load_base(cb, abi->frame_reg, VX_SCRATCH,
+                x86_emit_vmovsd_load_base(cb, abi->frame_reg, VX_SCRATCH,
                                          plan.fill_slot * 8);
             }
             if (descending) reverse_lanes(cb, w, VX_SCRATCH);
@@ -2621,7 +4302,7 @@ bool x86_64_emit_vectorized_loop(const X86_64Abi* abi, JITContext* ctx,
                     memcpy(&bits, &fv, 8);
                     vec_splat_const(cb, w, v, bits, &consts, fixups, &n_fx);
                 } else {
-                    x86_emit_movsd_load_base(cb, abi->frame_reg, v,
+                    x86_emit_vmovsd_load_base(cb, abi->frame_reg, v,
                                              plan.fill_slot * 8);
                 }
                 if (descending) reverse_lanes(cb, w, v);
@@ -2666,10 +4347,14 @@ bool x86_64_emit_vectorized_loop(const X86_64Abi* abi, JITContext* ctx,
         }
         // fold edx into the double accumulator: tmp = (double)edx; acc += tmp
         emit_u8(cb, 0x89); emit_u8(cb, 0xD0);                  // mov eax, edx
-        emit_u8(cb, 0xF2);
-        x86_rex_r(cb, VX_TMP);                                 // extends the xmm dest
-        emit_u8(cb, 0x0F); emit_u8(cb, 0x2A);                  // cvtsi2sd tmp, eax
-        emit_u8(cb, 0xC0 | ((VX_TMP & 7) << 3) | (X86_RAX & 7));  // reg=dst, rm=eax
+        if (avx) {
+            esc_cvtsi2sd(cb, VX_TMP, X86_RAX);                // VEX cvtsi2sd
+        } else {
+            emit_u8(cb, 0xF2);
+            x86_rex_r(cb, VX_TMP);                             // extends the xmm dest
+            emit_u8(cb, 0x0F); emit_u8(cb, 0x2A);              // cvtsi2sd tmp, eax
+            emit_u8(cb, 0xC0 | ((VX_TMP & 7) << 3) | (X86_RAX & 7));  // reg=dst, rm=eax
+        }
         vec_op_sd(cb, w, 0x58, VX_ACC, VX_TMP);                // addsd acc, hits
     } else if (plan.shape == JIT_VECSHAPE_REDUCE) {
         if (red_batched) {
@@ -2796,13 +4481,18 @@ bool x86_64_emit_vectorized_loop(const X86_64Abi* abi, JITContext* ctx,
         if (plan.hit_kind == JIT_VECHIT_COUNTER) {
             // res = (double)(idx + 1): the 1-based counter value at the hit
             emit_u8(cb, 0x49); emit_u8(cb, 0xFF); emit_u8(cb, 0xC7);  // inc r15
-            emit_u8(cb, 0xF2); emit_u8(cb, 0x49);
-            emit_u8(cb, 0x0F); emit_u8(cb, 0x2A);
-            emit_u8(cb, 0xC0 | (VX_ACC << 3) | 7);              // cvtsi2sd acc, r15
+            if (avx) {
+                esc_cvtsi2sd(cb, VX_ACC, X86_R15);              // VEX cvtsi2sd
+            } else {
+                emit_u8(cb, 0xF2); emit_u8(cb, 0x49);
+                emit_u8(cb, 0x0F); emit_u8(cb, 0x2A);
+                emit_u8(cb, 0xC0 | (VX_ACC << 3) | 7);          // cvtsi2sd acc, r15
+            }
         } else if (plan.hit_kind == JIT_VECHIT_CONST) {
             uint64_t bits; double v = plan.hit_const; memcpy(&bits, &v, 8);
             x86_emit_movabs_rax(cb, bits);
-            x86_emit_movq_xmm_rax(cb, VX_ACC);
+            if (avx) x86_emit_vmovq_xmm_gpr(cb, VX_ACC, X86_RAX); // VEX: clean
+            else     x86_emit_movq_xmm_rax(cb, VX_ACC);
         } else {
             // res = src[idx]: the element that triggered the hit
             int base = (plan.hit_tbl == plan.src_tbls[0] && plan.n_srcs > 0)
@@ -2839,32 +4529,228 @@ bool x86_64_emit_vectorized_loop(const X86_64Abi* abi, JITContext* ctx,
     emit_u8(cb, (uint8_t)(unroll * vf));                       // add r15, unroll*vf
     emit_u8(cb, 0x41); emit_u8(cb, 0x83); emit_u8(cb, 0xEE);
     emit_u8(cb, (uint8_t)(unroll * vf));                       // sub r14, unroll*vf
-    if (plan.dst_tbl >= 0) {                                   // dst base += unroll*vf*8
+    if (plan.dst_tbl >= 0 || plan.store_rowbase >= 0) {         // dst base += u*vf*8
         emit_u8(cb, 0x48); emit_u8(cb, 0x81); emit_u8(cb, 0xC3);
         emit_i32(cb, unroll * vf * 8);
     }
-    for (int k = 0; k < plan.n_srcs; k++) {                    // src bases += unroll*vf*8
+    for (int k = 0; k < plan.n_srcs + plan.n_rb_loads; k++) {    // src bases
         int gpr = k == 0 ? VG_SRC0 : VG_SRC1;
         emit_u8(cb, gpr >= 8 ? 0x49 : 0x48);
         emit_u8(cb, 0x81); emit_u8(cb, 0xC0 | (gpr & 7));
         emit_i32(cb, unroll * vf * 8);
     }
+    if (counter_sr) {                                          // induction lanes
+        for (int i = 0; i < plan.n_nodes; i++) {
+            if (!plan.nodes[i].is_counter) continue;
+            vec_load_rip_raw(cb, w, VX_SCRATCH, sr_advance_blob, fixups, &n_fx);
+            vex_pd_rrr(cb, 0x58, kNodeXmm[i], kNodeXmm[i],
+                       VX_SCRATCH, 0x01);   // base += [unroll*vf] lanes
+        }
+    }
     emit_u8(cb, 0xE9);                                         // jmp loop_top
     int32_t back_rel = (int32_t)loop_top - (int32_t)(cb->len + 4);
     emit_i32(cb, back_rel);
 
-    // chunks-done: fewer than vf elements remain, or a guard tripped
+    // chunks-done: fewer than unroll*vf elements remain, or a guard tripped
     size_t slow_exit = cb->len;
-    emit_u8(cb, 0x45); emit_u8(cb, 0x85); emit_u8(cb, 0xF6);   // test r14d, r14d
-    emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                     // jnz real_bail
-    exhausted_patch = cb->len;
-    emit_i32(cb, 0);
+    bool tail_native = avx && !descending &&
+                       (plan.shape == JIT_VECSHAPE_MAP ||
+                        plan.shape == JIT_VECSHAPE_ZIP ||
+                        plan.shape == JIT_VECSHAPE_FILL ||
+                        plan.shape == JIT_VECSHAPE_REDUCE);
+    size_t tail_tag_at = (size_t)-1;                 // tagged tail lane -> resume
+    size_t tail_red_fails[8];                        // tail exactness -> resume
+    int n_tail_red_fails = 0;
+    size_t tail_exhausted_patch = (size_t)-1;
+    if (tail_native) {
+        // stage the lane masks: full plus 1..vf-1 active lanes
+        int full_blob = atomic_full_blob;
+        int blob[3] = { atomic_lane_blob[0], atomic_lane_blob[1],
+                        atomic_lane_blob[2] };
+        if (full_blob < 0 && consts.raw_count + 4 <= VEC_MAX_CONSTS) {
+            uint64_t ones = 0xFFFFFFFFFFFFFFFFULL;
+            for (int k = 0; k < 4; k++) consts.raw[consts.raw_count][k] = ones;
+            full_blob = consts.raw_count++;
+            for (int m = 0; m < 3 && vf > m + 1; m++) {
+                for (int k = 0; k < 4; k++)
+                    consts.raw[consts.raw_count][k] = (k <= m) ? ones : 0ULL;
+                blob[m] = consts.raw_count++;
+            }
+        }
+        if (full_blob >= 0 && (vf < 2 || (blob[0] >= 0 && blob[1] >= 0 && blob[2] >= 0))) {
+            // ymm8 holds the tail lane mask
+            size_t tail_top = cb->len;
+            emit_u8(cb, 0x45); emit_u8(cb, 0x85); emit_u8(cb, 0xF6); // test r14d
+            emit_u8(cb, 0x0F); emit_u8(cb, 0x84);                   // jz exhausted
+            tail_exhausted_patch = cb->len;
+            emit_i32(cb, 0);
+            emit_u8(cb, 0x41); emit_u8(cb, 0x83); emit_u8(cb, 0xFE);
+            emit_u8(cb, (uint8_t)vf);                                // cmp r14d, vf
+            emit_u8(cb, 0x0F); emit_u8(cb, 0x8D);                    // jge full
+            size_t m_full = cb->len; emit_i32(cb, 0);
+            emit_u8(cb, 0x41); emit_u8(cb, 0x83); emit_u8(cb, 0xFE);
+            emit_u8(cb, 0x01);                                       // cmp r14d, 1
+            emit_u8(cb, 0x0F); emit_u8(cb, 0x84);                    // je one
+            size_t m1 = cb->len; emit_i32(cb, 0);
+            emit_u8(cb, 0x41); emit_u8(cb, 0x83); emit_u8(cb, 0xFE);
+            emit_u8(cb, 0x02);                                       // cmp r14d, 2
+            emit_u8(cb, 0x0F); emit_u8(cb, 0x84);                    // je two
+            size_t m2 = cb->len; emit_i32(cb, 0);
+            vec_load_rip_raw(cb, w, 8, blob[2], fixups, &n_fx);     // 3 lanes
+            emit_u8(cb, 0xE9);                                       // jmp done
+            size_t j3 = cb->len; emit_i32(cb, 0);
+            size_t m1_at = cb->len;
+            vec_load_rip_raw(cb, w, 8, blob[0], fixups, &n_fx);      // 1 lane
+            emit_u8(cb, 0xE9);
+            size_t j1 = cb->len; emit_i32(cb, 0);
+            size_t m2_at = cb->len;
+            vec_load_rip_raw(cb, w, 8, blob[1], fixups, &n_fx);     // 2 lanes
+            emit_u8(cb, 0xE9);
+            size_t j2 = cb->len; emit_i32(cb, 0);
+            size_t full_at = cb->len;
+            vec_load_rip_raw(cb, w, 8, full_blob, fixups, &n_fx);
+            size_t mdone = cb->len;                                  // done:
+            {
+                int32_t r;
+                r = (int32_t)mdone - (int32_t)(j3 + 4); memcpy(cb->buf + j3, &r, 4);
+                r = (int32_t)mdone - (int32_t)(j1 + 4); memcpy(cb->buf + j1, &r, 4);
+                r = (int32_t)mdone - (int32_t)(j2 + 4); memcpy(cb->buf + j2, &r, 4);
+                r = (int32_t)full_at - (int32_t)(m_full + 4);
+                memcpy(cb->buf + m_full, &r, 4);
+                r = (int32_t)m1_at - (int32_t)(m1 + 4);
+                memcpy(cb->buf + m1, &r, 4);
+                r = (int32_t)m2_at - (int32_t)(m2 + 4);
+                memcpy(cb->buf + m2, &r, 4);
+            }
+            // masked chunk: load lanes with the mask in place
+            for (int i = 0; i < n_loads; i++) {
+                int node = load_nodes[i];
+                int base = vec_src_base_gpr(&plan, node);
+                int xd = vec_node_reg(node, NULL);
+                // vmaskmovpd xd, ymm8, [base]
+                emit_u8(cb, 0xC4);
+                emit_u8(cb, (uint8_t)((((xd >> 3) ^ 1) << 7) | (1 << 6) |
+                                     (((base >> 3) ^ 1) << 5) | 0x02));
+                emit_u8(cb, (uint8_t)((~8 & 0xF) << 3) | (1 << 2) | 0x01);
+                emit_u8(cb, 0x2D);
+                emit_u8(cb, 0x00 | ((xd & 7) << 3) | (base & 7));
+            }
+            emit_vec_tag_check(cb, w, load_nodes, n_loads, &tail_tag_at);
+            for (int i = 0; i < plan.n_nodes; i++) {                 // graph
+                if (!plan.nodes[i].is_counter) continue;
+                emit_vec_node(cb, w, &plan, i, NULL, 0, &consts, fixups, &n_fx);
+            }
+            for (int i = 0; i < plan.n_nodes; i++) {
+                if (plan.nodes[i].is_load || plan.nodes[i].is_livein ||
+                    plan.nodes[i].constant || plan.nodes[i].is_counter) continue;
+                emit_vec_node(cb, w, &plan, i, NULL, 0, &consts, fixups, &n_fx);
+            }
+            // effect: masked store, or the checked reduce commit
+            if (plan.shape == JIT_VECSHAPE_REDUCE) {
+                int term = vec_node_reg(plan.red_term_node, NULL);
+                uint64_t max_int = 0x433FFFFFFFFFFFFFULL;
+                vec_splat_const(cb, w, VX_TMP, 0x7FFFFFFFFFFFFFFFULL,
+                                &consts, fixups, &n_fx);
+                vec_mov(cb, w, VX_SCRATCH, term);
+                vec_op(cb, w, 0x54, VX_SCRATCH, VX_TMP);            // |term|
+                vec_splat_const(cb, w, VX_TMP, max_int, &consts, fixups, &n_fx);
+                vec_cmp(cb, w, VX_TMP, VX_SCRATCH, VX_TMP, 1);      // lt: good
+                vec_movmsk(cb, w, VX_TMP);
+                emit_u8(cb, 0x3D); emit_u32(cb, (uint32_t)((1 << vf) - 1));
+                emit_u8(cb, 0x0F); emit_u8(cb, 0x85);               // jnz resume
+                tail_red_fails[n_tail_red_fails++] = cb->len;
+                emit_i32(cb, 0);
+                vec_splat_const(cb, w, VX_TMP, 0x4330000000000000ULL,
+                                &consts, fixups, &n_fx);
+                vec_mov(cb, w, VX_SCRATCH, term);
+                vec_op(cb, w, 0x58, VX_SCRATCH, VX_TMP);            // t + 2^52
+                vec_splat_const(cb, w, VX_TMP, 0xC330000000000000ULL,
+                                &consts, fixups, &n_fx);
+                vec_op(cb, w, 0x58, VX_SCRATCH, VX_TMP);            // - 2^52
+                vec_cmp(cb, w, VX_TMP, VX_SCRATCH, term, 0);        // eq: rounded
+                vec_movmsk(cb, w, VX_TMP);
+                emit_u8(cb, 0x3D); emit_u32(cb, (uint32_t)((1 << vf) - 1));
+                emit_u8(cb, 0x0F); emit_u8(cb, 0x85);               // jnz resume
+                tail_red_fails[n_tail_red_fails++] = cb->len;
+                emit_i32(cb, 0);
+                vec_splat_const(cb, w, VX_TMP, 0x7FFFFFFFFFFFFFFFULL,
+                                &consts, fixups, &n_fx);
+                vec_mov(cb, w, VX_SCRATCH, term);
+                vec_op(cb, w, 0x58, VX_SCRATCH, VX_ACC);            // t + acc
+                vec_op(cb, w, 0x54, VX_SCRATCH, VX_TMP);            // |t + acc|
+                vec_splat_const(cb, w, VX_TMP, 0x431FFFFFFFFFFFFFULL,
+                                &consts, fixups, &n_fx);
+                vec_cmp(cb, w, VX_TMP, VX_SCRATCH, VX_TMP, 1);      // lt: good
+                vec_movmsk(cb, w, VX_TMP);
+                emit_u8(cb, 0x3D); emit_u32(cb, (uint32_t)((1 << vf) - 1));
+                emit_u8(cb, 0x0F); emit_u8(cb, 0x85);               // jnz resume
+                tail_red_fails[n_tail_red_fails++] = cb->len;
+                emit_i32(cb, 0);
+                vec_op(cb, w, 0x58, VX_ACC, term);                  // acc += t
+            } else {
+                int v = VX_SCRATCH;
+                if (plan.store_value_node < 0) {
+                    if (plan.fill_const) {
+                        uint64_t bits; double fv = plan.fill_const_value;
+                        memcpy(&bits, &fv, 8);
+                        vec_splat_const(cb, w, v, bits, &consts, fixups, &n_fx);
+                    } else {
+                        x86_emit_vmovsd_load_base(cb, abi->frame_reg, v,
+                                                  plan.fill_slot * 8);
+                    }
+                } else {
+                    v = vec_node_reg(plan.store_value_node, NULL);
+                }
+                // vmaskmovpd [rbx], ymm8, v — masked store
+                emit_u8(cb, 0xC4);
+                emit_u8(cb, (uint8_t)((((v >> 3) ^ 1) << 7) | (1 << 6) |
+                                     (((VG_DST >> 3) ^ 1) << 5) | 0x02));
+                emit_u8(cb, (uint8_t)(((~8 & 0xF) << 3) | (1 << 2) | 0x01));
+                emit_u8(cb, 0x2F);
+                emit_u8(cb, 0x00 | ((v & 7) << 3) | (VG_DST & 7));
+            }
+            // advance by min(r14d, vf) and loop
+            emit_u8(cb, 0x44); emit_u8(cb, 0x89); emit_u8(cb, 0xF1); // mov ecx, r14d
+            emit_u8(cb, 0x83); emit_u8(cb, 0xF9); emit_u8(cb, (uint8_t)vf);
+            emit_u8(cb, 0x7E); emit_u8(cb, 0x05);                    // jle +5
+            emit_u8(cb, 0xB9); emit_u32(cb, (uint32_t)vf);          // mov ecx, vf
+            emit_u8(cb, 0x49); emit_u8(cb, 0x01); emit_u8(cb, 0xCF); // r15 += rcx
+            emit_u8(cb, 0x49); emit_u8(cb, 0x29); emit_u8(cb, 0xCE); // r14 -= rcx
+            if (plan.dst_tbl >= 0 || plan.store_rowbase >= 0) {
+                emit_u8(cb, 0x48); emit_u8(cb, 0x8D); emit_u8(cb, 0x1C);
+                emit_u8(cb, 0xCB);                                   // lea rbx,[rbx+rcx*8]
+            }
+            for (int k = 0; k < plan.n_srcs + plan.n_rb_loads; k++) {
+                int gpr = k == 0 ? VG_SRC0 : VG_SRC1;
+                emit_u8(cb, gpr >= 8 ? 0x4D : 0x48);   // lea gpr,[gpr+rcx*8]
+                emit_u8(cb, 0x8D);
+                emit_u8(cb, 0x04 | ((gpr & 7) << 3));
+                emit_u8(cb, 0xC0 | (1 << 3) | (gpr & 7));
+            }
+            emit_u8(cb, 0xE9);                                       // jmp tail_top
+            {
+                int32_t r = (int32_t)tail_top - (int32_t)(cb->len + 4);
+                emit_i32(cb, r);
+            }
+        } else {
+            tail_native = false;
+        }
+    }
+    if (!tail_native) {
+        emit_u8(cb, 0x45); emit_u8(cb, 0x85); emit_u8(cb, 0xF6);   // test r14d, r14d
+        emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                     // jnz real_bail
+        exhausted_patch = cb->len;
+        emit_i32(cb, 0);
+    }
+    size_t exhausted_pos = cb->len;
     // exhausted: var = iter + 1 = end + 1, the value a finished loop leaves
+    if (plan.store_rowbase >= 0) {                             // row count sync
+        emit_u8(cb, 0x4C); emit_u8(cb, 0x89); emit_u8(cb, 0xF9);  // mov ecx, r15
+        vec_emit_count_sync(cb, rb_home[plan.store_rowbase]);
+    }
     emit_u8(cb, 0x49); emit_u8(cb, 0x8D); emit_u8(cb, 0x07);   // lea rax, [r15]
     emit_u8(cb, 0x48); emit_u8(cb, 0xFF); emit_u8(cb, 0xC0);   // inc rax
-    emit_u8(cb, 0xF2); emit_u8(cb, 0x48);
-    emit_u8(cb, 0x0F); emit_u8(cb, 0x2A);
-    emit_u8(cb, 0xC0);                                          // cvtsi2sd xmm0, rax
+    esc_cvtsi2sd(cb, 0, X86_RAX);                               // vcvtsi2sd (no sse stall)
     vec_store_reg(cb, abi, 0, var_reg);                        // regs[var] = final counter
     if (plan.shape == JIT_VECSHAPE_REDUCE) {
         vec_fold_reduce(cb, w, avx);                            // scalar += lanes
@@ -2879,16 +4765,18 @@ bool x86_64_emit_vectorized_loop(const X86_64Abi* abi, JITContext* ctx,
     x86_emit_load_r64_rbp(cb, X86_R14, x86_slot_disp(save_r14));
     x86_emit_load_r64_rbp(cb, X86_R15, x86_slot_disp(save_r15));
     if (avx) vex_zero_upper(cb);
-    emit_u8(cb, 0x66); emit_u8(cb, 0x0F); emit_u8(cb, 0x57);
-    emit_u8(cb, 0xC0);                                          // xorpd xmm0, xmm0
+    emit_u8(cb, 0xC5); emit_u8(cb, 0xF9); emit_u8(cb, 0x57);
+    emit_u8(cb, 0xC0);  // vxorpd (VEX)
     emit_leave_ret(cb, abi, base_frame);
     size_t real_bail = cb->len;
     // var = iter + 1: the counter value the scalar loop should resume at
+    if (plan.store_rowbase >= 0) {                             // row count sync
+        emit_u8(cb, 0x4C); emit_u8(cb, 0x89); emit_u8(cb, 0xF9);  // mov ecx, r15
+        vec_emit_count_sync(cb, rb_home[plan.store_rowbase]);
+    }
     emit_u8(cb, 0x49); emit_u8(cb, 0x8D); emit_u8(cb, 0x07);   // lea rax, [r15]
     emit_u8(cb, 0x48); emit_u8(cb, 0xFF); emit_u8(cb, 0xC0);   // inc rax
-    emit_u8(cb, 0xF2); emit_u8(cb, 0x48);
-    emit_u8(cb, 0x0F); emit_u8(cb, 0x2A);
-    emit_u8(cb, 0xC0);                                          // cvtsi2sd xmm0, rax
+    esc_cvtsi2sd(cb, 0, X86_RAX);                               // vcvtsi2sd (no sse stall)
     vec_store_reg(cb, abi, 0, var_reg);                        // regs[var] = resume point
     if (plan.shape == JIT_VECSHAPE_REDUCE) {
         vec_fold_reduce(cb, w, avx);                            // scalar += lanes
@@ -2902,11 +4790,8 @@ bool x86_64_emit_vectorized_loop(const X86_64Abi* abi, JITContext* ctx,
     x86_emit_load_r64_rbp(cb, X86_R14, x86_slot_disp(save_r14));
     x86_emit_load_r64_rbp(cb, X86_R15, x86_slot_disp(save_r15));
     if (avx) vex_zero_upper(cb);                               // avoid avx-sse traps
-    emit_u8(cb, 0xF2); emit_u8(cb, 0x0F); emit_u8(cb, 0x10);   // movsd xmm0, [rip+d32]
-    emit_u8(cb, 0x05);
     // a rip-relative load of 1.0
-    size_t one_at = cb->len;
-    emit_i32(cb, 0);
+    size_t one_at = x86_emit_vmovsd_load_rip(cb, 0);              // vmovsd xmm0, [rip+d32]
     if (n_fx < VEC_MAX_FIXUPS) {
         uint64_t one_bits = 0x3FF0000000000000ULL;
         int slot = vec_stage_const(&consts, one_bits);
@@ -2920,9 +4805,7 @@ bool x86_64_emit_vectorized_loop(const X86_64Abi* abi, JITContext* ctx,
     // var = last executed counter value
     emit_u8(cb, 0x48); emit_u8(cb, 0x8D); emit_u8(cb, 0x07);   // lea rax, [r15]
     emit_u8(cb, 0x48); emit_u8(cb, 0xFF); emit_u8(cb, 0xC0);  // inc rax
-    emit_u8(cb, 0xF2); emit_u8(cb, 0x48);
-    emit_u8(cb, 0x0F); emit_u8(cb, 0x2A);
-    emit_u8(cb, 0xC0);                                        // cvtsi2sd xmm0, rax
+    esc_cvtsi2sd(cb, 0, X86_RAX);                               // vcvtsi2sd (no sse stall)
     vec_store_reg(cb, abi, 0, var_reg);
     // jump to the shared restore sequence
     emit_u8(cb, 0xE9);
@@ -2937,19 +4820,21 @@ bool x86_64_emit_vectorized_loop(const X86_64Abi* abi, JITContext* ctx,
         vec_store_reg(cb, abi, VX_ACC, plan.acc_slot);
     }
     // var = iter + trip_left + 1: end + 1 on full exhaustion
+    if (plan.store_rowbase >= 0) {                            // row count sync
+        emit_u8(cb, 0x48); emit_u8(cb, 0x8D); emit_u8(cb, 0x0C);
+        emit_u8(cb, 0x37);                                   // lea rcx, [r15+r14]
+        vec_emit_count_sync(cb, rb_home[plan.store_rowbase]);
+    }
     emit_u8(cb, 0x4C); emit_u8(cb, 0x8D); emit_u8(cb, 0x04);
     emit_u8(cb, 0x37);                                        // lea rax, [r15+r14]
     emit_u8(cb, 0x48); emit_u8(cb, 0xFF); emit_u8(cb, 0xC0);  // inc rax
-    emit_u8(cb, 0xF2); emit_u8(cb, 0x48);
-    emit_u8(cb, 0x0F); emit_u8(cb, 0x2A);
-    emit_u8(cb, 0xC0);                                        // cvtsi2sd xmm0, rax
+    esc_cvtsi2sd(cb, 0, X86_RAX);                               // vcvtsi2sd (no sse stall)
     vec_store_reg(cb, abi, 0, var_reg);
-    // fall through to the shared restore below
 
     // shared restore/return: completed, so xmm0 = 0.0
     size_t shared_ret = cb->len;
-    emit_u8(cb, 0x66); emit_u8(cb, 0x0F); emit_u8(cb, 0x57);
-    emit_u8(cb, 0xC0);                                          // xorpd xmm0, xmm0
+    emit_u8(cb, 0xC5); emit_u8(cb, 0xF9); emit_u8(cb, 0x57);
+    emit_u8(cb, 0xC0);  // vxorpd (VEX)
     x86_emit_load_r64_rbp(cb, X86_RBX, x86_slot_disp(save_rbx));
     x86_emit_load_r64_rbp(cb, X86_R12, x86_slot_disp(save_r12));
     x86_emit_load_r64_rbp(cb, X86_R13, x86_slot_disp(save_r13));
@@ -2957,6 +4842,27 @@ bool x86_64_emit_vectorized_loop(const X86_64Abi* abi, JITContext* ctx,
     x86_emit_load_r64_rbp(cb, X86_R15, x86_slot_disp(save_r15));
     if (avx) vex_zero_upper(cb);
     emit_leave_ret(cb, abi, base_frame);
+
+    // chain-fail stub
+    size_t chain_bail_stub = cb->len;
+    if (n_chain_fails > 0) {
+        x86_emit_load_r64_rbp(cb, X86_RBX, x86_slot_disp(save_rbx));
+        x86_emit_load_r64_rbp(cb, X86_R12, x86_slot_disp(save_r12));
+        x86_emit_load_r64_rbp(cb, X86_R13, x86_slot_disp(save_r13));
+        x86_emit_load_r64_rbp(cb, X86_R14, x86_slot_disp(save_r14));
+        x86_emit_load_r64_rbp(cb, X86_R15, x86_slot_disp(save_r15));
+        if (avx) vex_zero_upper(cb);
+        emit_u8(cb, 0xF2); emit_u8(cb, 0x0F); emit_u8(cb, 0x10);   // movsd xmm0,[rip]
+        emit_u8(cb, 0x05);
+        size_t one_at2 = cb->len;
+        emit_i32(cb, 0);
+        if (n_fx < VEC_MAX_FIXUPS) {
+            uint64_t one_bits = 0x3FF0000000000000ULL;
+            vec_stage_const(&consts, one_bits);
+            fixups[n_fx++] = (VecRipFixup){ one_at2, one_bits, -1 };
+        }
+        emit_leave_ret(cb, abi, base_frame);
+    }
 
     // patch all pending branches
     {
@@ -2981,6 +4887,22 @@ bool x86_64_emit_vectorized_loop(const X86_64Abi* abi, JITContext* ctx,
             rel = (int32_t)slow_exit - (int32_t)(reduce_fail_ats[k] + 4);
             memcpy(cb->buf + reduce_fail_ats[k], &rel, 4);
         }
+        for (int k = 0; k < n_chain_fails; k++) {              // row-chain check
+            rel = (int32_t)chain_bail_stub - (int32_t)(chain_fail_ats[k] + 4);
+            memcpy(cb->buf + chain_fail_ats[k], &rel, 4);
+        }
+        if (tail_exhausted_patch != (size_t)-1) {              // tail drained
+            rel = (int32_t)exhausted_pos - (int32_t)(tail_exhausted_patch + 4);
+            memcpy(cb->buf + tail_exhausted_patch, &rel, 4);
+        }
+        if (tail_tag_at != (size_t)-1) {                       // tagged tail lane
+            rel = (int32_t)real_bail - (int32_t)(tail_tag_at + 4);
+            memcpy(cb->buf + tail_tag_at, &rel, 4);
+        }
+        for (int k = 0; k < n_tail_red_fails; k++) {            // tail exactness
+            rel = (int32_t)real_bail - (int32_t)(tail_red_fails[k] + 4);
+            memcpy(cb->buf + tail_red_fails[k], &rel, 4);
+        }
         if (found_patch != (size_t)-1) {                       // search hit -> found
             rel = (int32_t)found_exit - (int32_t)(found_patch + 4);
             memcpy(cb->buf + found_patch, &rel, 4);
@@ -2999,6 +4921,7 @@ bool x86_64_emit_vectorized_loop(const X86_64Abi* abi, JITContext* ctx,
 
     // the dispatcher's counter-write sync needs the store target
     info->vec_dst_tbl = plan.dst_tbl;
+    info->vec_store_grows = plan.store_rowbase >= 0;      // kernel grows the row
     // the dispatcher proves the array part is the whole story
     info->vec_src_n = 0;
     for (int k = 0; k < plan.n_srcs && k < 3; k++) {
@@ -3011,6 +4934,17 @@ bool x86_64_emit_vectorized_loop(const X86_64Abi* abi, JITContext* ctx,
             if (info->vec_src_tbl[k] == plan.dst_tbl) { listed = true; break; }
         if (!listed && info->vec_src_n < 3)
             info->vec_src_tbl[info->vec_src_n++] = plan.dst_tbl;
+    }
+    if (plan.store_rowbase >= 0 || plan.n_rb_loads > 0) {    // chain roots guard
+        for (int i = 0; i < plan.n_nodes && info->vec_src_n < 6; i++) {
+            if (!plan.nodes[i].is_rowbase || plan.nodes[i].rb_base_node >= 0)
+                continue;                                    // root hops only
+            int slot = plan.nodes[i].src_tbl;
+            bool listed = false;
+            for (int k = 0; k < info->vec_src_n; k++)
+                if (info->vec_src_tbl[k] == slot) { listed = true; break; }
+            if (!listed) info->vec_src_tbl[info->vec_src_n++] = slot;
+        }
     }
 
     *out_fn = (void*)(cb->buf + mark);

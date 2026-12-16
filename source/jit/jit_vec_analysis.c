@@ -5,6 +5,8 @@
 
 #include "jit_vec.h"
 #include <string.h>
+#include <stdlib.h>
+#include <stdio.h>
 
 // opcodes whose result is a lane-exact double given plain-double inputs;
 // fmod is excluded because there is no packed form
@@ -130,26 +132,26 @@ static int find_node(const JitVecPlan* p, int slot) {
 }
 
 
-// materializes a node for `slot` when no in-body producer exists: the value is
-// a live-in scalar (function parameter or outer variable), broadcast once
-// before the chunk loop; returns the node index or -1 when the graph is full
-// or the slot is the loop counter (the counter is NOT loop-invariant)
+// materializes a node for `slot` when no in-body producer exists
 static int g_ensure_var_reg = -1000;            // counter slot, set per analysis
 
 static int ensure_operand(JitVecPlan* p, int slot) {
     int n = find_node(p, slot);
     if (n >= 0) return n;                     // in-body producer exists
     if (slot < 0) return -1;
-    if (slot == g_ensure_var_reg) return -1;  // counter value: reject outright
+    if (slot == g_ensure_var_reg) {           // counter as a lane value:
+        n = add_node(p, slot, OP_MOVE);       // an induction vector whose
+        if (n < 0) return -1;                 // lanes advance with the loop
+        p->nodes[n].is_counter = true;
+        return n;
+    }
     n = add_node(p, slot, OP_MOVE);
     if (n < 0) return -1;
     p->nodes[n].is_livein = true;             // broadcast from the frame once
     return n;
 }
 
-// opcodes that can define a register slot inside an accepted body; the walk
-// rejects every other writer before a store can be classified, so this set
-// is exhaustive for the store-value resolution below
+// opcodes that can define a register slot inside an accepted body
 static bool vec_slot_defines(Opcode op) {
     switch (op) {
         case OP_MOVE: case OP_NEG: case OP_INC: case OP_DEC:
@@ -666,6 +668,18 @@ static int jam_operand(JitVecPlan* p, BytecodeChunk* chunk, int entry_pc,
     return n;
 }
 
+// resets the shared plan
+static void vec_plan_reset(JitVecPlan* plan) {
+    memset(plan, 0, sizeof(*plan));
+    plan->ok = false;
+    plan->dst_tbl = -1;
+    plan->acc_slot = -1;
+    plan->hit_tbl = -1;
+    plan->store_value_node = -1;
+    plan->store_rowbase = -1;
+    plan->g_lhs_node = plan->g_rhs_node = -1;
+}
+
 // tries the jam-reduce shape on the OUTER loop; fills plan and returns true
 static bool vec_match_jam_reduce(BytecodeChunk* chunk, int entry_pc,
                                 int back_edge_pc, int exit_pc, int for_var_reg,
@@ -1064,7 +1078,7 @@ static bool vec_match_jam_reduce(BytecodeChunk* chunk, int entry_pc,
             }
         }
     }
-    // the store-row fetch also participates
+    // the store-row fetch also participates: its table feeds the guard list
     for (int q = 0; q < plan->jam_rowfetch_n; q++)
         if (!jam_note_table(plan, plan->jam_rowfetch[q].tbl)) return false;
     if (store_fetch) {
@@ -1073,7 +1087,7 @@ static bool vec_match_jam_reduce(BytecodeChunk* chunk, int entry_pc,
         if (!jam_note_table(plan, crow_slot)) return false;
     }
 
-    // roles must stay distinct
+    // roles must stay distinct: the row-fetch keys and tables are invariant
     for (int q = 0; q < plan->jam_rowfetch_n; q++) {
         int kt = plan->jam_rowfetch[q].tbl;
         int kk = plan->jam_rowfetch[q].key;
@@ -1121,17 +1135,891 @@ static bool vec_match_jam_reduce(BytecodeChunk* chunk, int entry_pc,
     return true;
 }
 
-// classifies and validates the loop body; fills plan on success
-void vec_analyze_loop(BytecodeChunk* chunk, int entry_pc, int back_edge_pc,
-                      int exit_pc, int for_var_reg, int for_step_value,
-                      JitVecPlan* plan) {
-    memset(plan, 0, sizeof(*plan));
-    plan->ok = false;
+// resolves a nest-body arithmetic operand
+static int nest_operand(JitVecPlan* p, BytecodeChunk* chunk, int entry_pc,
+                        int prologue_end, int back_edge_pc, int j_var,
+                        int k_var, int slot) {
+    int q = find_node(p, slot);
+    if (q >= 0) return q;                                     // in-body producer
+    if (slot < 0) return -1;
+    double cv;
+    if (pool_const_for_slot(chunk, entry_pc, prologue_end, slot, &cv)) {
+        q = add_node(p, slot, OP_MOVE);                      // folded literal
+        if (q < 0) return -1;
+        p->nodes[q].constant = true;
+        p->nodes[q].const_value = cv;
+        return q;
+    }
+    if (slot == k_var || slot == j_var) return -1;           // counters reject
+    if (!jam_slot_stable(chunk, entry_pc + 1, back_edge_pc, slot))
+        return -1;                                            // rewritten inside
+    q = add_node(p, slot, OP_MOVE);
+    if (q < 0) return -1;
+    p->nodes[q].is_livein = true;                             // broadcast
+    return q;
+}
+
+// tries the nest-reduce shape on the OUTER loop
+static bool vec_match_nest_reduce(BytecodeChunk* chunk, int entry_pc,
+                                  int back_edge_pc, int exit_pc, int for_var_reg,
+                                  int for_step_value, JitVecPlan* plan) {
+    if (for_step_value != 1) return false;                      // ascending unit step
+    if (back_edge_pc - entry_pc < 10) return false;              // too small to be the nest
+    if (chunk->code[entry_pc].opcode != OP_FOR_NEXT) return false;
+    if (chunk->code[entry_pc].operands[0] != for_var_reg) return false;
+    if (chunk->code[entry_pc].operands[2] != 0) return false;    // numeric form
+    if (chunk->code[back_edge_pc].opcode != OP_FOR_NEXT_LOOP) return false;
+    if (chunk->code[back_edge_pc].operands[0] != for_var_reg) return false;
+
+    int j_var = for_var_reg;
+    int region_lo = esc_region_start(chunk, entry_pc);          // function start
+
+    // locate the inner loop's FOR_INIT: the first one inside the body
+    int fi_pc = -1;
+    for (int pc = entry_pc + 1; pc < back_edge_pc; pc++) {
+        if (chunk->code[pc].opcode == OP_FOR_INIT) { fi_pc = pc; break; }
+    }
+    if (fi_pc < 0) return false;                                 // no inner loop
+    if (fi_pc - entry_pc - 1 > JIT_VEC_JAM_MAX_PRE) return false; // busy prologue
+
+    int k_var   = chunk->code[fi_pc].operands[0];                // inner counter slot
+    int kend_t  = chunk->code[fi_pc].operands[1];                // inner end temp
+    int kstep_t = chunk->code[fi_pc].operands[2];                // inner step temp
+    if (k_var == j_var || k_var < 0) return false;               // roles must be distinct
+
+    // prologue: k-control triple, invariant prefix fetches, the lane hop and
+    // any stable hops chained after it — each slot written at most once
+    int pre_dst[JIT_VEC_JAM_MAX_PRE];
+    int n_pre = 0;
+    bool kf_const = false, kl_const = false;
+    double kf_val = 0.0, kl_val = 0.0;
+    int kf_src = -1, kl_src = -1;
+    int rf_dst[JIT_VEC_JAM_BASES], rf_tbl[JIT_VEC_JAM_BASES],
+        rf_key[JIT_VEC_JAM_BASES];
+    int n_rf = 0;
+    int lane_dst = -1;                                          // the j-keyed hop's dst
+    int lane_base_slot = -1;                                    // its base slot
+    bool lane_base_live = false;                                // base is a live-in
+    int post_key[JIT_VEC_ROWCHAIN_HOPS];                       // stable hops after
+    int post_dst[JIT_VEC_ROWCHAIN_HOPS];                        // the lane hop
+    int post_n = 0;
+    for (int pc = entry_pc + 1; pc < fi_pc; pc++) {
+        Instruction* inst = &chunk->code[pc];
+        int d = inst->operands[0];
+        int a = inst->operands[1];
+        int b = inst->operands[2];
+        if (inst->opcode != OP_LOAD_NUM_IMM && inst->opcode != OP_LOAD_NUM &&
+            inst->opcode != OP_LOAD_CONST && inst->opcode != OP_MOVE &&
+            inst->opcode != OP_TABLE_GET && inst->opcode != OP_TABLE_GET_NUM)
+            return false;                                       // anything else bails
+        for (int q = 0; q < n_pre; q++)
+            if (pre_dst[q] == d) return false;                  // slot written twice
+        if (n_pre >= JIT_VEC_JAM_MAX_PRE) return false;
+        pre_dst[n_pre++] = d;
+
+        // the inner-loop control triple resolves immediately
+        if (d == k_var || d == kend_t || d == kstep_t) {
+            if (d == kstep_t) {                                  // step must be literal 1
+                double v;
+                if (!vec_literal_value(chunk, inst, &v) || v != 1.0) return false;
+            } else if (d == k_var) {                             // inner start
+                double v;
+                if (vec_literal_value(chunk, inst, &v)) {
+                    kf_const = true; kf_val = v;
+                } else if (inst->opcode == OP_MOVE) {
+                    kf_src = inst->operands[1];
+                } else return false;
+            } else {                                             // inner end
+                double v;
+                if (vec_literal_value(chunk, inst, &v)) {
+                    kl_const = true; kl_val = v;
+                } else if (inst->opcode == OP_MOVE) {
+                    kl_src = inst->operands[1];
+                } else return false;
+            }
+            continue;
+        }
+        if (inst->opcode == OP_MOVE) return false;               // non-control copy
+        if (inst->opcode != OP_TABLE_GET && inst->opcode != OP_TABLE_GET_NUM)
+            return false;                                        // stray literal temp
+
+        // a fetch: lane hop, post hop, or invariant prefix fetch
+        if (b == j_var) {                                        // outer-keyed: lane
+            if (lane_dst >= 0) return false;                     // only one lane hop
+            if (b == k_var) return false;                        // distinct roles
+            bool prior = false;                                  // base fetched here?
+            for (int q = 0; q < n_rf; q++)
+                if (rf_dst[q] == a) prior = true;
+            if (!prior && !jam_slot_stable(chunk, entry_pc + 1, back_edge_pc, a))
+                return false;                                    // base not resolvable
+            lane_dst = d;
+            lane_base_slot = a;
+            lane_base_live = !prior;                             // live-in or fetched
+            continue;
+        }
+        if (b == k_var) return false;                            // key is inner counter
+        if (!jam_slot_stable(chunk, entry_pc + 1, back_edge_pc, b))
+            return false;                                        // key not invariant
+        bool on_lane = (lane_dst >= 0 && a == lane_dst);         // chained on row_j?
+        int post_idx = -1;
+        for (int q = 0; q < post_n; q++)
+            if (post_dst[q] == a) post_idx = q;
+        if (on_lane || post_idx >= 0) {                          // a post hop
+            if (lane_dst < 0) return false;                      // before the lane hop
+            if (post_n >= JIT_VEC_ROWCHAIN_HOPS) return false;
+            post_key[post_n] = b;
+            post_dst[post_n] = d;
+            post_n++;
+            continue;
+        }
+        // invariant prefix fetch, rooted at a prior fetch or a stable slot
+        bool prior = false;
+        for (int q = 0; q < n_rf; q++)
+            if (rf_dst[q] == a) prior = true;
+        if (!prior && !jam_slot_stable(chunk, entry_pc + 1, back_edge_pc, a))
+            return false;                                        // base not resolvable
+        if (n_rf >= JIT_VEC_JAM_BASES) return false;
+        rf_dst[n_rf] = d; rf_tbl[n_rf] = a; rf_key[n_rf] = b;
+        n_rf++;
+    }
+    if (lane_dst < 0) return false;                              // not a row-walk nest
+    if (lane_dst == k_var || lane_dst == j_var) return false;
+    if (kf_const &&
+        (!(kf_val == (double)(long long)kf_val) ||
+         kf_val < 1.0 || kf_val > 2147483647.0)) return false;   // bad literal start
+    if (kl_const &&
+        (!(kl_val == (double)(long long)kl_val) ||
+         kl_val < -2147483647.0 || kl_val > 2147483647.0)) return false;
+    if (!kf_const) {
+        if (kf_src < 0) return false;
+        if (!jam_slot_stable(chunk, entry_pc + 1, back_edge_pc, kf_src)) return false;
+    }
+    if (!kl_const) {
+        if (kl_src < 0) return false;
+        if (!jam_slot_stable(chunk, entry_pc + 1, back_edge_pc, kl_src)) return false;
+    }
+    if (kstep_t >= 0) {                                          // step temp resolved?
+        bool has_step = false;
+        for (int q = 0; q < n_pre; q++)
+            if (pre_dst[q] == kstep_t) has_step = true;
+        if (!has_step) return false;
+    }
+    for (int q = 0; q < n_rf; q++) {                             // fetches invariant
+        if (rf_tbl[q] == j_var || rf_tbl[q] == k_var ||
+            rf_key[q] == j_var || rf_key[q] == k_var) return false;
+        if (!jam_slot_stable(chunk, entry_pc + 1, back_edge_pc, rf_tbl[q]) ||
+            !jam_slot_stable(chunk, entry_pc + 1, back_edge_pc, rf_key[q]))
+            return false;
+    }
+
+    // inner header: FOR_NEXT k, exiting into the (empty) outer tail
+    int pc = fi_pc + 1;
+    if (pc >= back_edge_pc) return false;
+    if (chunk->code[pc].opcode != OP_FOR_NEXT) return false;
+    if (chunk->code[pc].operands[0] != k_var) return false;
+    if (chunk->code[pc].operands[2] != 0) return false;          // numeric form
+    int kexit_pc = chunk->code[pc].operands[1];                  // tail begins here
+    if (kexit_pc <= pc || kexit_pc > back_edge_pc) return false;
+    if (kexit_pc != back_edge_pc) return false;                  // tail must be empty
+    pc++;
+
+    // inner body: a straight-line dag ending in the carried reduction
+    int acc_slot = -1;                                          // carried accumulator
+    int term_node = -1;                                         // summed dag tip
+    bool jam_sub = false;                                       // acc = acc - term
+    int body_end = kexit_pc - 1;                                // FOR_NEXT_LOOP k
+    if (chunk->code[body_end].opcode != OP_FOR_NEXT_LOOP ||
+        chunk->code[body_end].operands[0] != k_var) return false;
+    int row_slot = post_n > 0 ? post_dst[post_n - 1] : lane_dst;
+    int load_slot = -1;                                         // the k-load's dst
+    for (; pc < body_end; pc++) {
+        Instruction* inst = &chunk->code[pc];
+        int d = inst->operands[0];
+        int a = inst->operands[1];
+        int b = inst->operands[2];
+        switch (inst->opcode) {
+            case OP_TABLE_GET: case OP_TABLE_GET_NUM: {
+                if (b != k_var) return false;                   // k-indexed only
+                if (a != row_slot) return false;                // reads the lane row
+                if (load_slot >= 0) return false;               // only one load
+                load_slot = d;
+                int n = add_node(plan, d, inst->opcode);
+                if (n < 0) return false;
+                plan->nodes[n].is_load = true;                   // row[k] element
+                plan->nodes[n].src_tbl = a;                      // base slot
+                break;
+            }
+            case OP_LOAD_NUM_IMM: case OP_LOAD_NUM: case OP_LOAD_CONST: {
+                double v;
+                if (!vec_literal_value(chunk, inst, &v)) return false;
+                int n = add_node(plan, d, inst->opcode);
+                if (n < 0) return false;
+                plan->nodes[n].constant = true;
+                plan->nodes[n].const_value = v;
+                break;
+            }
+            case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV:
+            case OP_ADD_IMM: case OP_SUB_IMM: case OP_MUL_IMM: case OP_DIV_IMM:
+            case OP_NEG: {
+                // the carried update: dest feeds back one of its operands
+                if (acc_slot < 0 && (d == a || d == b)) {
+                    if (pc != body_end - 1) return false;        // must be last op
+                    if (inst->opcode != OP_ADD && inst->opcode != OP_SUB &&
+                        inst->opcode != OP_ADD_IMM && inst->opcode != OP_SUB_IMM)
+                        return false;                             // additive only
+                    if (d == b && inst->opcode == OP_SUB) return false; // term-acc
+                    acc_slot = d;
+                    jam_sub = (inst->opcode == OP_SUB || inst->opcode == OP_SUB_IMM);
+                    bool imm_term = (inst->opcode == OP_ADD_IMM ||
+                                     inst->opcode == OP_SUB_IMM);
+                    if (imm_term) {
+                        term_node = add_node(plan, -1, OP_MOVE);
+                        if (term_node < 0) return false;
+                        plan->nodes[term_node].constant = true;
+                        plan->nodes[term_node].const_value = (double)b;
+                    } else {
+                        int other = (d == a) ? b : a;             // the term slot
+                        term_node = find_node(plan, other);
+                        if (term_node < 0) return false;          // term unresolvable
+                    }
+                    break;
+                }
+                if (acc_slot >= 0) return false;                  // op after update
+                if (d == k_var || d == j_var) return false;
+                // plain arithmetic over a load/literal/stable operand
+                int n = add_node(plan, d, inst->opcode);
+                if (n < 0) return false;
+                JitVecNode* node = &plan->nodes[n];
+                node->has_imm = (inst->opcode == OP_ADD_IMM || inst->opcode == OP_SUB_IMM ||
+                                 inst->opcode == OP_MUL_IMM || inst->opcode == OP_DIV_IMM);
+                node->imm = node->has_imm ? b : 0;
+                if (inst->opcode != OP_NEG) {
+                    node->lhs = nest_operand(plan, chunk, entry_pc, fi_pc,
+                                             back_edge_pc, j_var, k_var, a);
+                    if (!node->has_imm)
+                        node->rhs = nest_operand(plan, chunk, entry_pc, fi_pc,
+                                                 back_edge_pc, j_var, k_var, b);
+                    if (node->lhs < 0 ||
+                        (!node->has_imm && node->rhs < 0)) return false;
+                } else {
+                    node->lhs = nest_operand(plan, chunk, entry_pc, fi_pc,
+                                             back_edge_pc, j_var, k_var, a);
+                    if (node->lhs < 0) return false;
+                }
+                break;
+            }
+            default:
+                return false;                                    // keep the scalar tiers
+        }
+    }
+    if (acc_slot < 0 || term_node < 0 || load_slot < 0) return false;
+    if (acc_slot == j_var || acc_slot == k_var || acc_slot == lane_dst) return false;
+
+    // the accumulator must be CARRIED: never reseeded inside the prologue
+    for (int q = 0; q < n_pre; q++)
+        if (pre_dst[q] == acc_slot) return false;                // reseeded: jam instead
+
+    // outer end bound: trace the j FOR_INIT end temp to its writer
+    int jfi_pc = -1;
+    for (int p = entry_pc - 1; p >= region_lo; p--) {
+        if (chunk->code[p].opcode == OP_FOR_INIT &&
+            chunk->code[p].operands[0] == j_var) { jfi_pc = p; break; }
+    }
+    if (jfi_pc < 0) return false;
+    int jend_t = chunk->code[jfi_pc].operands[1];
+    bool jend_const;
+    double jend_val = 0.0;
+    int jend_src;
+    if (!jam_resolve_bound(chunk, region_lo, jfi_pc, jend_t,
+                           &jend_const, &jend_val, &jend_src))
+        return false;                                            // unstable end bound
+    if (jend_const &&
+        (!(jend_val == (double)(long long)jend_val) ||
+         jend_val < -2147483647.0 || jend_val > 2147483647.0)) return false;
+    if (!jend_const &&
+        !jam_slot_stable(chunk, entry_pc + 1, back_edge_pc, jend_src))
+        return false;                                            // end source clobbered
+
+    // committed: publish the nest-reduce plan
+    plan->shape = JIT_VECSHAPE_NEST_REDUCE;
+    plan->jam_inner_var = k_var;
+    plan->jam_k_first_const = kf_const;
+    plan->jam_k_first_value = kf_val;
+    plan->jam_k_first_slot = kf_src;
+    plan->jam_k_last_const = kl_const;
+    plan->jam_k_last_value = kl_val;
+    plan->jam_k_last_slot = kl_src;
+    plan->jam_acc_slot = acc_slot;
+    plan->jam_sub = jam_sub;
+    plan->jam_term_node = term_node;
+    plan->jam_j_end_const = jend_const;
+    plan->jam_j_end_value = jend_val;
+    plan->jam_j_end_slot = jend_src;
+    plan->jam_rowfetch_n = n_rf;
+    for (int q = 0; q < n_rf; q++) {
+        plan->jam_rowfetch[q].dst = rf_dst[q];
+        plan->jam_rowfetch[q].tbl = rf_tbl[q];
+        plan->jam_rowfetch[q].key = rf_key[q];
+    }
+    plan->nr_lane_base_live = lane_base_live;
+    plan->nr_lane_base_slot = lane_base_slot;
+    plan->nr_lane_dst = lane_dst;
+    plan->nr_lane_post_n = post_n;
+    for (int q = 0; q < post_n; q++)
+        plan->nr_lane_post_key[q] = post_key[q];
+    plan->nr_lane_row_slot = row_slot;
+    plan->nr_term_slot = load_slot;
+    plan->dst_tbl = -1;
+    plan->acc_slot = acc_slot;                                   // dispatcher sync slot
+    plan->hit_tbl = -1;
+    plan->store_value_node = -1;
+    plan->store_rowbase = -1;
+    plan->n_srcs = 0;
+    plan->scalar_cost = 20;                                     // body cost model
+    plan->vector_cost = 24;
+    plan->n_min = 8;                                            // short nests stay scalar
+    plan->ok = true;
+    (void)exit_pc;
+    return true;
+}
+
+// jam-build: the construction-phase analog of jam-reduce
+#define JB_MAX_PRE 16
+#define JB_MAX_JNODES 6
+
+// true when the op encodes a branch or loop control
+static bool jb_is_branch_op(Opcode op) {
+    if (op == OP_JUMP || op == OP_JUMP_IF_FALSE || op == OP_FOR_NEXT ||
+        op == OP_FOR_NEXT_LOOP || op == OP_TABLE_ITER_NEXT ||
+        op == OP_JUMP_MATCH_NUM || op == OP_JUMP_MATCH_STR ||
+        op == OP_JUMP_MATCH_BOOL || op == OP_JUMP_MATCH_NONE)
+        return true;
+    return op >= OP_JUMP_IF_EQ && op <= OP_JUMP_IF_GTE_IMM;
+}
+
+// true when `slot` is read after the loop exits
+static bool jb_slot_read_after(BytecodeChunk* chunk, int exit_pc, int region_hi,
+                               int slot) {
+    for (int pc = exit_pc; pc < region_hi && pc < chunk->code_count; pc++) {
+        Instruction* inst = &chunk->code[pc];
+        int d = inst->operands[0], a = inst->operands[1], b = inst->operands[2];
+        if (jb_is_branch_op(inst->opcode)) {
+            // match guards read their subject register even though they are control flow
+            if ((inst->opcode == OP_JUMP_MATCH_NUM ||
+                 inst->opcode == OP_JUMP_MATCH_STR ||
+                 inst->opcode == OP_JUMP_MATCH_BOOL) &&
+                a == slot)
+                return true;
+            continue;                                            // pcs, not slots
+        }
+        switch (inst->opcode) {
+            case OP_FOR_INIT:            // counter write; end/step temps read
+                if (a == slot || b == slot) return true;         // bounds read it
+                if (d == slot) return false;                    // counter rewritten
+                break;
+            case OP_CALL_BUILTIN: case OP_ASYNC_CALL_BUILTIN:
+                // builtin args travel the args stack (PUSH_ARG handles reads)
+                if (d == slot) return false;                    // result rewrite
+                break;
+            case OP_AWAIT:               // dest write; source read
+                if (a == slot) return true;                      // awaited value
+                if (d == slot) return false;                     // result rewrite
+                break;
+            case OP_SWITCH_STR: case OP_SWITCH_NUM:
+                if (d == slot) return true;                      // subject read
+                break;
+            case OP_LOAD_NUM_IMM: case OP_LOAD_NUM: case OP_LOAD_BOOL:
+            case OP_LOAD_NONE: case OP_LOAD_CONST: case OP_NEW_TABLE:
+            case OP_LOAD_TABLE: case OP_LOAD_GLOBAL:
+                if (d == slot) return false;                    // rewritten first
+                break;
+            case OP_MOVE: case OP_NEG: case OP_INC: case OP_DEC:
+            case OP_CONCAT: case OP_TABLE_APPEND:
+            case OP_CALL: case OP_ASYNC_CALL:
+                if (a == slot || b == slot) return true;         // read as source
+                if (d == slot) return false;                     // rewritten
+                break;
+            case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_MOD:
+                if (a == slot || b == slot) return true;
+                if (d == slot) return false;
+                break;
+            case OP_ADD_IMM: case OP_SUB_IMM: case OP_MUL_IMM:
+            case OP_DIV_IMM: case OP_MOD_IMM:
+                if (a == slot) return true;                      // b is an imm
+                if (d == slot) return false;
+                break;
+            case OP_TABLE_GET: case OP_TABLE_GET_NUM:
+            case OP_TABLE_GET_KEY_STR:
+                if (a == slot || b == slot) return true;         // table/key read
+                if (d == slot) return false;
+                break;
+            case OP_TABLE_GET_INT: case OP_TABLE_GET_CONST:
+                if (a == slot) return true;                     // b is imm/pool
+                if (d == slot) return false;
+                break;
+            case OP_TABLE_SET: case OP_TABLE_SET_NUM:
+                if (d == slot || a == slot || b == slot) return true;
+                break;
+            case OP_TABLE_SET_INT: case OP_TABLE_SET_CONST:
+                if (d == slot || b == slot) return true;         // a is imm/pool
+                break;
+            case OP_PUSH_ARG:
+                if (d == slot) return true;                      // call argument
+                break;
+            case OP_RETURN:
+                if (d == slot) return true;                      // return value
+                break;
+            case OP_STORE_GLOBAL:
+                if (d == slot) return true;                      // global init
+                break;
+            default:
+                if (d == slot || a == slot || b == slot) return true;
+                break;                                          // conservative read
+        }
+    }
+    return false;                                               // never read
+}
+
+// resolves a jam-build dag operand to a node
+static int jb_operand(JitVecPlan* p, BytecodeChunk* chunk, int entry_pc,
+                      int back_edge_pc, int j_var, const int* slot_owner,
+                      const bool* lit_ok, const double* lit_val, int slot) {
+    if (slot < 0 || slot >= 64) return -1;
+    if (slot_owner[slot] >= 0) return slot_owner[slot];          // dag producer
+    if (slot == j_var) {                                         // the outer counter
+        int n = add_node(p, slot, OP_MOVE);
+        if (n < 0) return -1;
+        p->nodes[n].jb_is_j = true;
+        return n;
+    }
+    if (lit_ok[slot]) {                                          // literal temp
+        int n = add_node(p, slot, OP_MOVE);
+        if (n < 0) return -1;
+        p->nodes[n].constant = true;
+        p->nodes[n].const_value = lit_val[slot];
+        return n;
+    }
+    if (!jam_slot_stable(chunk, entry_pc + 1, back_edge_pc, slot))
+        return -1;                                              // written inside: no
+    int n = add_node(p, slot, OP_MOVE);
+    if (n < 0) return -1;
+    p->nodes[n].is_livein = true;
+    return n;
+}
+
+// tries the jam-build shape on the OUTER loop; fills plan and returns true
+static bool vec_match_jam_build(BytecodeChunk* chunk, int entry_pc,
+                               int back_edge_pc, int exit_pc, int for_var_reg,
+                               int for_step_value, JitVecPlan* plan) {
+    if (for_step_value != 1) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);                      // ascending unit step
+    if (back_edge_pc - entry_pc < 10) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);              // too small to be the nest
+    if (chunk->code[entry_pc].opcode != OP_FOR_NEXT) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+    if (chunk->code[entry_pc].operands[0] != for_var_reg) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+    if (chunk->code[entry_pc].operands[2] != 0) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);    // numeric form
+    if (chunk->code[back_edge_pc].opcode != OP_FOR_NEXT_LOOP) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+    if (chunk->code[back_edge_pc].operands[0] != for_var_reg) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+
+    int j_var = for_var_reg;
+    int region_lo = esc_region_start(chunk, entry_pc);          // function start
+    int region_hi = -1;                                          // function end
+    {
+        for (int p = entry_pc + 1; p < chunk->code_count; p++) {
+            if (chunk->code[p].opcode == OP_RETURN ||
+                chunk->code[p].opcode == OP_RETURN_NONE)
+                { region_hi = p + 1; break; }
+        }
+        if (region_hi < 0) region_hi = chunk->code_count;
+    }
+
+    // locate the inner loop's FOR_INIT: the first one inside the body
+    int fi_pc = -1;
+    for (int pc = entry_pc + 1; pc < back_edge_pc; pc++) {
+        if (chunk->code[pc].opcode == OP_FOR_INIT) { fi_pc = pc; break; }
+    }
+    if (fi_pc < 0) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);                                 // no inner loop
+    if (fi_pc - entry_pc - 1 > JB_MAX_PRE) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);         // busy prologue
+
+    int k_var   = chunk->code[fi_pc].operands[0];                // inner counter slot
+    int kend_t  = chunk->code[fi_pc].operands[1];                // inner end temp
+    int kstep_t = chunk->code[fi_pc].operands[2];                // inner step temp
+    if (k_var == j_var || k_var < 0 || kend_t < 0 || kstep_t < 0) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+
+    // prologue: hops, fresh row, creation store, control, per-j dag
+    int hop_dst[JIT_VEC_ROWCHAIN_HOPS], hop_tbl[JIT_VEC_ROWCHAIN_HOPS];
+    int hop_key[JIT_VEC_ROWCHAIN_HOPS];
+    int n_hops = 0;
+    int fresh_slot = -1;                                         // fresh row temp
+    int base_slot = -1;                                          // hopless base slot
+    bool seen_store = false;
+    bool kf_const = false, kl_const = false;
+    double kf_val = 0.0, kl_val = 0.0;
+    int kf_src = -1, kl_src = -1;
+    bool control_seen[3] = { false, false, false };              // k, kend, kstep
+    int slot_owner[64];                                          // frame slot -> node
+    bool lit_ok[64];                                             // literal temp slots
+    double lit_val[64];                                          // their values
+    for (int i = 0; i < 64; i++) { slot_owner[i] = -1; lit_ok[i] = false; }
+    uint64_t written = 0;                                        // body-written slots
+
+    for (int pc = entry_pc + 1; pc < fi_pc; pc++) {
+        Instruction* inst = &chunk->code[pc];
+        int d = inst->operands[0];
+        int a = inst->operands[1];
+        int b = inst->operands[2];
+        switch (inst->opcode) {
+            case OP_TABLE_GET: case OP_TABLE_GET_NUM: {
+                if (seen_store) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);                    // no hops past the store
+                if (b == j_var) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);                    // not a creation shape
+                if (n_hops >= JIT_VEC_ROWCHAIN_HOPS) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+                if (n_hops == 0) {                               // chain root: frame table
+                    if (!jam_slot_stable(chunk, entry_pc + 1, back_edge_pc, a))
+                        do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);                            // base table unstable
+                } else {
+                    if (a != hop_dst[n_hops - 1]) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);  // chain break
+                }
+                if (!jam_slot_stable(chunk, entry_pc + 1, back_edge_pc, b))
+                    do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);                                // key unstable
+                if (b == k_var) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);                    // inner counter as key
+                hop_dst[n_hops] = d; hop_tbl[n_hops] = a; hop_key[n_hops] = b;
+                written |= 1ULL << (d & 63);
+                n_hops++;
+                break;
+            }
+            case OP_LOAD_TABLE: case OP_NEW_TABLE: {
+                if (seen_store || fresh_slot >= 0) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0); // one fresh row
+                fresh_slot = d;
+                written |= 1ULL << (d & 63);
+                break;
+            }
+            case OP_TABLE_SET: case OP_TABLE_SET_NUM: {
+                if (seen_store || fresh_slot < 0) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);  // store before fresh
+                if (a != j_var) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);                     // not counter-keyed
+                if (b != fresh_slot) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);               // not the fresh row
+                if (n_hops == 0) {                                // base from a frame slot
+                    if (base_slot < 0) base_slot = d;            // first store fixes it
+                    if (!jam_slot_stable(chunk, entry_pc + 1, back_edge_pc, base_slot))
+                        do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);                            // unstable base slot
+                    if (d != base_slot) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);             // base mismatch
+                } else if (d != hop_dst[n_hops - 1]) {
+                    do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);                                // not the chain tip
+                }
+                seen_store = true;
+                break;
+            }
+            case OP_LOAD_NUM_IMM: case OP_LOAD_NUM: case OP_LOAD_CONST:
+            case OP_MOVE: {
+                double v;
+                bool lit = vec_literal_value(chunk, inst, &v);
+                if (d == k_var) {                                 // inner start
+                    if (control_seen[0]) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+                    control_seen[0] = true;
+                    if (lit) { kf_const = true; kf_val = v; }
+                    else if (inst->opcode == OP_MOVE) kf_src = a;
+                    else do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+                } else if (d == kend_t) {                         // inner end
+                    if (control_seen[1]) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+                    control_seen[1] = true;
+                    if (lit) { kl_const = true; kl_val = v; }
+                    else if (inst->opcode == OP_MOVE) kl_src = a;
+                    else do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+                } else if (d == kstep_t) {                        // inner step
+                    if (control_seen[2]) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+                    control_seen[2] = true;
+                    if (!lit || v != 1.0) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);           // literal unit step only
+                } else if (inst->opcode == OP_MOVE) {
+                    do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);                                // MOVE only for control
+                }
+                if (d >= 0 && d < 64) {
+                    if (slot_owner[d] >= 0) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);        // overwrites a dag node
+                    lit_ok[d] = false;                            // any LOAD re-seeds it
+                    if (lit) { lit_ok[d] = true; lit_val[d] = v; }
+                    written |= 1ULL << d;
+                }
+                break;
+            }
+            case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV:
+            case OP_ADD_IMM: case OP_SUB_IMM: case OP_MUL_IMM: case OP_DIV_IMM:
+            case OP_NEG: {
+                if (d == k_var || d == kend_t || d == kstep_t) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+                if (d < 0 || d >= 64) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+                if (slot_owner[d] >= 0 || lit_ok[d]) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0); // slot rewrite
+                if (plan->n_nodes >= JIT_VEC_MAX_NODES) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+                // a j-scalar node
+                int n = add_node(plan, d, inst->opcode);
+                if (n < 0) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+                JitVecNode* node = &plan->nodes[n];
+                node->jb_jscalar = true;
+                bool imm = (inst->opcode == OP_ADD_IMM || inst->opcode == OP_SUB_IMM ||
+                            inst->opcode == OP_MUL_IMM || inst->opcode == OP_DIV_IMM);
+                node->has_imm = imm;
+                node->imm = imm ? b : 0;
+                node->lhs = jb_operand(plan, chunk, entry_pc, back_edge_pc,
+                                        j_var, slot_owner, lit_ok, lit_val, a);
+                if (!imm && inst->opcode != OP_NEG)
+                    node->rhs = jb_operand(plan, chunk, entry_pc, back_edge_pc,
+                                            j_var, slot_owner, lit_ok, lit_val, b);
+                if (node->lhs < 0 || (!imm && inst->opcode != OP_NEG &&
+                                      node->rhs < 0)) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+                slot_owner[d] = n;
+                written |= 1ULL << d;
+                break;
+            }
+            default:
+                do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);                                    // anything else bails
+        }
+    }
+    if (!seen_store || fresh_slot < 0) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);             // no creation store
+    if (!control_seen[0] || !control_seen[1] || !control_seen[2])
+        do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);                                            // incomplete triple
+    if (kf_const &&
+        (!(kf_val == (double)(long long)kf_val) ||
+         kf_val < 1.0 || kf_val > 2147483647.0)) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);    // bad literal start
+    if (kl_const &&
+        (!(kl_val == (double)(long long)kl_val) ||
+         kl_val < -2147483647.0 || kl_val > 2147483647.0)) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+    if (!kf_const) {
+        if (kf_src < 0) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+        if (!jam_slot_stable(chunk, entry_pc + 1, back_edge_pc, kf_src)) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+    }
+    if (!kl_const) {
+        if (kl_src < 0) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+        if (!jam_slot_stable(chunk, entry_pc + 1, back_edge_pc, kl_src)) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+    }
+    // the chain's keys and tables must never collide with the counters
+    for (int h = 0; h < n_hops; h++)
+        if (hop_tbl[h] == j_var || hop_key[h] == j_var ||
+            hop_tbl[h] == k_var || hop_key[h] == k_var)
+            do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+
+    // inner header: FOR_NEXT k, exiting exactly at the outer back edge
+    int pc = fi_pc + 1;
+    if (pc >= back_edge_pc) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+    if (chunk->code[pc].opcode != OP_FOR_NEXT) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+    if (chunk->code[pc].operands[0] != k_var) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+    if (chunk->code[pc].operands[2] != 0) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);          // numeric form
+    int kexit_pc = chunk->code[pc].operands[1];                 // exits at the back edge
+    if (kexit_pc != back_edge_pc) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);                  // tail must be empty
+    pc++;
+    int body_end = kexit_pc - 1;                                 // FOR_NEXT_LOOP position
+    if (body_end <= pc) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+    if (chunk->code[body_end].opcode != OP_FOR_NEXT_LOOP ||
+        chunk->code[body_end].operands[0] != k_var) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+
+    // inner body
+    int b_hop = 0;                                               // matched hops so far
+    int row_dst = -1;                                            // j-keyed fetch dst
+    int k_node = -1;                                             // lone k-combining node
+    bool k_on_lhs = false;
+    for (; pc < body_end; pc++) {
+        Instruction* inst = &chunk->code[pc];
+        int d = inst->operands[0];
+        int a = inst->operands[1];
+        int b = inst->operands[2];
+        switch (inst->opcode) {
+            case OP_TABLE_GET: case OP_TABLE_GET_NUM: {
+                if (row_dst >= 0) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);                   // fetch after the row
+                if (b == k_var) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);                     // k-keyed loads: no
+                if (b == j_var) {                                 // the row fetch itself
+                    if (b_hop != n_hops) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);            // chain incomplete
+                    int base = n_hops > 0 ? hop_dst[n_hops - 1] : base_slot;
+                    if (a != base) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);                  // not the same base
+                    if (d == j_var || d == k_var) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+                    row_dst = d;
+                    written |= 1ULL << (d & 63);
+                    break;
+                }
+                // invariant hop: must match the prologue chain pairwise
+                if (b_hop >= n_hops) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);                // longer chain
+                if (b_hop == 0) {
+                    if (a != hop_tbl[0]) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);            // different root
+                } else {
+                    if (a != hop_dst[b_hop - 1]) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);    // chain break
+                }
+                if (b != hop_key[b_hop]) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);            // different key
+                hop_dst[b_hop] = d;                               // body dsts replace
+                written |= 1ULL << (d & 63);
+                b_hop++;
+                break;
+            }
+            case OP_LOAD_NUM_IMM: case OP_LOAD_NUM: case OP_LOAD_CONST: {
+                // literal temp: recorded for the dag resolver
+                if (d >= 0 && d < 64) {
+                    double v;
+                    if (!vec_literal_value(chunk, inst, &v)) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+                    if (slot_owner[d] >= 0) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);        // overwrites a node
+                    if (d == kend_t || d == kstep_t || d == row_dst) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+                    for (int h = 0; h < n_hops; h++)
+                        if (hop_dst[h] == d) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);      // clobbers the chain
+                    lit_ok[d] = true;
+                    lit_val[d] = v;
+                    written |= 1ULL << d;
+                }
+                break;
+            }
+            case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV:
+            case OP_ADD_IMM: case OP_SUB_IMM: case OP_MUL_IMM: case OP_DIV_IMM:
+            case OP_NEG: {
+                if (d < 0 || d >= 64) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+                if (d == k_var || d == kend_t || d == kstep_t) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+                if (d == row_dst) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);                   // clobbers the row
+                for (int h = 0; h < n_hops; h++)
+                    if (hop_dst[h] == d) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);            // clobbers the chain
+                if (slot_owner[d] >= 0 || lit_ok[d]) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0); // slot rewrite
+                if (plan->n_nodes >= JIT_VEC_MAX_NODES) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+                bool imm = (inst->opcode == OP_ADD_IMM || inst->opcode == OP_SUB_IMM ||
+                            inst->opcode == OP_MUL_IMM || inst->opcode == OP_DIV_IMM);
+                bool lhs_k = (!imm && inst->opcode != OP_NEG && a == k_var);
+                bool rhs_k = (!imm && inst->opcode != OP_NEG && b == k_var);
+                if (lhs_k || rhs_k) {                             // k-combining tip
+                    if (k_node >= 0) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);                // at most one
+                    if (lhs_k && rhs_k) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);             // k*k unsupported
+                    k_on_lhs = lhs_k;
+                    k_node = add_node(plan, d, inst->opcode);
+                    if (k_node < 0) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+                    JitVecNode* node = &plan->nodes[k_node];
+                    node->has_imm = false;
+                    int other = lhs_k ? b : a;                     // the non-k operand
+                    node->lhs = jb_operand(plan, chunk, entry_pc, back_edge_pc,
+                                            j_var, slot_owner, lit_ok, lit_val, other);
+                    if (node->lhs < 0) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);              // unresolvable inv
+                    if (node->lhs == k_node) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);        // self-loop guard
+                    node->rhs = -1;
+                    slot_owner[d] = k_node;                       // the tip owns its slot
+                    written |= 1ULL << d;
+                } else {
+                    int n = add_node(plan, d, inst->opcode);
+                    if (n < 0) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+                    JitVecNode* node = &plan->nodes[n];
+                    node->jb_jscalar = true;
+                    node->has_imm = imm;
+                    node->imm = imm ? b : 0;
+                    node->lhs = jb_operand(plan, chunk, entry_pc, back_edge_pc,
+                                            j_var, slot_owner, lit_ok, lit_val, a);
+                    if (!imm && inst->opcode != OP_NEG)
+                        node->rhs = jb_operand(plan, chunk, entry_pc, back_edge_pc,
+                                                j_var, slot_owner, lit_ok, lit_val, b);
+                    if (node->lhs < 0 || (!imm && inst->opcode != OP_NEG &&
+                                          node->rhs < 0)) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+                    if (node->lhs == k_node || node->rhs == k_node)
+                        do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);                            // k stays at the tip
+                    slot_owner[d] = n;
+                    written |= 1ULL << d;
+                }
+                break;
+            }
+            case OP_TABLE_SET: case OP_TABLE_SET_NUM: {          // the fill store
+                if (row_dst < 0) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);                    // no row to store into
+                if (d != row_dst) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);                   // wrong store base
+                if (a != k_var) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);                     // not counter-keyed
+                if (pc != body_end - 1) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);             // must be last op
+                if (b == k_var) {                                 // row[k] = k
+                    plan->jb_val_form = 1;
+                    plan->jb_inv_node = -1;
+                } else {
+                    int vn = jb_operand(plan, chunk, entry_pc, back_edge_pc,
+                                        j_var, slot_owner, lit_ok, lit_val, b);
+                    if (vn < 0) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);                     // unresolvable value
+                    if (k_node >= 0) {                            // combine form
+                        if (vn != k_node) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);          // k-node off the tip
+                        plan->jb_val_form = 2;
+                        plan->jb_inv_node = plan->nodes[vn].lhs;
+                        plan->nodes[vn].lhs = -1;                // consumed
+                    } else {                                     // f(j) fill
+                        plan->jb_val_form = 0;
+                        plan->jb_inv_node = vn;
+                    }
+                }
+                break;
+            }
+            default:
+                do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);                                    // keep the scalar tiers
+        }
+    }
+    if (row_dst < 0) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);                                // no row fetch at all
+    if (plan->jb_val_form == 2) {                                // validate the combine
+        if (k_node < 0 || plan->jb_inv_node < 0) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+        JitVecNode* kn = &plan->nodes[k_node];
+        if (kn->op != OP_MUL && kn->op != OP_ADD &&
+            kn->op != OP_SUB && kn->op != OP_DIV) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+    } else if (plan->jb_val_form == 0 && plan->jb_inv_node < 0) {
+        do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+    }
+
+    // outer end bound: trace the j FOR_INIT end temp to its writer
+    int jfi_pc = -1;
+    for (int p = entry_pc - 1; p >= region_lo; p--) {
+        if (chunk->code[p].opcode == OP_FOR_INIT &&
+            chunk->code[p].operands[0] == j_var) { jfi_pc = p; break; }
+    }
+    if (jfi_pc < 0) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+    int jend_t = chunk->code[jfi_pc].operands[1];
+    bool jend_const;
+    double jend_val = 0.0;
+    int jend_src;
+    if (!jam_resolve_bound(chunk, region_lo, jfi_pc, jend_t,
+                           &jend_const, &jend_val, &jend_src))
+        do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);                                            // unstable end bound
+    if (jend_const &&
+        (!(jend_val == (double)(long long)jend_val) ||
+         jend_val < -2147483647.0 || jend_val > 2147483647.0)) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);
+    if (!jend_const &&
+        !jam_slot_stable(chunk, entry_pc + 1, back_edge_pc, jend_src))
+        do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);                                            // end source clobbered
+
+    // nothing the kernel leaves stale may be read after the loop
+    written &= ~((1ULL << (j_var & 63)) | (1ULL << (k_var & 63)));
+    while (written) {
+        int s = __builtin_ctzll(written);
+        written &= written - 1;
+        if (jb_slot_read_after(chunk, exit_pc, region_hi, s))
+            do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);                                        // observable: decline
+    }
+
+    // committed: publish the jam-build plan
+    plan->shape = JIT_VECSHAPE_JAM_BUILD;
+    plan->jb_inner_var = k_var;
+    plan->jb_k_first_const = kf_const;
+    plan->jb_k_first_value = kf_val;
+    plan->jb_k_first_slot = kf_src;
+    plan->jb_k_last_const = kl_const;
+    plan->jb_k_last_value = kl_val;
+    plan->jb_k_last_slot = kl_src;
+    plan->jb_j_end_const = jend_const;
+    plan->jb_j_end_value = jend_val;
+    plan->jb_j_end_slot = jend_src;
+    plan->jb_n_hops = n_hops;
+    for (int h = 0; h < n_hops; h++) {
+        plan->jb_hop[h].dst = hop_dst[h];                        // final body dsts
+        plan->jb_hop[h].tbl = hop_tbl[h];
+        plan->jb_hop[h].key = hop_key[h];
+    }
+    plan->jb_base_slot = n_hops > 0 ? -1 : base_slot;
+    plan->jb_n_jnodes = 0;
+    for (int n = 0; n < plan->n_nodes && plan->jb_n_jnodes < JIT_VEC_MAX_NODES; n++)
+        if (plan->nodes[n].jb_jscalar)
+            plan->jb_jnode[plan->jb_n_jnodes++] = n;
+    if (plan->jb_n_jnodes > JB_MAX_JNODES) do { if (getenv("JB_DBG")) fprintf(stderr, "[jb] reject line %d\n", __LINE__); return false; } while (0);        // emitter budget
+    plan->jb_knode = (plan->jb_val_form == 2) ? k_node : -1;
+    plan->jb_k_on_lhs = k_on_lhs;
     plan->dst_tbl = -1;
     plan->acc_slot = -1;
     plan->hit_tbl = -1;
     plan->store_value_node = -1;
-    plan->g_lhs_node = plan->g_rhs_node = -1;
+    plan->store_rowbase = -1;
+    plan->n_srcs = 0;
+    plan->scalar_cost = 20;
+    plan->vector_cost = 24;
+    plan->n_min = 8;
+    plan->ok = true;
+    (void)exit_pc;
+    return true;
+}
+
+// classifies and validates the loop body; fills plan on success
+void vec_analyze_loop(BytecodeChunk* chunk, int entry_pc, int back_edge_pc,
+                      int exit_pc, int for_var_reg, int for_step_value,
+                      JitVecPlan* plan) {
+    vec_plan_reset(plan);
 
     // the escape shape is disjoint from the map/reduce family
     if (vec_match_escape(chunk, entry_pc, back_edge_pc, exit_pc,
@@ -1143,6 +2031,18 @@ void vec_analyze_loop(BytecodeChunk* chunk, int entry_pc, int back_edge_pc,
                              for_var_reg, for_step_value, plan))
         return;
 
+    // the nest-reduce shape covers a carried-accumulator row walk instead
+    vec_plan_reset(plan);                                    // jam may have left nodes
+    if (vec_match_nest_reduce(chunk, entry_pc, back_edge_pc, exit_pc,
+                             for_var_reg, for_step_value, plan))
+        return;
+
+    // the jam-build nest covers the construction-phase row-creation shape
+    vec_plan_reset(plan);                                    // nest may have left nodes
+    if (vec_match_jam_build(chunk, entry_pc, back_edge_pc, exit_pc,
+                            for_var_reg, for_step_value, plan))
+        return;
+
     // a counter with a known unit step is the only induction we support
     if (for_step_value != 1 && for_step_value != -1) return;
 
@@ -1151,11 +2051,11 @@ void vec_analyze_loop(BytecodeChunk* chunk, int entry_pc, int back_edge_pc,
     int  store_pc = -1;                                     // TABLE_SET pc, if any
     int  guard_pc = -1;                                     // JUMP_IF inside the body
     int  guard_skip = -1;                                   // pc the guard jumps to
-    int  cmp_pc = -1;                                        // producer of the guard operand
-    int  acc_pc = -1;                                        // accumulator update
-    int  hit_pc = -1;                                        // search hit producer
-    int  break_jmp_pc = -1;                                  // JUMP to exit inside body
-    int  cmp_dest = -1;                                       // slot holding the bool
+    int  cmp_pc = -1;                                       // producer of the guard operand
+    int  acc_pc = -1;                                       // accumulator update
+    int  hit_pc = -1;                                       // search hit producer
+    int  break_jmp_pc = -1;                                 // JUMP to exit inside body
+    int  cmp_dest = -1;                                     // slot holding the bool
     int  acc_slot = -1;
     int  hit_slot = -1;
     int  scalar_cost = 0;
@@ -1178,8 +2078,7 @@ void vec_analyze_loop(BytecodeChunk* chunk, int entry_pc, int back_edge_pc,
                 if (guard_pc >= 0 && hit_pc < 0) { hit_pc = pc; hit_slot = d; break; }
                 if (guard_pc >= 0 || store_pc >= 0) { broken = true; break; }
                 if (find_node(plan, d) >= 0) { broken = true; break; }  // overwritten temp
-                // pool constants never materialize as nodes: consumers fold
-                // them inline, keeping the node budget for real work
+                // pool constants never materialize as nodes
                 if (inst->opcode != OP_LOAD_NUM_IMM) {
                     int cidx = inst->operands[1];
                     if (cidx >= 0 && cidx < chunk->const_count &&
@@ -1210,10 +2109,33 @@ void vec_analyze_loop(BytecodeChunk* chunk, int entry_pc, int back_edge_pc,
             }
 
             case OP_TABLE_GET_NUM: case OP_TABLE_GET: {
-                if (b != for_var_reg) { broken = true; break; }
+                if (b != for_var_reg) {
+                    // invariant-keyed row fetch
+                    if (guard_pc >= 0 || store_pc >= 0 || acc_pc >= 0 ||
+                        hit_pc >= 0) { broken = true; break; }
+                    if (find_node(plan, d) >= 0) { broken = true; break; }
+                    if (!jam_slot_stable(chunk, entry_pc + 1, back_edge_pc - 1, b)
+                        || b == for_var_reg) { broken = true; break; }
+                    int base_node = -1;                    // prior hop?
+                    for (int q = 0; q < plan->n_nodes; q++)
+                        if (plan->nodes[q].is_rowbase &&
+                            plan->nodes[q].slot == a) base_node = q;
+                    if (base_node < 0) {                   // chain root: a
+                        if (a == for_var_reg) { broken = true; break; }  // live-in
+                        if (!jam_slot_stable(chunk, entry_pc + 1,
+                                             back_edge_pc - 1, a))
+                            { broken = true; break; }     // base not invariant
+                    }
+                    int i = add_node(plan, d, inst->opcode);
+                    if (i < 0) { broken = true; break; }
+                    plan->nodes[i].is_rowbase = true;
+                    plan->nodes[i].rb_base_node = base_node;
+                    plan->nodes[i].rb_key_slot = b;
+                    plan->nodes[i].src_tbl = base_node < 0 ? a : -1;
+                    break;
+                }
                 if (guard_pc >= 0) {
-                    // only a search hit may load after the guard: r = a[i]
-                    // right before the break; anything else bails
+                    // only a search hit may load after the guard
                     if (store_pc >= 0 || acc_pc >= 0 || hit_pc >= 0) { broken = true; break; }
                     int i = add_node(plan, d, inst->opcode);
                     if (i < 0) { broken = true; break; }
@@ -1227,7 +2149,12 @@ void vec_analyze_loop(BytecodeChunk* chunk, int entry_pc, int back_edge_pc,
                 int i = add_node(plan, d, inst->opcode);
                 if (i < 0) { broken = true; break; }
                 plan->nodes[i].is_load = true;
-                plan->nodes[i].src_tbl = a;                  // table slot feeding the load
+                int lb = -1;                       // base fetched via a chain?
+                for (int q = 0; q < plan->n_nodes; q++)
+                    if (plan->nodes[q].is_rowbase &&
+                        plan->nodes[q].slot == a) lb = q;
+                plan->nodes[i].rb_base_node = lb;  // -1: live-in frame table
+                plan->nodes[i].src_tbl = lb < 0 ? a : -1; // table slot feeding the load
                 plan->nodes[i].lhs = -1;
                 break;
             }
@@ -1437,8 +2364,7 @@ void vec_analyze_loop(BytecodeChunk* chunk, int entry_pc, int back_edge_pc,
         if (lhs_node < 0) return;
         int rhs_node = find_node(plan, ci->operands[2]);
         if (rhs_node < 0) {
-            // the compared literal never got a node (const folded at emit);
-            // only load/const/livein nodes are comparable, so reject others
+            // the compared literal never got a node (const folded at emit)
             Instruction* ri = &chunk->code[cmp_pc];
             (void)ri;
             return;
@@ -1456,6 +2382,7 @@ void vec_analyze_loop(BytecodeChunk* chunk, int entry_pc, int back_edge_pc,
     for (int i = 0; i < plan->n_nodes; i++) {
         JitVecNode* n = &plan->nodes[i];
         if (!n->is_load) continue;
+        if (n->src_tbl < 0) continue;               // chain-based load: no frame src
         int t = n->src_tbl;
         bool seen = false;
         for (int k = 0; k < n_srcs; k++)
@@ -1467,8 +2394,49 @@ void vec_analyze_loop(BytecodeChunk* chunk, int entry_pc, int back_edge_pc,
     }
     plan->n_srcs = n_srcs;
 
-    // the guard consumes the last cmp; make sure no store happens before it
-    // and that a guarded shape actually has its effect after the guard
+    // row-chain validation: hops form trees rooted at live-in tables
+    {
+        int chain_hops[JIT_VEC_MAX_NODES];                    // per node hop depth
+        for (int i = 0; i < plan->n_nodes; i++) {
+            JitVecNode* n = &plan->nodes[i];
+            chain_hops[i] = 0;
+            if (!n->is_rowbase) continue;
+            if (n->rb_base_node >= 0) {
+                if (!plan->nodes[n->rb_base_node].is_rowbase)
+                    return;                                  // base is not a hop
+                chain_hops[i] = chain_hops[n->rb_base_node] + 1;
+            }
+            if (chain_hops[i] >= JIT_VEC_ROWCHAIN_HOPS) return;   // chain too deep
+            if (n->rb_key_slot == for_var_reg) return;        // key is the counter
+        }
+        for (int i = 0; i < plan->n_nodes; i++) {
+            JitVecNode* n = &plan->nodes[i];
+            if (n->is_rowbase) continue;
+            if (n->lhs >= 0 && plan->nodes[n->lhs].is_rowbase) return;
+            if (n->rhs >= 0 && plan->nodes[n->rhs].is_rowbase) return;
+        }
+        if (plan->store_value_node >= 0 &&
+            plan->nodes[plan->store_value_node].is_rowbase)
+            return;                                            // storing a table
+        // the counter induction only models whole ascending counters
+        for (int i = 0; i < plan->n_nodes; i++)
+            if (plan->nodes[i].is_counter && for_step_value == -1) return;
+        // distinct chain rows feeding loads
+        for (int i = 0; i < plan->n_nodes; i++) {
+            JitVecNode* n = &plan->nodes[i];
+            if (!n->is_load || n->rb_base_node < 0) continue;
+            int dup = -1;
+            for (int k = 0; k < plan->n_rb_loads; k++)
+                if (plan->rb_load_node[k] == n->rb_base_node) dup = k;
+            if (dup < 0) {
+                if (plan->n_rb_loads >= 2) return;             // out of base gprs
+                plan->rb_load_node[plan->n_rb_loads++] = n->rb_base_node;
+            }
+        }
+        if (n_srcs + plan->n_rb_loads > 2) return;   // two base pointers total
+    }
+
+    // the guard consumes the last cmp
     plan->shape = -1;
     if (guard_pc >= 0) {
         if (store_pc >= 0) {                                 // guard must skip to the store
@@ -1516,7 +2484,16 @@ void vec_analyze_loop(BytecodeChunk* chunk, int entry_pc, int back_edge_pc,
 
     // destination table and aliasing rules
     if (store_pc >= 0) {
-        plan->dst_tbl = chunk->code[store_pc].operands[0];
+        int dslot = chunk->code[store_pc].operands[0];
+        int srb = -1;                             // store base via a chain?
+        for (int q = 0; q < plan->n_nodes; q++)
+            if (plan->nodes[q].is_rowbase && plan->nodes[q].slot == dslot) srb = q;
+        if (srb >= 0) {
+            plan->store_rowbase = srb;            // resolved once at entry
+            plan->dst_tbl = -1;                   // not a live-in frame table
+        } else {
+            plan->dst_tbl = dslot;
+        }
         bool dst_is_src = false;
         for (int k = 0; k < n_srcs; k++)
             if (plan->src_tbls[k] == plan->dst_tbl) dst_is_src = true;

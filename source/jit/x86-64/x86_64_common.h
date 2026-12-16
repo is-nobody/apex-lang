@@ -172,6 +172,90 @@ static inline void x86_emit_movsd_load_idx8_bx(CodeBuf* b, int xmm, int base, in
     if (need_disp) emit_u8(b, 0);
 }
 
+// emits vmovsd [base+disp32], xmm — store scalar double (VEX.128.F2.0F.W0 11 /r)
+static inline void x86_emit_vmovsd_store_base(CodeBuf* b, int base, int xmm, int32_t disp) {
+    emit_u8(b, 0xC4);
+    emit_u8(b, (uint8_t)((((xmm >> 3) ^ 1) << 7) | (1 << 6) |
+                         (((base >> 3) ^ 1) << 5) | 0x01));
+    emit_u8(b, 0x7B);                                      // W0, vvvv=1111, L0, pp=F2
+    emit_u8(b, 0x11);
+    emit_u8(b, 0x80 | ((xmm & 7) << 3) | (base & 7));
+    emit_i32(b, disp);
+}
+
+// emits vmovsd xmm, [base+disp32] — load scalar double (VEX.128.F2.0F.W0 10 /r)
+static inline void x86_emit_vmovsd_load_base(CodeBuf* b, int base, int xmm, int32_t disp) {
+    emit_u8(b, 0xC4);
+    emit_u8(b, (uint8_t)((((xmm >> 3) ^ 1) << 7) | (1 << 6) |
+                         (((base >> 3) ^ 1) << 5) | 0x01));
+    emit_u8(b, 0x7B);                                      // W0, vvvv=1111, L0, pp=F2
+    emit_u8(b, 0x10);
+    emit_u8(b, 0x80 | ((xmm & 7) << 3) | (base & 7));
+    emit_i32(b, disp);
+}
+
+// emits vmovsd xmm, [rip+disp32]; returns the disp32 patch site
+static inline size_t x86_emit_vmovsd_load_rip(CodeBuf* b, int xmm) {
+    emit_u8(b, 0xC4);
+    emit_u8(b, (uint8_t)((((xmm >> 3) ^ 1) << 7) | (1 << 6) | (1 << 5) | 0x01));
+    emit_u8(b, 0x7B);
+    emit_u8(b, 0x10);
+    emit_u8(b, 0x05 | ((xmm & 7) << 3));
+    size_t at = b->len;
+    emit_i32(b, 0);
+    return at;
+}
+
+// emits vmovq gpr64, xmm — move scalar bits out of the sse domain (VEX.128.66.0F.W1 7E)
+static inline void x86_emit_vmovq_gpr_xmm(CodeBuf* b, int gpr, int xmm) {
+    emit_u8(b, 0xC4);
+    emit_u8(b, (uint8_t)((((xmm >> 3) ^ 1) << 7) | (1 << 6) |
+                         (((gpr >> 3) ^ 1) << 5) | 0x01));
+    emit_u8(b, 0x80 | (0xF << 3) | 0x01);                 // W1, vvvv=1111, L0, pp=66
+    emit_u8(b, 0x7E);
+    emit_u8(b, 0xC0 | ((xmm & 7) << 3) | (gpr & 7));
+}
+
+// emits vmovq xmm, gpr64 — move scalar bits into the sse domain (VEX.128.66.0F.W1 6E)
+static inline void x86_emit_vmovq_xmm_gpr(CodeBuf* b, int xmm, int gpr) {
+    emit_u8(b, 0xC4);
+    emit_u8(b, (uint8_t)((((xmm >> 3) ^ 1) << 7) | (1 << 6) |
+                         (((gpr >> 3) ^ 1) << 5) | 0x01));
+    emit_u8(b, 0x80 | (0xF << 3) | 0x01);                 // W1, vvvv=1111, L0, pp=66
+    emit_u8(b, 0x6E);
+    emit_u8(b, 0xC0 | ((xmm & 7) << 3) | (gpr & 7));
+}
+
+// emits vsubsd/vaddsd/vmulsd xmm_dst, xmm_dst, xmm_src (VEX.128.F2.0F.W0, in place)
+static inline void x86_emit_vsse_arith_rr(CodeBuf* b, uint8_t op, int dst, int src) {
+    emit_u8(b, 0xC4);
+    emit_u8(b, (uint8_t)((((dst >> 3) ^ 1) << 7) | (1 << 6) |
+                         (((src >> 3) ^ 1) << 5) | 0x01));
+    emit_u8(b, (uint8_t)(((~dst & 0xF) << 3) | 0x03));     // W0, vvvv=~dst, L0, pp=F2
+    emit_u8(b, op);
+    emit_u8(b, 0xC0 | ((dst & 7) << 3) | (src & 7));
+}
+
+// emits vcvttsd2si gpr64, xmm (VEX.128.F2.0F.W1 2C /r)
+static inline void x86_emit_vcvttsd2si_gpr64(CodeBuf* b, int gpr, int xmm) {
+    emit_u8(b, 0xC4);
+    emit_u8(b, (uint8_t)((((gpr >> 3) ^ 1) << 7) | (1 << 6) |
+                         (((xmm >> 3) ^ 1) << 5) | 0x01));
+    emit_u8(b, 0x80 | (0xF << 3) | 0x03);                 // W1, vvvv=1111, L0, pp=F2
+    emit_u8(b, 0x2C);
+    emit_u8(b, 0xC0 | ((gpr & 7) << 3) | (xmm & 7));
+}
+
+// emits vucomisd xmm_a, xmm_b — same flag semantics as the legacy form
+static inline void x86_emit_vucomisd_rr(CodeBuf* b, int a, int bb) {
+    emit_u8(b, 0xC4);
+    emit_u8(b, (uint8_t)((((a >> 3) ^ 1) << 7) | (1 << 6) |
+                         (((bb >> 3) ^ 1) << 5) | 0x01));
+    emit_u8(b, 0x79);                                      // W0, vvvv=1111, L0, pp=66
+    emit_u8(b, 0x2E);
+    emit_u8(b, 0xC0 | ((a & 7) << 3) | (bb & 7));
+}
+
 // emits <op>sd xmm_dst, [rbp+disp32] — scalar-double op with memory source
 static inline void x86_emit_sse_arith_mem(CodeBuf* b, uint8_t op,
                                            int xmm_dst, int32_t disp) {
