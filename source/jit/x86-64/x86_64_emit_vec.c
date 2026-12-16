@@ -5,7 +5,7 @@
 
 #include "x86_64_emit_internal.h"
 #include "jit_vec.h"
-#include "vm.h"
+#include "vm_value.h"
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>

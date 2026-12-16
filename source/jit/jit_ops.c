@@ -5,6 +5,9 @@
 
 #include "jit_ops.h"
 #include "jit.h"
+#include "vm_value.h"
+#include "vm_table.h"
+#include "vm.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

@@ -69,8 +69,8 @@ endif()
 if(APEX_ASM_VM_AVAILABLE)
     # the assembler only needs to exist on hosts that build the asm vm
     enable_language(ASM OPTIONAL)
-    list(APPEND APEX_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/source/core/vm_asm_x86-64.S")
-    set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/source/core/vm_asm_x86-64.S"
+    list(APPEND APEX_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/source/vm/vm_asm_x86-64.S")
+    set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/source/vm/vm_asm_x86-64.S"
                                 PROPERTIES LANGUAGE ASM)
     message(STATUS "VM dispatcher: ASM x86-64 VM")
 else()

@@ -11,7 +11,7 @@
 #include "ast.h"
 #include "bytecode.h"
 #include "codegen.h"
-#include "vm.h"
+#include "vm_value.h"
 #include <stdbool.h>
 #include <stdarg.h>
 

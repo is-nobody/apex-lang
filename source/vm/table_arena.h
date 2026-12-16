@@ -6,7 +6,7 @@
 #ifndef APEX_TABLE_ARENA_H
 #define APEX_TABLE_ARENA_H
 
-#include "vm.h"
+#include "vm_table.h"
 
 // returns a cache-line-aligned block fit for one table header
 Table* apex_table_alloc(void);

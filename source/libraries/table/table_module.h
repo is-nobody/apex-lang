@@ -6,7 +6,7 @@
 #ifndef TABLE_MODULE_H
 #define TABLE_MODULE_H
 
-#include "vm.h"
+#include "vm_value.h"
 
 // dispatcher for table module built-in functions
 bool table_call_builtin(VM* vm, const char* name, int arg_count, Value* args, Value* result);

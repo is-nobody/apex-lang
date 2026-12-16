@@ -6,7 +6,7 @@
 #ifndef NETWORK_MODULE_H
 #define NETWORK_MODULE_H
 
-#include "vm.h"
+#include "vm_value.h"
 
 // dispatcher for network module built-in functions
 bool network_call_builtin(VM* vm, const char* name, int arg_count, Value* args, Value* result);

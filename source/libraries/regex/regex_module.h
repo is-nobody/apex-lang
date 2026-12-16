@@ -6,7 +6,7 @@
 #ifndef REGEX_MODULE_H
 #define REGEX_MODULE_H
 
-#include "vm.h"
+#include "vm_value.h"
 
 // dispatcher for regex module built-in functions
 bool regex_call_builtin(VM* vm, const char* name, int arg_count, Value* args, Value* result);

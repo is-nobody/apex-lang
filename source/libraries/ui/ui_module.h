@@ -6,7 +6,10 @@
 #ifndef UI_MODULE_H
 #define UI_MODULE_H
 
-#include "vm.h"
+#include "vm_value.h"
+
+// opaque ui backend context, owned by the apex-ui library
+struct UiContext;
 
 // dispatcher entry from the vm
 bool ui_call_builtin(VM* vm, const char* name, int arg_count, Value* args, Value* result);

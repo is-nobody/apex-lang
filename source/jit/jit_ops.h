@@ -6,7 +6,8 @@
 #ifndef APEX_JIT_OPS_H
 #define APEX_JIT_OPS_H
 
-#include "vm.h"
+#include "vm_value.h"
+#include "vm_string.h"
 #include "bytecode.h"
 #include "jit.h"
 #include <stdbool.h>

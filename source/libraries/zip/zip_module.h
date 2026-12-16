@@ -6,7 +6,7 @@
 #ifndef ZIP_MODULE_H
 #define ZIP_MODULE_H
 
-#include "vm.h"
+#include "vm_value.h"
 
 // dispatcher for zip module built-in functions
 bool zip_call_builtin(VM* vm, const char* name, int arg_count, Value* args, Value* result);

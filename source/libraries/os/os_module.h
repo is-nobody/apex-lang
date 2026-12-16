@@ -6,7 +6,7 @@
 #ifndef OS_MODULE_H
 #define OS_MODULE_H
 
-#include "vm.h"
+#include "vm_value.h"
 
 // dispatcher for os module built-in functions
 bool os_call_builtin(VM* vm, const char* name, int arg_count, Value* args, Value* result);

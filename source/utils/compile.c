@@ -10,7 +10,6 @@
 #include "ast.h"
 #include "bytecode.h"
 #include "codegen.h"
-#include "vm.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

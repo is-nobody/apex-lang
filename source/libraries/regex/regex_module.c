@@ -4,6 +4,10 @@
 // MIT license
 
 #include "regex_module.h"
+#include "vm_value.h"
+#include "vm_string.h"
+#include "vm_table.h"
+#include "vm_future.h"
 #include "vm.h"
 #include <string.h>
 #include <stdlib.h>

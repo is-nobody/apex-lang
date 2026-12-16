@@ -4,7 +4,8 @@
 // MIT license
 
 #include "table_module.h"
-#include "vm.h"
+#include "vm_value.h"
+#include "vm_table.h"
 #include "array_arena.h"
 #include <string.h>
 #include <stdio.h>

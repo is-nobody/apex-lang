@@ -6,7 +6,7 @@
 #ifndef JSON_MODULE_H
 #define JSON_MODULE_H
 
-#include "vm.h"
+#include "vm_value.h"
 
 // dispatcher for json module built-in functions
 bool json_call_builtin(VM* vm, const char* name, int arg_count, Value* args, Value* result);

@@ -4,6 +4,9 @@
 // MIT license
 
 #include "apex_api.h"
+#include "vm_value.h"
+#include "vm_string.h"
+#include "vm_table.h"
 #include "vm.h"
 #include "tokenizer.h"
 #include "parser.h"

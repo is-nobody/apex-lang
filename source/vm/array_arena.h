@@ -6,7 +6,7 @@
 #ifndef APEX_ARRAY_ARENA_H
 #define APEX_ARRAY_ARENA_H
 
-#include "vm.h"
+#include "vm_value.h"
 
 // allocates a block holding at least `slots` value slots (32-byte aligned)
 Value* apex_array_alloc(int slots);

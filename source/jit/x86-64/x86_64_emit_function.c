@@ -4,9 +4,12 @@
 // MIT license
 
 #include "x86_64_emit_internal.h"
+#include "vm_value.h"
+#include "vm_string.h"
 #include "vm.h"
 #include <stddef.h>
 #include <string.h>
+
 // callee-saved gprs usable as slot pockets on all supported abis (exported for call handlers)
 const int x86_gpr_pocket_regs[X86_N_GPR_POCKETS] = {
     X86_RBX, X86_R12, X86_R13, X86_R14, X86_R15

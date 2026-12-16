@@ -5,7 +5,7 @@
 
 #define _USE_MATH_DEFINES
 #include "math_module.h"
-#include "vm.h"
+#include "vm_value.h"
 #include <math.h>
 #include <float.h>
 #include <string.h>

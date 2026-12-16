@@ -5,6 +5,9 @@
 
 #include "x86_64_emit_internal.h"
 #include "jit_ops.h"
+#include "vm_value.h"
+#include "vm_string.h"
+#include "vm_table.h"
 #include "vm.h"
 #include <stddef.h>
 #include <string.h>

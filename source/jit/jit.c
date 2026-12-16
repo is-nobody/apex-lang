@@ -5,6 +5,8 @@
 
 #include "jit_internal.h"
 #include "jit_ops.h"
+#include "vm_value.h"
+#include "vm_table.h"
 #include "vm.h"
 #include "array_arena.h"
 #include <stdint.h>

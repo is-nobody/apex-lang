@@ -4,6 +4,8 @@
 // MIT license
 
 #include "zip_module.h"
+#include "vm_value.h"
+#include "vm_future.h"
 #include "vm.h"
 #include <stdio.h>
 #include <stdlib.h>

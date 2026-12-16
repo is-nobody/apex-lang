@@ -7,6 +7,8 @@
 #define _CRT_RAND_S
 #endif
 #include "crypto_module.h"
+#include "vm_value.h"
+#include "vm_string.h"
 #include "vm.h"
 #include <stdio.h>
 #include <stdlib.h>

@@ -9,6 +9,9 @@
 #include "x86_64_common.h"
 #include "x86_64_abi.h"
 #include "jit_internal.h"
+#include "vm_value.h"
+#include "vm_string.h"
+#include "vm_table.h"
 #include "vm.h"
 
 #include <stdio.h>

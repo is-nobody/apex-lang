@@ -4,6 +4,9 @@
 // MIT license
 
 #include "string_module.h"
+#include "vm_value.h"
+#include "vm_string.h"
+#include "vm_table.h"
 #include "vm.h"
 #include <string.h>
 #include <ctype.h>
