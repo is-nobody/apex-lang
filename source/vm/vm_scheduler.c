@@ -310,6 +310,7 @@ void vm_context_enter(VM* vm, FutureObject* task) {
     vm->call_depth     = task->saved_call_depth;       // restore saved call depth
     vm->iterator_stack = task->saved_iters;            // point at coroutine's numeric loop storage
     vm->iterator_depth = task->saved_iter_depth;       // restore numeric loop depth
+    VM_SYNC_ITER_TOP(vm);
     vm->table_iters    = task->saved_table_iters;      // point at coroutine's table iterator storage
     vm->table_iter_depth = task->saved_table_iter_depth;  // restore table iterator depth
 }
@@ -501,6 +502,7 @@ bool vm_drive_until(VM* vm, Value target, Value* out_result) {
     vm_context_restore(vm, &saved_ctx);                 // restore caller's pool
     vm->current_task = saved_task;                      // restore caller's task mode
     vm->iterator_depth = saved_iter_depth;
+    VM_SYNC_ITER_TOP(vm);
     vm->table_iter_depth = saved_titer;
 
     if (fut->state == 1) {                              // resolved
@@ -633,6 +635,7 @@ int vm_call_sync(VM* vm, Value* dst, int func_idx, int arg_count) {
     vm_context_restore(vm, &saved_ctx);                 // back to the caller's context
     vm->current_task = saved_task;
     vm->iterator_depth = saved_iter_depth;
+    VM_SYNC_ITER_TOP(vm);
     vm->table_iter_depth = saved_titer_depth;
     free(live_pool);
 

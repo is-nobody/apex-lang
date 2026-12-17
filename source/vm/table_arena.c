@@ -15,6 +15,9 @@
 #define TARENA_CACHE_BYTES ((size_t)1 << 20)    // free-list cap
 #define TARENA_MAX_SLABS   4096                 // 8 GiB of headers, hard stop
 
+// per-thread magazine depth
+#define TMAG_CAP 16
+
 typedef struct TSlab {
     uint8_t* base;                              // 2 MiB-aligned slab start
     size_t    used;                             // bump offset inside slab
@@ -25,7 +28,11 @@ static TSlab   g_slabs[TARENA_MAX_SLABS];       // every arena slab (static:
 static int      g_nslabs;                       //   freed headers are only
 static Table*   g_free;                         //   ever linked through the
 static size_t   g_cached;                       //   blocks themselves)
-static Table**  g_free_tail = &g_free;          // FIFO: reuse in order
+static Table**  g_free_tail = &g_free;           // FIFO: reuse in order
+
+// per-thread magazine
+static __thread Table* t_mag_head;
+static __thread int    t_mag_count;
 
 // maps one 2 MiB-aligned slab and advises it hugepage-backed
 static uint8_t* table_slab_new(void) {
@@ -35,7 +42,7 @@ static uint8_t* table_slab_new(void) {
     if (raw == MAP_FAILED) return NULL;
     uintptr_t start = ((uintptr_t)raw + a - 1) & ~(uintptr_t)(a - 1);
     if ((void*)start != (void*)raw)
-        munmap((void*)raw, (size_t)((uintptr_t)start - (uintptr_t)raw));
+        munmap(raw, (size_t)((uintptr_t)start - (uintptr_t)raw));
     uintptr_t end = start + a;
     munmap((void*)end, (size_t)((uintptr_t)(raw + a * 2) - end));
     madvise((void*)start, a, MADV_HUGEPAGE);
@@ -52,50 +59,74 @@ static bool table_slab_member(const void* p) {
     return false;                               // came from malloc
 }
 
-Table* apex_table_alloc(void) {
+// refills the thread magazine under the arena lock
+static void tmag_refill(void) {
+    Table* head = NULL;
+    Table* tail = NULL;
+    Table* t = NULL;
+    int n = 0;
     pthread_mutex_lock(&g_lock);
-    Table* t = g_free;                          // cached header: recycle
-    if (t) {
-        Table* next = *(Table**)t;              // link rides in the block
-        g_free = next;
-        if (!g_free) g_free_tail = &g_free;     // list drained: reset tail
-        g_cached -= TARENA_STRIDE;
-        pthread_mutex_unlock(&g_lock);
-        return t;
+    while (n < TMAG_CAP) {
+        if (g_free != NULL) {                   // cached header: recycle
+            t = g_free;
+            g_free = *(Table**)t;               // link rides in the block
+            if (g_free == NULL) g_free_tail = &g_free;   // list drained
+            g_cached -= TARENA_STRIDE;
+        } else if (g_nslabs > 0 &&
+                   g_slabs[g_nslabs - 1].used + TARENA_STRIDE <= TARENA_SLAB_SIZE) {
+            TSlab* s = &g_slabs[g_nslabs - 1];  // bump from the newest slab
+            t = (Table*)(s->base + s->used);
+            s->used += TARENA_STRIDE;
+        } else {
+            uint8_t* b = table_slab_new();      // every slab full: new one
+            if (b == NULL || g_nslabs >= TARENA_MAX_SLABS) {
+                if (b != NULL) munmap(b, TARENA_SLAB_SIZE);   // unused mapping
+                break;
+            }
+            g_slabs[g_nslabs].base = b;         // register, then bump
+            g_slabs[g_nslabs].used = TARENA_STRIDE;
+            g_nslabs++;
+            t = (Table*)b;
+        }
+        *(Table**)t = head;                     // prepend to the magazine
+        head = t;
+        if (tail == NULL) tail = t;
+        n++;
     }
-    // bump from the newest slab with room
-    if (g_nslabs > 0 &&
-        g_slabs[g_nslabs - 1].used + TARENA_STRIDE <= TARENA_SLAB_SIZE) {
-        TSlab* s = &g_slabs[g_nslabs - 1];
-        Table* t2 = (Table*)(s->base + s->used);
-        s->used += TARENA_STRIDE;
-        pthread_mutex_unlock(&g_lock);
-        return t2;
-    }
-    uint8_t* b = table_slab_new();              // every slab full: new one
-    if (!b || g_nslabs >= TARENA_MAX_SLABS) {   // out of slabs (or slots)
-        pthread_mutex_unlock(&g_lock);
-        if (b) munmap(b, TARENA_SLAB_SIZE);     // unused mapping: return it
-        return (Table*)malloc(sizeof(Table));   // degrade to malloc
-    }
-    g_slabs[g_nslabs].base = b;                 // register, then bump
-    g_slabs[g_nslabs].used = TARENA_STRIDE;
-    g_nslabs++;
     pthread_mutex_unlock(&g_lock);
-    return (Table*)b;
+    t_mag_head = head;
+    t_mag_count = n;
+}
+
+Table* apex_table_alloc(void) {
+    if (t_mag_count == 0) {
+        tmag_refill();                          // one locked refill per batch
+        if (t_mag_count == 0)                   // arenas exhausted: degrade
+            return (Table*)malloc(sizeof(Table));
+    }
+    Table* t = t_mag_head;                      // common path: no lock
+    t_mag_head = *(Table**)t;
+    t_mag_count--;
+    return t;
 }
 
 void apex_table_free(Table* table) {
     if (!table) return;
-    pthread_mutex_lock(&g_lock);
-    if (!table_slab_member(table)) {             // malloc fallback block
-        pthread_mutex_unlock(&g_lock);
-        free(table);                             // release to the system
+    if (t_mag_count < TMAG_CAP) {               // common path: no lock, no scan
+        *(Table**)table = t_mag_head;
+        t_mag_head = table;
+        t_mag_count++;
         return;
     }
-    if (g_cached < TARENA_CACHE_BYTES) {         // cache under cap: keep
-        *(Table**)table = NULL;                  // tail link terminates
-        *g_free_tail = table;                    // FIFO push at the tail
+    pthread_mutex_lock(&g_lock);                // magazine full: park one
+    if (!table_slab_member(table)) {            // malloc fallback block
+        pthread_mutex_unlock(&g_lock);
+        free(table);                            // release to the system
+        return;
+    }
+    if (g_cached < TARENA_CACHE_BYTES) {        // cache under cap: keep
+        *(Table**)table = NULL;                 // tail link terminates
+        *g_free_tail = table;                   // FIFO push at the tail
         g_free_tail = (Table**)table;
         g_cached += TARENA_STRIDE;
         pthread_mutex_unlock(&g_lock);

@@ -132,48 +132,77 @@ vm_math_amd64_handles:
     .type   vm_asm_x86_64_run, @function
 vm_asm_x86_64_run:
     push   %rbx
+    push   %rbp                        # the kernel caches the code base in rbp
     push   %r12
     push   %r13
     push   %r14
     push   %r15
+    push   %rax                        # alignment pad: keep rsp 16-aligned in the body
     mov    %rdi, %r14                  # r14 = VM*
     mov    %rsi, %rbx                  # rbx = ip
     vzeroupper                         # clean AVX state left by C code
     mov    VM_registers(%r14), %r15
+    mov    VM_code(%r14), %rbp         # code base: reused by every jump target
     movabs $QNAN_BITS, %rsi            # constants cached in volatile regs
     lea    .Lopcode_table(%rip), %r13  # r13 = dispatch table
 .Ldispatch:
+    # entry point only: per-slice, not per-instruction, so the shared site
+    # costs nothing here
     mov    (%rbx), %eax                # opcode
-    mov    (%r13,%rax,8), %rax
-    jmp    *%rax
+    jmp    *(%r13,%rax,8)
 .Ldone:
     mov    %rbx, %rax                  # return ip for the C loop
+    add    $8, %rsp                    # drop the alignment pad
     pop    %r15
     pop    %r14
     pop    %r13
     pop    %r12
+    pop    %rbp                        # restore the caller's rbp
     pop    %rbx
     ret
     .size   vm_asm_x86_64_run, .-vm_asm_x86_64_run
 
+# dispatch — decode and jump to the next handler. replicated at every call
+# site instead of shared: each instantiation gets its own indirect jump and
+# therefore its own btb entry, so opcode transitions stop aliasing through one
+# history slot
+    .macro DISPATCH
+    mov    (%rbx), %eax                # dispatch from the jump target
+    jmp    *(%r13,%rax,8)
+    .endm
+
 # nexti — advance one 16-byte instruction, decode, dispatch
     .macro NEXTI
     add    $16, %rbx
-    jmp    .Ldispatch
-    .endm
+    mov    (%rbx), %eax
+    jmp    *(%r13,%rax,8)     # own dispatch site per handler: own btb slot,
+    .endm                      # a cycling opcode mix stops aliasing one entry
 
-# try_jit_loop — at a potential native-loop entry
+# try_jit_loop — at a potential native-loop entry. the entry bitmap gates
+# the c bridge call: pcs the jit does not cover (the common case once a jit
+# exists) cost one bit test instead of a full c call that returns null
     .macro TRY_JIT_LOOP
 # ifdef APEX_JIT_ENABLED
-    mov    VM_jit(%r14), %rax
-    test   %rax, %rax
+    cmpq   $0, VM_jit(%r14)                   # one fused memory compare gates
     jz     9f                                # no jit: scalar path
+    mov    VM_jit_loop_bitmap(%r14), %rax    # one bit per pc, set = covered
+    test   %rax, %rax
+    jz     9f                                # no native loops at all
+    mov    %rbx, %rcx
+    sub    %rbp, %rcx
+    sar    $4, %rcx                          # pc
+    mov    %rcx, %rdx
+    shr    $6, %rdx                          # word index
+    mov    (%rax,%rdx,8), %rdx               # bitmap word
+    bt     %rcx, %rdx                        # CF = bit[pc & 63]
+    jnc    9f                                # not a loop entry: skip the call
     sub    $16, %rsp                         # keep the c stack 16-aligned
     mov    %rsi, (%rsp)                      # home the QNAN constant
     vzeroupper
     mov    %r14, %rdi                        # vm
     mov    %rbx, %rsi                        # ip
     call   vm_asm_jit_loop_bridge@PLT
+    movabs $QNAN_BITS, %rsi            # rsi is clobbered by the c call above
     mov    (%rsp), %rsi                      # restore the kernel constant
     add    $16, %rsp
     test   %rax, %rax
@@ -182,60 +211,63 @@ vm_asm_x86_64_run:
     mov    VM_registers(%r14), %r15          # reload regs (pool may move)
     cmpb   $0, VM_running(%r14)
     je     .Ldone                            # the native loop stopped the vm
-    jmp    .Ldispatch
+    mov    (%rbx), %eax                # dispatch from the jump target
+    jmp    *(%r13,%rax,8)
 9:
 # endif
     .endm
 
-# shared helper subroutines (.Ldec_ref/.Linc_ref/.Ltable_eq/.Lstr_eq/...)
-# and data constants (.Lone/.Lzero/.Lc_load_factor)
+# shared helper subroutines and data constants
 #include "vm_asm_helpers.inc"
 
-
-# handler template macros, instantiated below in opcode order
-# binop \NAME \INS — binary register math
+# handler template macros, instantiated below in opcode order binop \NAME \INS
     .macro BINOP NAME, INS
 .Lop_\NAME:
     movl   4(%rbx), %r9d                    # dst
     movl   8(%rbx), %ecx                    # a
     movl   12(%rbx), %edx                   # b
-    vmovsd (%r15,%rcx,8), %xmm0
-    vmovsd (%r15,%rdx,8), %xmm1
-    mov    (%r15,%rcx,8), %r10              # av
+    vmovsd (%r15,%rcx,8), %xmm0             # a — memory form, no gpr detour
+    \INS   (%r15,%rdx,8), %xmm0, %xmm0     # xmm0 = a OP b (b fused load)
+    # one self-compare sieves NaN results out: unordered sets PF, and a
+    # plain result falls straight into the store with no taken jump
+    vucomisd %xmm0, %xmm0
+    jp     .Lnan_\NAME                      # rare: classify below
+    mov    (%r15,%r9,8), %rcx               # old value — test copy only
+    and    %rsi, %rcx                       # rsi is the mask itself
+    cmp    %rsi, %rcx
+    je     .Ldecold_\NAME                   # rare: tagged old -> deferred store
+    vmovsd %xmm0, (%r15,%r9,8)              # regs[dst] = result, straight from xmm
+    NEXTI
+.Ldecold_\NAME:                             # old was heap; slot still untouched
+    mov    (%r15,%r9,8), %rdi               # re-read the old value before storing
+    vmovq  %xmm0, %r12                      # park the result across the call
+    call   .Ldec_ref
+    movabs $QNAN_BITS, %rsi                 # the call clobbers the constant
+    mov    %r12, (%r15,%r9,8)
+    NEXTI
+.Lnan_\NAME:                                # cold: the result is NaN
+    vmovq  %xmm0, %r12                      # raw NaN bits
+    mov    (%r15,%rcx,8), %r10              # av — indices still live here
     or     (%r15,%rdx,8), %r10              # av|bv
-    \INS   %xmm1, %xmm0, %xmm0              # xmm0 = a OP b
-    vmovq  %xmm0, %r12                      # raw result bits
-    mov    %rsi, %rax
-    mov    %r12, %rcx
-    and    %rax, %rcx
-    cmp    %rax, %rcx
-    je     .Lnan_first_\NAME                # nan bits -> classify
-    jmp    .Lstore_\NAME                    # plain result -> store
-.Lnan_first_\NAME:
-    mov    %r10, %rcx
-    and    %rax, %rcx                       # (a|b) & QNAN
-    cmp    %rax, %rcx
+    and    %rsi, %r10                       # (av|bv) & QNAN
+    cmp    %rsi, %r10
     jne    .Lnan_reenc_\NAME                # != QNAN: plain operands -> tag NaN
     movabs $TAG_NONE_ENC, %r12              # tagged operand -> NONE
-    jmp    .Lstore_\NAME
+    jmp    .Lnan_store_\NAME
 .Lnan_reenc_\NAME:
     mov    %r12, %rcx
     shr    $63, %rcx                        # sign bit of hardware NaN
     movabs $TAG_NAN_ENC, %r12
     or     %rcx, %r12                       # TAG_NAN pattern with sign
-    jmp    .Lstore_\NAME
-.Lstore_\NAME:
-    lea    (%r15,%r9,8), %rdi               # &regs[dst]
-    mov    (%rdi), %rcx                     # old value
-    mov    %rsi, %rax
-    and    %rax, %rcx
-    cmp    %rax, %rcx
-    jne    .Lcommit_\NAME                   # old plain -> skip decref
-    mov    (%rdi), %rdi                     # old value (rdi still &regs[dst])
-.Ldec_\NAME:
-    call   .Ldec_ref                         # rdi = old tagged value
-.Lcommit_\NAME:
-    mov    %r12, (%r15,%r9,8)               # regs[dst] = result bits
+.Lnan_store_\NAME:
+    mov    (%r15,%r9,8), %rdi               # old value — re-read, slot untouched
+    mov    %rdi, %r10
+    and    %rsi, %r10
+    cmp    %rsi, %r10
+    jne    1f                               # plain old: store only
+    call   .Ldec_ref                        # rdi = tagged old
+    movabs $QNAN_BITS, %rsi                 # the call clobbers the constant
+1:  mov    %r12, (%r15,%r9,8)
     NEXTI
     .endm
 
@@ -245,51 +277,53 @@ vm_asm_x86_64_run:
     movl   4(%rbx), %r9d                    # dst
     movl   8(%rbx), %ecx                    # a
     movl   12(%rbx), %edx                   # imm
-    mov    (%r15,%rcx,8), %r10              # av bits
-    vmovq  %r10, %xmm0
+    vmovsd (%r15,%rcx,8), %xmm0             # a — memory form, no gpr detour
     vcvtsi2sdl %edx, %xmm2, %xmm2          # xmm2 = (double)imm
     \INS   %xmm2, %xmm0, %xmm0             # xmm0 = a OP imm
-    vmovq  %xmm0, %r12
-    mov    %rsi, %rax
-    mov    %r12, %rcx
-    and    %rax, %rcx
-    cmp    %rax, %rcx
-    je     .Lnan_first_\NAME
-    jmp    .Lstore_\NAME
-.Lnan_first_\NAME:
-    mov    %r10, %rcx
-    and    %rax, %rcx
-    cmp    %rax, %rcx
+    vucomisd %xmm0, %xmm0                   # unordered iff the result is NaN
+    jp     .Lnan_\NAME                      # rare: classify below
+    mov    (%r15,%r9,8), %rcx               # old value — test copy only
+    and    %rsi, %rcx
+    cmp    %rsi, %rcx
+    je     .Ldecold_\NAME                  # rare: tagged old -> deferred store
+    vmovsd %xmm0, (%r15,%r9,8)              # regs[dst] = result, straight from xmm
+    NEXTI
+.Ldecold_\NAME:                             # old was heap; slot still untouched
+    mov    (%r15,%r9,8), %rdi               # re-read the old value before storing
+    vmovq  %xmm0, %r12                      # park the result across the call
+    call   .Ldec_ref
+    movabs $QNAN_BITS, %rsi                 # the call clobbers the constant
+    mov    %r12, (%r15,%r9,8)
+    NEXTI
+.Lnan_\NAME:                                 # cold: the result is NaN
+    vmovq  %xmm0, %r12                      # raw NaN bits
+    mov    (%r15,%rcx,8), %r10              # av bits — index still live here
+    and    %rsi, %r10                       # av & QNAN
+    cmp    %rsi, %r10
     jne    .Lnan_reenc_\NAME
-    movabs $TAG_NONE_ENC, %r12
-    jmp    .Lstore_\NAME
+    movabs $TAG_NONE_ENC, %r12              # tagged operand -> NONE
+    jmp    .Lnan_store_\NAME
 .Lnan_reenc_\NAME:
     mov    %r12, %rcx
     shr    $63, %rcx
     movabs $TAG_NAN_ENC, %r12
     or     %rcx, %r12
-.Lstore_\NAME:
-    lea    (%r15,%r9,8), %rdi
-    mov    (%rdi), %rdi
-    mov    %rsi, %rax
-    mov    %rdi, %rcx
-    and    %rax, %rcx
-    cmp    %rax, %rcx
-    jne    .Lcommit_\NAME                   # old plain -> skip decref
-.Ldec_\NAME:
-    call   .Ldec_ref
-.Lcommit_\NAME:
-    lea    (%r15,%r9,8), %rsi
-    mov    %r12, (%rsi)
-    movabs $QNAN_BITS, %rsi                 # restore the kernel QNAN constant
+.Lnan_store_\NAME:
+    mov    (%r15,%r9,8), %rdi               # old value — re-read, slot untouched
+    mov    %rdi, %r10
+    and    %rsi, %r10
+    cmp    %rsi, %r10
+    jne    1f                                # plain old: store only
+    call   .Ldec_ref                         # rdi = tagged old
+    movabs $QNAN_BITS, %rsi                 # the call clobbers the constant
+1:  mov    %r12, (%r15,%r9,8)
     NEXTI
     .endm
 
-# cjump \NAME \CMP \NANJUMP
+# cjump \NAME \CMP \NANJUMP — register compares
     .macro CJUMP NAME, CMP, NANJUMP
 .Lop_\NAME:
     TRY_JIT_LOOP
-    movl   4(%rbx), %r9d        # target
     movl   8(%rbx), %ecx        # a reg
     movl   12(%rbx), %edx       # b reg
     vmovq  (%r15,%rcx,8), %xmm0
@@ -299,18 +333,17 @@ vm_asm_x86_64_run:
     \CMP   .Ljump_\NAME
     NEXTI
 .Ljump_\NAME:
+    movl   4(%rbx), %r9d        # target — loaded only on the taken path
     shl    $4, %r9              # target * 16
-    mov    VM_code(%r14), %rcx  # code base
-    add    %r9, %rcx
-    mov    %rcx, %rbx           # ip = code_base + target*16
-    jmp    .Ldispatch
+    lea    (%rbp,%r9), %rbx  # code base cached in rbp
+    mov    (%rbx), %eax
+    jmp    *(%r13,%rax,8)
     .endm
 
-# cji \NAME \CMP \NANJUMP
+# cji \NAME \CMP \NANJUMP — immediate compares
     .macro CJI NAME, CMP, NANJUMP
 .Lop_\NAME:
     TRY_JIT_LOOP
-    movl   4(%rbx), %r9d        # target
     movl   8(%rbx), %ecx        # a reg
     movl   12(%rbx), %edx       # imm 0..65535
     vmovq  (%r15,%rcx,8), %xmm0
@@ -320,11 +353,11 @@ vm_asm_x86_64_run:
     \CMP   .Ljump_\NAME
     NEXTI
 .Ljump_\NAME:
+    movl   4(%rbx), %r9d        # target — loaded only on the taken path
     shl    $4, %r9              # target * 16
-    mov    VM_code(%r14), %rcx  # code base
-    add    %r9, %rcx
-    mov    %rcx, %rbx           # ip = code_base + target*16
-    jmp    .Ldispatch
+    lea    (%rbp,%r9), %rbx  # code base cached in rbp
+    mov    (%rbx), %eax
+    jmp    *(%r13,%rax,8)
     .endm
 
 # CMP \NAME \CMP \NANTRUE
@@ -365,11 +398,10 @@ vm_asm_x86_64_run:
 # helper: jump to &code[op1]  (rbp = code base, cached at entry)
     .macro jump_op1
     movl   8(%rbx), %eax
-    mov    VM_code(%r14), %rcx
     shl    $4, %eax
-    add    %rax, %rcx
-    mov    %rcx, %rbx
-    jmp    .Ldispatch
+    lea    (%rbp,%rax), %rbx  # code base cached in rbp
+    mov    (%rbx), %eax                # dispatch from the jump target
+    jmp    *(%r13,%rax,8)
     .endm
 
 # forcond \NAME \ONPASS \ONFAIL
@@ -378,45 +410,43 @@ vm_asm_x86_64_run:
     TRY_JIT_LOOP
     movl   4(%rbx), %r9d                  # var_reg
     xorps  %xmm3, %xmm3                   # 0.0 (regenerated: dec_ref calls may clobber)
-    mov    VM_iterator_depth(%r14), %rax
-    mov    VM_iterator_stack(%r14), %rdi  # foriter* base (keep QNAN rsi)
-    lea    (%rax,%rax,2), %rax            # depth * 3 (three doubles per frame)
-    lea    (%rdi,%rax,8), %rdi            # &iterator_stack[depth]
-    vmovsd (%rdi), %xmm0                  # c
+    mov    VM_iterator_top(%r14), %rdi    # cached active frame: one load replaces the
+    vmovsd (%rdi), %xmm0                  # depth->base->address chain on every step
     vmovsd 8(%rdi), %xmm1                 # e
     vmovsd 16(%rdi), %xmm2                # s
-    vucomisd %xmm3, %xmm2                 # s : 0.0
-    jp     .Lfail_\NAME                   # s unordered (NaN) -> fail
-    jne    .Ls_nonzero_\NAME              # s != 0.0 (common)
-    jmp    .Lfail_\NAME                   # s == 0.0 -> fail
-.Ls_nonzero_\NAME:
-    vmovq  %xmm2, %r10
-    btq    $63, %r10                      # cf=1 -> s negative
-    jc     .Lneg_\NAME
-.Lpos_\NAME:                              # s > 0: continue while c <= e
-    vucomisd %xmm1, %xmm0                 # c : e
-    jp     .Lfail_\NAME                   # unordered -> false in C
-    ja     .Lfail_\NAME                   # c > e -> fail
-    jmp    .Lpass_\NAME
-.Lneg_\NAME:                              # s < 0: continue while c >= e
-    vucomisd %xmm1, %xmm0                 # c : e
-    jp     .Lfail_\NAME
-    jb     .Lfail_\NAME                   # c < e -> fail
-    jmp    .Lpass_\NAME
-.Lpass_\NAME:
+    # one compare, one hot-path branch: jbe (cf|zf) splits s<=0 and NaN to
+    # the cold disambiguation below; the flags it read stay live for jp/je
+    vucomisd %xmm3, %xmm2                 # compare(s, 0)
+    jbe    .Ls_cold_\NAME                 # s <= 0 or unordered -> cold (hot: not taken)
+    # s > 0: in bounds while c <= e. the reversed compare(e, c) makes one
+    # branch catch both bounds exits: e < c means c > e, and unordered
+    # (NaN c or e) sets cf too — jb fires on both, so no separate NaN test
+    vucomisd %xmm0, %xmm1                 # compare(e, c)
+    jb     .Lfail_\NAME                   # e < c or unordered -> fail (hot: not taken)
+    vmovsd %xmm0, (%r15,%r9,8)            # regs[var] = c
+    vaddsd %xmm2, %xmm0, %xmm0            # c + s
+    vmovsd %xmm0, (%rdi)                  # iterator.index = c + s
+    \ONPASS
+.Ls_cold_\NAME:
+    # flags from compare(s, 0) are still live: jp picks unordered, je zero
+    jp     .Lfail_\NAME                   # NaN step
+    je     .Lfail_\NAME                   # zero step
+    # s < 0: in bounds while c >= e; compare(c, e) with jb catches c < e
+    # and unordered in one branch, mirroring the positive path
+    vucomisd %xmm1, %xmm0                 # compare(c, e)
+    jb     .Lfail_\NAME                   # c < e or unordered -> fail
     vmovsd %xmm0, (%r15,%r9,8)            # regs[var] = c
     vaddsd %xmm2, %xmm0, %xmm0            # c + s
     vmovsd %xmm0, (%rdi)                  # iterator.index = c + s
     \ONPASS
 .Lfail_\NAME:
     subl   $1, VM_iterator_depth(%r14)
+    subq   $24, VM_iterator_top(%r14)      # keep the cached frame in step
     \ONFAIL
     .endm
 
-# ---------------------------------------------------------------------------
-# opcode handlers, ordered by opcode number to match the c vm dispatch table
-# ---------------------------------------------------------------------------
 # OP_MOVE (0): regs[dst] = regs[src] with refcount transfer
+    .p2align 4
 .Lop_move:
     movl   4(%rbx), %r9d        # dst
     movl   8(%rbx), %ecx        # src
@@ -468,8 +498,11 @@ vm_asm_x86_64_run:
     push   %r13
     push   %r14
     push   %r15
+    sub    $8, %rsp  # align the c call (five pushes leave rsp off by eight)
     vzeroupper
     call   value_incref@PLT
+    movabs $QNAN_BITS, %rsi            # rsi is clobbered by the c call above
+    add    $8, %rsp
     pop    %r15
     pop    %r14
     pop    %r13
@@ -479,9 +512,31 @@ vm_asm_x86_64_run:
     NEXTI
 
 # OP_LOAD_CONST (1)
+    .p2align 4
 .Lop_load_const:
     movl   4(%rbx), %r9d                       # dst
     movl   8(%rbx), %r8d                       # const idx
+    # pre-decoded constant mirror: a boxed ready-to-store value per slot
+    mov    VM_const_value_cache(%r14), %rax
+    test   %rax, %rax
+    jz     .Llc_decode                         # mirrors not built: decode
+    cmpl   VM_const_cache_count(%r14), %r8d    # (unsigned) idx bound
+    jae    .Llc_decode
+    mov    (%rax,%r8,8), %r11                  # boxed bits (0 = no shortcut)
+    test   %r11, %r11
+    jz     .Llc_decode
+    # interned strings ride in the mirror without any refcount traffic
+    mov    (%r15,%r9,8), %r10                  # old value in dst
+    mov    %r11, (%r15,%r9,8)                  # store boxed constant
+    mov    %rsi, %rax
+    mov    %r10, %rcx
+    and    %rax, %rcx
+    cmp    %rax, %rcx
+    jne    1f                                  # old plain: skip decref
+    mov    %r10, %rdi
+    call   .Ldec_ref
+1:  NEXTI
+.Llc_decode:                                   # table/switch kinds and cold fills
     mov    VM_chunk(%r14), %rax
     mov    CHUNK_constants(%rax), %rcx
     imul   $48, %r8d, %r8d
@@ -501,14 +556,12 @@ vm_asm_x86_64_run:
     call   .Ldec_ref
 1:  NEXTI
 .Llc_tagged:                                   # string/NONE/BOOL/FUNCTION/
-    cmpl   $1, %eax                            # const_STRING=1: incref interned
+    cmpl   $1, %eax                            # const_STRING=1: immortal interned
     jne    .Llc_none
     mov    $TAG_STRING_ENC, %r11               # QNAN | TAG_STRING(3)<<48
-    or     CONST_cached_str(%r8), %r11         # | StringObject* (ptr already low-48)
-    mov    %r11, (%r15,%r9,8)                  # store tagged first
-    movabs $PTR_MASK, %rax
-    and    %rax, %r11                          # back to raw ptr
-    addl   $1, (%r11)                          # ++ref_count (capped at INT_MAX => immortal interned)
+    or     CONST_cached_str(%r8), %r11          # | StringObject* (ptr already low-48)
+    mov    %r11, (%r15,%r9,8)                  # store tagged; no incref: constants
+                                               # are immortal the way c treats them
     jmp    .Llc_dec_old
 .Llc_none:
     cmpl   $4, %eax                            # const_FUNCTION=4: index tagged
@@ -541,6 +594,7 @@ vm_asm_x86_64_run:
 1:  NEXTI
 
 # OP_LOAD_NUM_IMM (2)
+    .p2align 4
 .Lop_load_num_imm:
     movl   4(%rbx), %r9d           # dst
     movl   8(%rbx), %r8d           # imm (r8: not clobbered by ladder)
@@ -559,9 +613,29 @@ vm_asm_x86_64_run:
     NEXTI
 
 # OP_LOAD_NUM (3)
+    .p2align 4
 .Lop_load_num:
-    movl   4(%rbx), %r9d                # dst
-    movl   8(%rbx), %r8d                # const idx (r8: ladder-safe)
+    movl   4(%rbx), %r9d                 # dst
+    movl   8(%rbx), %r8d                 # const idx (r8: ladder-safe)
+    # number constants always carry a mirror entry
+    mov    VM_const_value_cache(%r14), %rax
+    test   %rax, %rax
+    jz     .Lldn_decode                  # mirrors not built: decode
+    cmpl   VM_const_cache_count(%r14), %r8d
+    jae    .Lldn_decode
+    mov    (%rax,%r8,8), %r11            # .number_value bits (0 = +0.0, valid)
+    mov    (%r15,%r9,8), %r10            # old value
+    mov    %r11, (%r15,%r9,8)            # store new first
+    mov    %rsi, %rax
+    mov    %r10, %rcx
+    and    %rax, %rcx
+    cmp    %rax, %rcx
+    jne    .Lldn_skip                    # old plain -> no decref
+    mov    %r10, %rdi
+    call   .Ldec_ref
+.Lldn_skip:
+    NEXTI
+.Lldn_decode:
     mov    VM_chunk(%r14), %rax         # chunk
     mov    CHUNK_constants(%rax), %rcx  # constants base
     imul   $48, %r8d, %r8d              # byte offset of constants[idx]
@@ -575,10 +649,10 @@ vm_asm_x86_64_run:
     jne    .Lldn_skip                   # old plain -> no decref
     mov    %r10, %rdi
     call   .Ldec_ref
-.Lldn_skip:
     NEXTI
 
 # OP_LOAD_BOOL (4)
+    .p2align 4
 .Lop_load_bool:
     movl   4(%rbx), %r9d
     movl   8(%rbx), %r8d                 # imm (dec_ref preserves r8)
@@ -600,6 +674,7 @@ vm_asm_x86_64_run:
     NEXTI
 
 # OP_LOAD_NONE (5)
+    .p2align 4
 .Lop_load_none:
     movl   4(%rbx), %r9d
     lea    (%r15,%r9,8), %rdi
@@ -625,52 +700,56 @@ vm_asm_x86_64_run:
     BINOP div, vdivsd
 
 # OP_MOD (10)
+    .p2align 4
 .Lop_mod:
     movl   4(%rbx), %r9d                    # dst
     movl   8(%rbx), %ecx                    # a
     movl   12(%rbx), %edx                   # b
     vmovq  (%r15,%rcx,8), %xmm0
     vmovq  (%r15,%rdx,8), %xmm1
-    mov    (%r15,%rcx,8), %r10              # av
-    or     (%r15,%rdx,8), %r10              # av|bv
-    # fast exact case first: |a| < |b| (and both finite, nonzero) -> r = a
+    # fmod via trunc-remainder: r = a - trunc(a/b)*b, exact in double
     vdivsd %xmm1, %xmm0, %xmm2              # q = a / b
     vroundsd $11, %xmm2, %xmm2, %xmm2             # n = trunc(q)  (0x0B = trunc)
     vmulsd %xmm1, %xmm2, %xmm3              # n * b
     vsubsd %xmm3, %xmm0, %xmm0              # r = a - n*b  == fmod(a,b)
-    vmovq  %xmm0, %r12                      # raw result bits
-    mov    %rsi, %rax
-    mov    %r12, %rcx
-    and    %rax, %rcx
-    cmp    %rax, %rcx
-    je     .Lnan_first_mod
-    jmp    .Lstore_mod
-.Lnan_first_mod:
-    mov    %r10, %rcx
-    and    %rax, %rcx
-    cmp    %rax, %rcx
+    vucomisd %xmm0, %xmm0                   # unordered iff the result is NaN
+    jp     .Lnan_mod                        # rare: classify below
+    mov    (%r15,%r9,8), %rcx               # old value — test copy only
+    and    %rsi, %rcx
+    cmp    %rsi, %rcx
+    je     .Ldecold_mod                     # rare: tagged old -> deferred store
+    vmovsd %xmm0, (%r15,%r9,8)              # store straight from xmm
+    NEXTI
+.Ldecold_mod:                               # old was heap; slot still untouched
+    mov    (%r15,%r9,8), %rdi               # re-read the old value before storing
+    vmovq  %xmm0, %r12                      # park the result across the call
+    call   .Ldec_ref
+    movabs $QNAN_BITS, %rsi                 # the call clobbers the constant
+    mov    %r12, (%r15,%r9,8)
+    NEXTI
+.Lnan_mod:                                  # cold: the result is NaN
+    vmovq  %xmm0, %r12
+    mov    (%r15,%rcx,8), %r10              # av — indices still live here
+    or     (%r15,%rdx,8), %r10              # av|bv
+    and    %rsi, %r10
+    cmp    %rsi, %r10
     jne    .Lnan_reenc_mod
     movabs $TAG_NONE_ENC, %r12
-    jmp    .Lstore_mod
+    jmp    .Lnan_store_mod
 .Lnan_reenc_mod:
     mov    %r12, %rcx
     shr    $63, %rcx
     movabs $TAG_NAN_ENC, %r12
     or     %rcx, %r12
-.Lstore_mod:
-    lea    (%r15,%r9,8), %rdi
-    mov    (%rdi), %rdi
-    mov    %rsi, %rax
-    mov    %rdi, %rcx
-    and    %rax, %rcx
-    cmp    %rax, %rcx
-    jne    .Lcommit_mod                      # old plain -> skip decref
-.Ldec_mod:
-    call   .Ldec_ref
-.Lcommit_mod:
-    lea    (%r15,%r9,8), %rsi
-    mov    %r12, (%rsi)
-    movabs $QNAN_BITS, %rsi                 # restore the kernel QNAN constant
+.Lnan_store_mod:
+    mov    (%r15,%r9,8), %rdi               # old value — re-read, slot untouched
+    mov    %rdi, %r10
+    and    %rsi, %r10
+    cmp    %rsi, %r10
+    jne    1f
+    call   .Ldec_ref                        # rdi = tagged old
+    movabs $QNAN_BITS, %rsi                 # the call clobbers the constant
+1:  mov    %r12, (%r15,%r9,8)
     NEXTI
 
 # OP_ADD_IMM (11)
@@ -682,142 +761,150 @@ vm_asm_x86_64_run:
 # OP_DIV_IMM (14)
     IMMOP div_imm, vdivsd
 
-# OP_MOD_IMM (15) — fmod(a, imm)
+# OP_MOD_IMM (15)
+    .p2align 4
 .Lop_mod_imm:
     movl   4(%rbx), %r9d
     movl   8(%rbx), %ecx
     movl   12(%rbx), %edx
-    mov    (%r15,%rcx,8), %r10              # av
-    vmovq  %r10, %xmm0
+    vmovsd (%r15,%rcx,8), %xmm0             # a — memory form, no gpr detour
     vcvtsi2sdl %edx, %xmm2, %xmm2           # xmm2 = (double)imm
     vdivsd %xmm2, %xmm0, %xmm3              # q = a / imm
     vroundsd $11, %xmm3, %xmm3, %xmm3            # n = trunc(q)
     vmulsd %xmm2, %xmm3, %xmm4              # n * imm
     vsubsd %xmm4, %xmm0, %xmm0              # r = a - n*imm
+    vucomisd %xmm0, %xmm0                   # unordered iff the result is NaN
+    jp     .Lnan_mod_imm                    # rare: classify below
+    mov    (%r15,%r9,8), %rcx               # old value — test copy only
+    and    %rsi, %rcx
+    cmp    %rsi, %rcx
+    je     .Ldecold_mod_imm                 # rare: tagged old -> deferred store
+    vmovsd %xmm0, (%r15,%r9,8)              # store straight from xmm
+    NEXTI
+.Ldecold_mod_imm:                           # old was heap; slot still untouched
+    mov    (%r15,%r9,8), %rdi               # re-read the old value before storing
+    vmovq  %xmm0, %r12                      # park the result across the call
+    call   .Ldec_ref
+    movabs $QNAN_BITS, %rsi                 # the call clobbers the constant
+    mov    %r12, (%r15,%r9,8)
+    NEXTI
+.Lnan_mod_imm:                              # cold: the result is NaN
     vmovq  %xmm0, %r12
-    mov    %rsi, %rax
-    mov    %r12, %rcx
-    and    %rax, %rcx
-    cmp    %rax, %rcx
-    je     .Lnan_first_mod_imm
-    jmp    .Lstore_mod_imm
-.Lnan_first_mod_imm:
-    mov    %r10, %rcx
-    and    %rax, %rcx
-    cmp    %rax, %rcx
+    mov    (%r15,%rcx,8), %r10              # av bits — index still live here
+    and    %rsi, %r10                       # av & QNAN
+    cmp    %rsi, %r10
     jne    .Lnan_reenc_mod_imm
     movabs $TAG_NONE_ENC, %r12
-    jmp    .Lstore_mod_imm
+    jmp    .Lnan_store_mod_imm
 .Lnan_reenc_mod_imm:
     mov    %r12, %rcx
     shr    $63, %rcx
     movabs $TAG_NAN_ENC, %r12
     or     %rcx, %r12
-.Lstore_mod_imm:
-    lea    (%r15,%r9,8), %rdi
-    mov    (%rdi), %rdi
-    mov    %rsi, %rax
-    mov    %rdi, %rcx
-    and    %rax, %rcx
-    cmp    %rax, %rcx
-    jne    .Lcommit_mod_imm                  # old plain -> skip decref
-.Ldec_mod_imm:
-    call   .Ldec_ref
-.Lcommit_mod_imm:
-    lea    (%r15,%r9,8), %rsi
-    mov    %r12, (%rsi)
-    movabs $QNAN_BITS, %rsi                 # restore the kernel QNAN constant
+.Lnan_store_mod_imm:
+    mov    (%r15,%r9,8), %rdi               # old value — re-read, slot untouched
+    mov    %rdi, %r10
+    and    %rsi, %r10
+    cmp    %rsi, %r10
+    jne    1f
+    call   .Ldec_ref                        # rdi = tagged old
+    movabs $QNAN_BITS, %rsi                 # the call clobbers the constant
+1:  mov    %r12, (%r15,%r9,8)
     NEXTI
 
 # OP_NEG (16)
+    .p2align 4
 .Lop_neg:
     movl   4(%rbx), %r9d
     movl   8(%rbx), %ecx
-    mov    (%r15,%rcx,8), %r10              # av
+    mov    (%r15,%rcx,8), %r10              # av bits — kept for the flip
     mov    %r10, %rdx
-    mov    %rsi, %rax
-    and    %rax, %rdx
-    cmp    %rax, %rdx
-    jne    .Lneg_plain
-    jmp    .Lneg_tagged
+    and    %rsi, %rdx
+    cmp    %rsi, %rdx
+    jne    .Lneg_plain                       # av plain (hot)
+    jmp    .Lneg_tagged                      # av tagged: c yields none
 .Lneg_plain:
-    btcq   $63, %r10                        # flip sign bit: exact -a
-    mov    %r10, %r12
-    jmp    .Lstore_neg
-.Lneg_tagged:
-    movabs $TAG_NONE_ENC, %r12
-.Lstore_neg:
-    lea    (%r15,%r9,8), %rdi
-    mov    (%rdi), %rdi
-    mov    %rsi, %rax
-    mov    %rdi, %rcx
-    and    %rax, %rcx
-    cmp    %rax, %rcx
-    jne    .Lcommit_neg                     # old plain -> skip decref
-.Ldec_neg:
+    btcq   $63, %r10                         # flip sign bit: exact -a
+    mov    (%r15,%r9,8), %rcx               # old value — a-index done now
+    mov    %rcx, %rdx
+    and    %rsi, %rdx
+    cmp    %rsi, %rdx
+    je     .Lneg_dec                         # old tagged: release before store
+    mov    %r10, (%r15,%r9,8)               # store the flipped bits
+    NEXTI
+.Lneg_dec:                                   # old was heap; slot untouched
+    mov    %rcx, %rdi                         # old copy is intact
     call   .Ldec_ref
-.Lcommit_neg:
-    lea    (%r15,%r9,8), %rsi
-    mov    %r12, (%rsi)
-    movabs $QNAN_BITS, %rsi                 # restore the kernel QNAN constant
+    movabs $QNAN_BITS, %rsi                 # the call clobbers the constant
+    mov    %r10, (%r15,%r9,8)
+    NEXTI
+.Lneg_tagged:                                # av tagged: c yields none
+    mov    (%r15,%r9,8), %rcx               # old value
+    mov    %rcx, %rdx
+    and    %rsi, %rdx
+    cmp    %rsi, %rdx
+    je     1f                                 # old tagged: release
+    movabs $TAG_NONE_ENC, %r10
+    mov    %r10, (%r15,%r9,8)
+    NEXTI
+1:  mov    %rcx, %rdi                         # old copy is intact
+    call   .Ldec_ref
+    movabs $QNAN_BITS, %rsi                 # the call clobbers the constant
+    movabs $TAG_NONE_ENC, %r10
+    mov    %r10, (%r15,%r9,8)
     NEXTI
 
 # OP_INC (17) / OP_DEC (18)
+    .p2align 4
 .Lop_inc:
     movl   4(%rbx), %r9d
-    mov    (%r15,%r9,8), %r10
-    mov    %r10, %rcx
-    mov    %rsi, %rax
-    and    %rax, %rcx
-    cmp    %rax, %rcx
-    jne    .Linc_plain
-    jmp    .Linc_tagged
-.Linc_plain:
-    vmovq  %r10, %xmm0
-    vaddsd .Lone(%rip), %xmm0, %xmm0
-    vmovq  %xmm0, %r10
-    mov    %r10, (%r15,%r9,8)
+    mov    (%r15,%r9,8), %rdi               # value (dec_ref arg if tagged)
+    mov    %rdi, %r10                       # test copy
+    and    %rsi, %r10
+    cmp    %rsi, %r10
+    je     .Linc_tagged                     # not a number: c yields none
+    vmovq  %rdi, %xmm0                      # one crossing: gpr -> fp
+    vaddsd .Lone(%rip), %xmm0, %xmm0        # a + 1.0
+    vmovsd %xmm0, (%r15,%r9,8)              # store straight from xmm
     NEXTI
 .Linc_tagged:
-    mov    (%r15,%r9,8), %rdi
     call   .Ldec_ref
-    movabs $TAG_NONE_ENC, %rcx
-    mov    %rcx, (%r15,%r9,8)
+    movabs $QNAN_BITS, %rsi                 # the call clobbers the constant
+    movabs $TAG_NONE_ENC, %rax
+    mov    %rax, (%r15,%r9,8)
     NEXTI
 
+    .p2align 4
 .Lop_dec:
     movl   4(%rbx), %r9d
-    mov    (%r15,%r9,8), %r10
-    mov    %r10, %rcx
-    mov    %rsi, %rax
-    and    %rax, %rcx
-    cmp    %rax, %rcx
-    jne    .Ldec_plain
-    jmp    .Ldec_tagged
-.Ldec_plain:
-    vmovq  %r10, %xmm0
-    vsubsd .Lone(%rip), %xmm0, %xmm0   # a - 1.0
-    vmovq  %xmm0, %r10
-    mov    %r10, (%r15,%r9,8)
+    mov    (%r15,%r9,8), %rdi               # value (dec_ref arg if tagged)
+    mov    %rdi, %r10                       # test copy
+    and    %rsi, %r10
+    cmp    %rsi, %r10
+    je     .Ldec_tagged
+    vmovq  %rdi, %xmm0                      # one crossing: gpr -> fp
+    vsubsd .Lone(%rip), %xmm0, %xmm0        # a - 1.0
+    vmovsd %xmm0, (%r15,%r9,8)              # store straight from xmm
     NEXTI
 .Ldec_tagged:
-    mov    (%r15,%r9,8), %rdi
     call   .Ldec_ref
-    movabs $TAG_NONE_ENC, %rcx
-    mov    %rcx, (%r15,%r9,8)
+    movabs $QNAN_BITS, %rsi                 # the call clobbers the constant
+    movabs $TAG_NONE_ENC, %rax
+    mov    %rax, (%r15,%r9,8)
     NEXTI
 
 # OP_JUMP (19)
+    .p2align 4
 .Lop_jump:
     TRY_JIT_LOOP
     movl   4(%rbx), %eax        # target
-    mov    VM_code(%r14), %rcx  # code base
     shl    $4, %eax             # target * 16
-    add    %rax, %rcx
-    mov    %rcx, %rbx
-    jmp    .Ldispatch
+    lea    (%rbp,%rax), %rbx    # code base cached in rbp
+    mov    (%rbx), %eax         # dispatch from the jump target
+    jmp    *(%r13,%rax,8)
 
 # OP_JUMP_IF_FALSE (20)
+    .p2align 4
 .Lop_jump_if_false:
     movl   8(%rbx), %ecx        # cond reg
     mov    (%r15,%rcx,8), %rdx
@@ -825,13 +912,15 @@ vm_asm_x86_64_run:
     jnz    .Ljif_false_next
     movl   4(%rbx), %eax
     shl    $4, %eax             # target * 16
-    mov    VM_code(%r14), %rcx  # code base
-    add    %rax, %rcx
-    mov    %rcx, %rbx           # ip = code_base + target*16
-    jmp    .Ldispatch
+    lea    (%rbp,%rax), %rbx    # code base cached in rbp
+    mov    (%rbx), %eax
+    jmp    *(%r13,%rax,8)
 .Ljif_false_next:
-    NEXTI
+    add    $16, %rbx
+    mov    (%rbx), %eax
+    jmp    *(%r13,%rax,8)
 
+    .p2align 4
 .Lop_jump_if_eq:
     TRY_JIT_LOOP
     movl   8(%rbx), %ecx                      # left reg
@@ -839,48 +928,63 @@ vm_asm_x86_64_run:
     mov    (%r15,%rcx,8), %rax                # l
     mov    (%r15,%rdx,8), %rcx                # r
     cmp    %rax, %rcx
-    jne    .Ljie_diff                          # bits differ -> type ladder
-    jmp    .Ljie_take                          # identical bits -> equal
+    jne    .Ljie_diff                         # bits differ -> type ladder
+    # identical bits: the NaN value never equals itself, matching c semantics
+    vmovq  %rax, %xmm0
+    vucomisd %xmm0, %xmm0
+    jnp    .Ljie_take
+    mov    %rax, %r10
+    shr    $48, %r10
+    and    $7, %r10d
+    cmp    $6, %r10d
+    je     .Ljie_notake                       # tagged NaN: never equal
+    jmp    .Ljie_take
 .Ljie_diff:
+    # bits differ
     mov    %rsi, %r11
     mov    %rax, %r10
     and    %r11, %r10
     cmp    %r11, %r10
     jne    .Ljie_num                           # both plain numbers
-    # at least one tagged: none/none?
-    movabs $TAG_NONE_ENC, %r10
-    cmp    %r10, %rax
-    jne    1f                                  # l not none
-    cmp    %r10, %rcx
-    je     .Ljie_notake                        # both none: C would eq-compare
-1:  # string/string or table/table pair: content comparison (no bail)
+    # at least one tagged
+    movabs $TAG_NONE_ENC, %r8
+    cmp    %r8, %rax
+    je     .Ljie_notake                     # l is none, r is not: unequal
+    cmp    %r8, %rcx
+    je     .Ljie_notake                     # r is none, l is not: unequal
+    # a plain number against a tagged value matches
+    mov    %rsi, %r8
+    mov    %rax, %r9
+    and    %r8, %r9
+    cmp    %r8, %r9
+    jne    .Ljie_notake                     # l plain: uncovered pair
+    mov    %rcx, %r9
+    and    %r8, %r9
+    cmp    %r8, %r9
+    jne    .Ljie_notake                     # r plain: uncovered pair
+    # both tagged with differing bits
     mov    %rax, %r10
     shr    $48, %r10
-    and    $7, %r10d
-    cmp    $3, %r10d
-    jne    .Ljie_table                         # l not string: maybe table
-    mov    %rcx, %r10
-    shr    $48, %r10
-    and    $7, %r10d
-    cmp    $3, %r10d
-    jne    .Ljie_bail                          # r not string: bail
+    and    $7, %r10d                        # ltag
+    mov    %rcx, %r11
+    shr    $48, %r11
+    and    $7, %r11d                        # rtag
+    cmp    %r10d, %r11d
+    jne    .Ljie_notake                     # different tags: unequal
+    cmpl   $3, %r10d
+    je     .Ljie_str                        # string/string: content
+    cmpl   $4, %r10d
+    je     .Ljie_tab                        # table/table: content
+    jmp    .Ljie_notake                     # bool true/false, distinct
+                                            # functions, nan payloads: unequal
+.Ljie_str:
     call   .Lstr_eq
-    jne    .Ljie_notake                        # content differs
-    jmp    .Ljie_take                         # content equal
-.Ljie_table:
-    mov    %rax, %r10
-    shr    $48, %r10
-    and    $7, %r10d
-    cmp    $4, %r10d
-    jne    .Ljie_bail                          # not table: C ladder
-    mov    %rcx, %r10
-    shr    $48, %r10
-    and    $7, %r10d
-    cmp    $4, %r10d
-    jne    .Ljie_bail
+    jne    .Ljie_notake                      # content differs
+    jmp    .Ljie_take                        # content equal
+.Ljie_tab:
     call   .Ltable_eq
-    jne    .Ljie_notake                        # content differs
-    jmp    .Ljie_take                         # content equal
+    jne    .Ljie_notake
+    jmp    .Ljie_take
 .Ljie_num:
     # both plain numbers: L == R?
     vmovq  %rax, %xmm0
@@ -889,18 +993,18 @@ vm_asm_x86_64_run:
     jp     .Ljie_notake                        # nan operands: == false in C
     jne    .Ljie_notake
     jmp    .Ljie_take
-.Ljie_bail:
-    jmp    .Ldone                              # defer to C handler
 .Ljie_take:
     movl   4(%rbx), %r9d                       # target
-    mov    VM_code(%r14), %rcx
     shl    $4, %r9
-    add    %r9, %rcx
-    mov    %rcx, %rbx
-    jmp    .Ldispatch
+    lea    (%rbp,%r9), %rbx  # code base cached in rbp
+    mov    (%rbx), %eax
+    jmp    *(%r13,%rax,8)
 .Ljie_notake:
-    NEXTI
+    add    $16, %rbx
+    mov    (%rbx), %eax
+    jmp    *(%r13,%rax,8)
 
+    .p2align 4
 .Lop_jump_if_neq:
     TRY_JIT_LOOP
     movl   8(%rbx), %ecx                      # left reg
@@ -908,37 +1012,59 @@ vm_asm_x86_64_run:
     mov    (%r15,%rcx,8), %rax                # l
     mov    (%r15,%rdx,8), %rcx                # r
     cmp    %rax, %rcx
-    je     .Ljne_notake                        # identical bits -> not "neq"
+    jne    .Ljne_diff                         # bits differ -> type ladder
+    # identical bits: the NaN value still compares unequal, matching c semantics
+    vmovq  %rax, %xmm0
+    vucomisd %xmm0, %xmm0
+    jnp    .Ljne_notake
+    mov    %rax, %r10
+    shr    $48, %r10
+    and    $7, %r10d
+    cmp    $6, %r10d
+    je     .Ljne_take                          # tagged NaN: neq true
+    jmp    .Ljne_notake
+.Ljne_diff:
+    # bits differ; both-plain pairs split off first
     mov    %rsi, %r11
     mov    %rax, %r10
     and    %r11, %r10
     cmp    %r11, %r10
     jne    .Ljne_num                           # both plain numbers
-    # string/string or table/table: content comparison (no bail)
+    # at least one tagged. the c handler leaves jump=false
+    movabs $TAG_NONE_ENC, %r8
+    cmp    %r8, %rax
+    je     .Ljne_take                          # l is none, r is not: neq
+    cmp    %r8, %rcx
+    je     .Ljne_take                          # r is none, l is not: neq
+    mov    %rsi, %r8
+    mov    %rax, %r9
+    and    %r8, %r9
+    cmp    %r8, %r9
+    jne    .Ljne_notake                        # l plain: uncovered pair
+    mov    %rcx, %r9
+    and    %r8, %r9
+    cmp    %r8, %r9
+    jne    .Ljne_notake                        # r plain: uncovered pair
     mov    %rax, %r10
     shr    $48, %r10
-    and    $7, %r10d
-    cmp    $3, %r10d
-    jne    .Ljne_table                         # not string: maybe table
-    mov    %rcx, %r10
-    shr    $48, %r10
-    and    $7, %r10d
-    cmp    $3, %r10d
-    jne    .Ljne_bail
+    and    $7, %r10d                           # ltag
+    mov    %rcx, %r11
+    shr    $48, %r11
+    and    $7, %r11d                           # rtag
+    cmp    %r10d, %r11d
+    jne    .Ljne_notake                        # different tags: uncovered
+    cmpl   $3, %r10d
+    je     .Ljne_str                           # string/string: content
+    cmpl   $4, %r10d
+    je     .Ljne_tab                           # table/table: content
+    cmpl   $2, %r10d
+    je     .Ljne_take                          # true vs false: neq
+    jmp    .Ljne_notake                        # functions, nan payloads: uncovered
+.Ljne_str:
     call   .Lstr_eq
     jne    .Ljne_take                          # contents differ: neq true
     jmp    .Ljne_notake                        # equal: neq false
-.Ljne_table:
-    mov    %rax, %r10
-    shr    $48, %r10
-    and    $7, %r10d
-    cmp    $4, %r10d
-    jne    .Ljne_bail                         # not table: C ladder
-    mov    %rcx, %r10
-    shr    $48, %r10
-    and    $7, %r10d
-    cmp    $4, %r10d
-    jne    .Ljne_bail
+.Ljne_tab:
     call   .Ltable_eq
     jne    .Ljne_take                          # contents differ: neq true
     jmp    .Ljne_notake                        # equal: neq false
@@ -949,17 +1075,16 @@ vm_asm_x86_64_run:
     jp     .Ljne_take                          # nan != anything -> true
     jne    .Ljne_take                          # numeric differ -> take
     jmp    .Ljne_notake
-.Ljne_bail:
-    jmp    .Ldone
 .Ljne_take:
     movl   4(%rbx), %r9d
-    mov    VM_code(%r14), %rcx
     shl    $4, %r9
-    add    %r9, %rcx
-    mov    %rcx, %rbx
-    jmp    .Ldispatch
+    lea    (%rbp,%r9), %rbx  # code base cached in rbp
+    mov    (%rbx), %eax
+    jmp    *(%r13,%rax,8)
 .Ljne_notake:
-    NEXTI
+    add    $16, %rbx
+    mov    (%rbx), %eax
+    jmp    *(%r13,%rax,8)
 
     CJUMP eq_num,  je, 1f
     CJUMP neq_num, jne, .Ljump_neq_num
@@ -976,6 +1101,7 @@ vm_asm_x86_64_run:
     CJI gte_imm, jae, 1f
 
 # OP_JUMP_IF_NONE (35)
+    .p2align 4
 .Lop_jump_if_none:
     TRY_JIT_LOOP
     movl   4(%rbx), %r9d        # target
@@ -984,13 +1110,13 @@ vm_asm_x86_64_run:
     cmp    %rax, (%r15,%rcx,8)
     jne    1f
     shl    $4, %r9              # target * 16
-    mov    VM_code(%r14), %rcx  # code base
-    add    %r9, %rcx
-    mov    %rcx, %rbx           # ip = code_base + target*16
-    jmp    .Ldispatch
+    lea    (%rbp,%r9), %rbx  # code base cached in rbp
+    mov    (%rbx), %eax
+    jmp    *(%r13,%rax,8)
 1:  NEXTI
 
 # OP_JUMP_IF_NOT_NONE (36)
+    .p2align 4
 .Lop_jump_if_not_none:
     TRY_JIT_LOOP
     movl   4(%rbx), %r9d        # target
@@ -999,13 +1125,13 @@ vm_asm_x86_64_run:
     cmp    %rax, (%r15,%rcx,8)
     je     1f
     shl    $4, %r9              # target * 16
-    mov    VM_code(%r14), %rcx  # code base
-    add    %r9, %rcx
-    mov    %rcx, %rbx           # ip = code_base + target*16
-    jmp    .Ldispatch
+    lea    (%rbp,%r9), %rbx  # code base cached in rbp
+    mov    (%rbx), %eax
+    jmp    *(%r13,%rax,8)
 1:  NEXTI
 
 # OP_JUMP_MATCH_NUM (37)
+    .p2align 4
 .Lop_jump_match_num:
     movl   8(%rbx), %ecx                      # subject reg
     mov    (%r15,%rcx,8), %r10                # subject bits
@@ -1027,26 +1153,26 @@ vm_asm_x86_64_run:
     jne    1f                                 # not equal: no match
     movl   4(%rbx), %r9d                      # target
     shl    $4, %r9                            # target * 16
-    mov    VM_code(%r14), %rcx                # code base
-    add    %r9, %rcx
-    mov    %rcx, %rbx                         # ip = code_base + target*16
-    jmp    .Ldispatch
+    lea    (%rbp,%r9), %rbx  # code base cached in rbp
+    mov    (%rbx), %eax
+    jmp    *(%r13,%rax,8)
 1:  NEXTI
 
 # OP_JUMP_MATCH_STR (38)
+    .p2align 4
 .Lop_jump_match_str:
     movl   8(%rbx), %ecx                      # subject reg
     mov    (%r15,%rcx,8), %rax
-    mov    %rax, %r10                          # keep original bits in r10
+    mov    %rax, %r10                         # keep original bits in r10
     mov    %rsi, %r11
     mov    %rax, %r9
     and    %r11, %r9
     cmp    %r11, %r9
-    jne    1f                                  # not tagged: no match
+    jne    1f                                 # not tagged: no match
     shr    $48, %rax                          # tag from ORIGINAL bits
     and    $7, %eax
     cmp    $3, %eax
-    jne    1f                                  # not a string: no match
+    jne    1f                                 # not a string: no match
     # re-read the subject value (rax now holds tag bits)
     movl   8(%rbx), %ecx
     mov    (%r15,%rcx,8), %rax
@@ -1056,50 +1182,92 @@ vm_asm_x86_64_run:
     movl   12(%rbx), %edx
     imul   $48, %edx, %edx
     add    %rdx, %rdi
-    mov    40(%rdi), %r11                      # b = case string
+    mov    40(%rdi), %r11                     # b = case string
     mov    %rax, %r12
     movabs $PTR_MASK, %r10
-    and    %r10, %r12                          # a = subject
+    and    %r10, %r12                         # a = subject
     cmp    %r11, %r12
-    je     .Ljms_match                         # identity
+    je     .Ljms_match                        # identity
     mov    STR_length(%r12), %r8d
     cmp    STR_length(%r11), %r8d
-    jne    1f                                  # length differs
+    jne    1f                                 # length differs
     cmpb   $0, STR_hash_computed(%r12)
-    je     .Ljms_bail                          # need lazy hash: C
-    cmpb   $0, STR_hash_computed(%r11)
-    je     .Ljms_bail                          # case hash not ready: C
-    mov    STR_hash(%r12), %r9d
+    jne    2f
+    # lazy djb2 for the subject (the interned case string always has its
+    # hash ready): h = h*33 + c, serial tail kept simple for short subjects
+    mov    $5381, %r10d                        # h
+    xor    %ecx, %ecx                          # i
+5:  cmpl   %r8d, %ecx
+    jae    6f
+    movzbl (STR_CHARS)(%r12,%rcx,1), %eax      # c
+    imul   $33, %r10d, %r10d                   # h*33
+    add    %eax, %r10d                         # + c
+    incl   %ecx
+    jmp    5b
+6:  movl   %r10d, STR_hash(%r12)
+    movb   $1, STR_hash_computed(%r12)
+2:  mov    STR_hash(%r12), %r9d
     cmp    STR_hash(%r11), %r9d
     jne    1f                                  # hash differs
-    # byte compare: la = lb = r8d; rdi/rcx scratch (volatile), rsi stays QNAN
-    lea    STR_chars(%r12), %rdi               # a chars
-    lea    STR_chars(%r11), %rdx               # b chars
-    xor    %ecx, %ecx                          # offset
-2:  cmpl   %r8d, %ecx
-    jae    .Ljms_match                         # all equal: match
-    movzbl (%rdi,%rcx), %eax
-    movzbl (%rdx,%rcx), %r10d
-    cmp    %r10d, %eax
+    # content compare in qword chunks: la = lb = r8d (hash already matched),
+    # rdi/rcx/rdx/rdx scratch, rsi stays QNAN
+    test   %r8d, %r8d
+    jz     .Ljms_match                         # both empty: match
+    cmp    $8, %r8d
+    ja     2f
+    # 1..8: one qword, garbage tail masked away
+    mov    STR_chars(%r12), %rax               # a first 8 bytes
+    xor    STR_chars(%r11), %rax               # diff; garbage in low bytes
+    shl    $3, %r8d                            # 8*len
+    neg    %r8d
+    add    $64, %r8d                           # cl = 64 - 8*len
+    shl    %cl, %rax                           # garbage shifts out the top
     jne    1f                                  # differ: no match
-    incl   %ecx
-    jmp    2b
+    jmp    .Ljms_match
+2:  cmp    $16, %r8d
+    ja     3f
+    # 9..16: first and last qword, both fully in bounds
+    mov    STR_chars(%r12), %rax
+    cmp    STR_chars(%r11), %rax
+    jne    1f
+    movl   STR_length(%r12), %ecx             # len again (r8d was scaled)
+    mov    (STR_CHARS-8)(%r12,%rcx), %rax     # last qword of a
+    cmp    (STR_CHARS-8)(%r11,%rcx), %rax     # last qword of b
+    jne    1f
+    jmp    .Ljms_match
+3:  # longer: memcmp
+    push   %r8
+    push   %r11
+    push   %r12
+    sub    $8, %rsp                            # align the libc call
+    lea    STR_chars(%r12), %rdi
+    lea    STR_chars(%r11), %rsi
+    movl   STR_length(%r12), %edx
+    vzeroupper
+    call   memcmp@PLT
+    movabs $QNAN_BITS, %rsi                    # rsi is clobbered by the c call above
+    add    $8, %rsp
+    pop    %r12
+    pop    %r11
+    pop    %r8
+    movabs $QNAN_BITS, %rsi                    # restore the kernel constant
+    test   %eax, %eax
+    jne    1f                                  # differ: no match
+    jmp    .Ljms_match
 1:  NEXTI
-.Ljms_bail:
-    jmp    .Ldone
 .Ljms_match:
-    movl   4(%rbx), %r9d                      # target
+    movl   4(%rbx), %r9d                       # target
     shl    $4, %r9
-    mov    VM_code(%r14), %rcx
-    add    %r9, %rcx
-    mov    %rcx, %rbx
-    jmp    .Ldispatch
+    lea    (%rbp,%r9), %rbx  # code base cached in rbp
+    mov    (%rbx), %eax
+    jmp    *(%r13,%rax,8)
 1:  NEXTI
 
 # OP_JUMP_MATCH_BOOL (39)
+    .p2align 4
 .Lop_jump_match_bool:
-    movl   8(%rbx), %ecx                      # subject reg
-    mov    (%r15,%rcx,8), %rax                # subject
+    movl   8(%rbx), %ecx                       # subject reg
+    mov    (%r15,%rcx,8), %rax                 # subject
     movabs $TAG_BOOL_ENC, %rcx
     mov    %rcx, %rdx
     add    $1, %rdx                            # enc+1 = true encoding
@@ -1115,27 +1283,27 @@ vm_asm_x86_64_run:
     cmp    %edx, %eax
     jne    1f                                  # different bit: no match
     movl   4(%rbx), %r9d                       # target
-    mov    VM_code(%r14), %rcx
     shl    $4, %r9
-    add    %r9, %rcx
-    mov    %rcx, %rbx
-    jmp    .Ldispatch
+    lea    (%rbp,%r9), %rbx  # code base cached in rbp
+    mov    (%rbx), %eax
+    jmp    *(%r13,%rax,8)
 1:  NEXTI
 
 # OP_JUMP_MATCH_NONE (40)
+    .p2align 4
 .Lop_jump_match_none:
-    movl   8(%rbx), %ecx                      # subject reg
+    movl   8(%rbx), %ecx                       # subject reg
     movabs $TAG_NONE_ENC, %rax
     cmp    %rax, (%r15,%rcx,8)
     jne    1f                                  # not none: no match
     movl   4(%rbx), %r9d                       # target
-    mov    VM_code(%r14), %rcx
     shl    $4, %r9
-    add    %r9, %rcx
-    mov    %rcx, %rbx
-    jmp    .Ldispatch
+    lea    (%rbp,%r9), %rbx  # code base cached in rbp
+    mov    (%rbx), %eax
+    jmp    *(%r13,%rax,8)
 1:  NEXTI
 
+    .p2align 4
 .Lop_jump_table:
     TRY_JIT_LOOP
     movl   4(%rbx), %ecx                      # subject reg
@@ -1144,38 +1312,43 @@ vm_asm_x86_64_run:
     mov    %rax, %r10
     and    %r11, %r10
     cmp    %r11, %r10
-    jne    .Ljt_bail                          # not number: C
+    je     .Ljt_bail                          # tagged subject: not a number
     vmovq  %rax, %xmm0
     cvttsd2si %xmm0, %eax                     # (int)n
     vmovq  %rax, %xmm1
     cvtsi2sd %eax, %xmm1
     vucomisd %xmm1, %xmm0
-    jne    .Ljt_bail                          # fractional: C
+    jne    .Ljt_bail                          # fractional or out-of-range: fall
     movl   %eax, %r8d
     subl   8(%rbx), %r8d                       # offset = (int)n - min_val
-    # constants[op2]: addresses @ +8, count @ +24 (48-byte Constant)
+    # constants[op2]: addresses @ +8, count @ +16 (48-byte Constant)
     mov    VM_chunk(%r14), %rdi
     mov    CHUNK_constants(%rdi), %rdi
     movl   12(%rbx), %edx
     imul   $48, %edx, %edx
     add    %rdx, %rdi
     mov    8(%rdi), %r9                        # addresses
-    mov    24(%rdi), %ecx                      # count
+    mov    16(%rdi), %ecx                      # count
     cmpl   %ecx, %r8d
     jae    .Ljt_fall                           # out of range: no match
     movslq %r8d, %r8
     mov    (%r9,%r8,4), %r9d                   # addresses[offset]
     shl    $4, %r9
-    mov    VM_code(%r14), %rcx
-    add    %r9, %rcx
-    mov    %rcx, %rbx
-    jmp    .Ldispatch
+    lea    (%rbp,%r9), %rbx  # code base cached in rbp
+    mov    (%rbx), %eax
+    jmp    *(%r13,%rax,8)
 .Ljt_bail:
-    jmp    .Ldone
+    # non-number or fractional subject
+    add    $16, %rbx
+    mov    (%rbx), %eax
+    jmp    *(%r13,%rax,8)
 .Ljt_fall:
-    NEXTI
+    add    $16, %rbx
+    mov    (%rbx), %eax
+    jmp    *(%r13,%rax,8)
 
 # OP_SWITCH_STR (42)
+    .p2align 4
 .Lop_switch_str:
     movl   8(%rbx), %ecx                      # subj reg
     mov    (%r15,%rcx,8), %rax                # subj value
@@ -1193,23 +1366,39 @@ vm_asm_x86_64_run:
     movabs $PTR_MASK, %r9
     and    %r9, %rax                          # s
     mov    %rax, %r12                          # r12 = s
-    # lazy djb2: h = 5381; h = h*33 + c  (h in r8d)
+    # lazy djb2: h = h*33 + c (h in r8d)
     cmpb   $0, STR_hash_computed(%r12)
     jne    .Lsws_h2
     mov    $5381, %r8d
     movl   STR_length(%r12), %r10d            # len
     lea    STR_chars(%r12), %rdi
     xor    %ecx, %ecx
-1:  cmpl   %r10d, %ecx
+1:  mov    %r10d, %eax                        # len - i >= 4?
+    sub    %ecx, %eax
+    cmp    $4, %eax
+    jl     5f
+    movzbl (%rdi,%rcx), %r11d                 # c0
+    imul   $35937, %r11d, %r11d               # c0 * 33^3
+    movzbl 1(%rdi,%rcx), %eax                 # c1
+    imul   $1089, %eax, %eax                  # c1 * 33^2
+    add    %eax, %r11d
+    movzbl 2(%rdi,%rcx), %eax                 # c2
+    imul   $33, %eax, %eax                    # c2 * 33
+    add    %eax, %r11d
+    movzbl 3(%rdi,%rcx), %eax                 # c3
+    add    %eax, %r11d                        # r11d = c0*35937+c1*1089+c2*33+c3
+    imul   $1185921, %r8d, %eax               # h * 33^4
+    add    %r11d, %eax
+    mov    %eax, %r8d                         # h = group hash
+    add    $4, %ecx
+    jmp    1b
+5:  cmpl   %r10d, %ecx                        # tail: up to three bytes
     jae    2f
     movzbl (%rdi,%rcx), %eax
-    mov    %r8d, %r11d
-    shll   $5, %r11d                          # h<<5
-    add    %r8d, %r11d                        # (h<<5)+h = h*33
-    add    %eax, %r11d                        # + char
-    mov    %r11d, %r8d
+    imul   $33, %r8d, %r8d                    # h = h*33 + c
+    add    %eax, %r8d
     incl   %ecx
-    jmp    1b
+    jmp    5b
 2:  movl   %r8d, STR_hash(%r12)
     movb   $1, STR_hash_computed(%r12)
 .Lsws_h2:
@@ -1248,37 +1437,67 @@ vm_asm_x86_64_run:
     movl   STR_length(%r13), %r9d
     cmpl   STR_length(%r12), %r9d
     jne    .Lsws_default                       # length differs
-    # byte compare (saves e in r14? no — kernel reg! use rdx)
+    # content compare in qword chunks (e->target saved in rdx)
     movslq 4(%rdi), %rdx                       # save e->target in rdx
-    lea    STR_chars(%r12), %r10               # wait r10 was len earlier; done with it
-    lea    STR_chars(%r13), %r11               # scratch
-    movl   STR_length(%r12), %ecx              # len
-    xor    %eax, %eax
-3:  cmpl   %ecx, %eax
-    jae    .Lsws_match
-    movzbl (%r10,%rax), %r9d
-    movzbl (%r11,%rax), %r11d
-    cmpl   %r11d, %r9d
+    movl   STR_length(%r12), %ecx              # len (r9d already held it)
+    test   %ecx, %ecx
+    jz     .Lsws_match                         # both empty: match
+    cmp    $8, %ecx
+    ja     3f
+    # 1..8: one qword, garbage tail masked away
+    mov    STR_chars(%r12), %rax               # subject's first 8 bytes
+    xor    STR_chars(%r13), %rax               # diff; garbage in low bytes
+    shl    $3, %ecx                            # 8*len
+    neg    %ecx
+    add    $64, %ecx                           # cl = 64 - 8*len
+    shl    %cl, %rax                           # garbage shifts out the top
+    jne    .Lsws_default                       # differs: default
+    jmp    .Lsws_match
+3:  cmp    $16, %ecx
+    ja     4f
+    # 9..16: first and last qword, both fully in bounds
+    mov    STR_chars(%r12), %rax
+    cmp    STR_chars(%r13), %rax
     jne    .Lsws_default
-    incl   %eax
-    jmp    3b
+    mov    (STR_CHARS-8)(%r12,%rcx), %rax      # last qword of subject
+    cmp    (STR_CHARS-8)(%r13,%rcx), %rax      # last qword of case
+    jne    .Lsws_default
+    jmp    .Lsws_match
+4:  # longer: memcmp with the live scratch registers spilled
+    push   %r12
+    push   %r13
+    push   %rdx                                # e->target
+    sub    $8, %rsp                            # align the libc call
+    lea    STR_chars(%r12), %rdi
+    lea    STR_chars(%r13), %rsi
+    movl   STR_length(%r12), %edx
+    vzeroupper
+    call   memcmp@PLT
+    movabs $QNAN_BITS, %rsi                    # rsi is clobbered by the c call above
+    add    $8, %rsp
+    pop    %rdx
+    pop    %r13
+    pop    %r12
+    movabs $QNAN_BITS, %rsi                    # restore the kernel constant
+    test   %eax, %eax
+    jne    .Lsws_default                       # differs: default
+    jmp    .Lsws_match
 .Lsws_match:
     # rdx = e->target
     shl    $4, %rdx
-    mov    VM_code(%r14), %rcx
-    add    %rdx, %rcx
-    mov    %rcx, %rbx
-    jmp    .Ldispatch
+    lea    (%rbp,%rdx), %rbx  # code base cached in rbp
+    mov    (%rbx), %eax
+    jmp    *(%r13,%rax,8)
 .Lsws_default:
     # jump to c->str_switch.default_pc; r13 = c
     movslq 16(%r13), %rdx                      # default_pc
     shl    $4, %rdx
-    mov    VM_code(%r14), %rcx
-    add    %rdx, %rcx
-    mov    %rcx, %rbx
-    jmp    .Ldispatch
+    lea    (%rbp,%rdx), %rbx  # code base cached in rbp
+    mov    (%rbx), %eax
+    jmp    *(%r13,%rax,8)
 
 # OP_SWITCH_NUM (43)
+    .p2align 4
 .Lop_switch_num:
     movl   8(%rbx), %ecx                      # subj reg
     mov    (%r15,%rcx,8), %rax                # subj value
@@ -1291,12 +1510,18 @@ vm_asm_x86_64_run:
     mov    %rax, %r9
     and    %r11, %r9
     cmp    %r11, %r9
-    je     .Lswn_default                      # nan/inf bits: default
-    movabs $0x8000000000000000, %r11
+    jne    2f                                  # ordinary finite number
+    # exponent all ones: infinity stays a valid switch subject
+    movabs $0x000FFFFFFFFFFFFF, %r9
+    and    %r9, %rax
+    jnz    .Lswn_default                       # nan: default
+2:  movabs $0x8000000000000000, %r11
     cmp    %r11, %rax
     jne    1f
     xor    %eax, %eax                          # -0.0 -> +0.0
 1:  mov    %rax, %r12                          # r12 = canonical bits
+    mov    %rax, %r8                           # kept whole: the FNV shift below
+                                               # only consumes r12's low half
     # FNV-1a
     mov    $2166136261, %r10d
     mov    %r12d, %r9d
@@ -1330,23 +1555,14 @@ vm_asm_x86_64_run:
     cmpl   $0, 8(%rdi)
     jl     .Lswn_default                       # empty slot
     mov    (%rdi), %r9                         # e->bits
-    mov    %r12, %r11                          # bits (high half clobbered? r12 was shifted!)
-    # r12 high-half was destroyed by the FNV shift
-    movl   8(%rbx), %ecx
-    mov    (%r15,%rcx,8), %rax
-    movabs $0x8000000000000000, %r13
-    cmp    %r13, %rax
-    jne    3f
-    xor    %eax, %eax
-3:  cmp    %r9, %rax
+    cmp    %r9, %r8                           # canonical bits kept in r8
     jne    .Lswn_default                       # bits differ
     # match: jump to e->target
     movslq 8(%rdi), %r9
     shl    $4, %r9
-    mov    VM_code(%r14), %rcx
-    add    %r9, %rcx
-    mov    %rcx, %rbx
-    jmp    .Ldispatch
+    lea    (%rbp,%r9), %rbx  # code base cached in rbp
+    mov    (%rbx), %eax
+    jmp    *(%r13,%rax,8)
 .Lswn_default:
     # jump to c->num_switch.default_pc — reload c
     mov    VM_chunk(%r14), %rdi
@@ -1356,12 +1572,12 @@ vm_asm_x86_64_run:
     add    %rdx, %rdi                          # c
     movslq 16(%rdi), %r9                       # default_pc
     shl    $4, %r9
-    mov    VM_code(%r14), %rcx
-    add    %r9, %rcx
-    mov    %rcx, %rbx
-    jmp    .Ldispatch
+    lea    (%rbp,%r9), %rbx  # code base cached in rbp
+    mov    (%rbx), %eax
+    jmp    *(%r13,%rax,8)
 
 # OP_CMP_EQ (44) / OP_CMP_NEQ (45)
+    .p2align 4
 .Lop_cmp_eq:
     movl   8(%rbx), %ecx                      # left reg
     movl   12(%rbx), %edx                     # right reg
@@ -1374,36 +1590,52 @@ vm_asm_x86_64_run:
     jne    .Lceq_num                           # both plain numbers
     # one or both tagged:
     cmp    %rax, %rcx
-    je     .Lceq_true                          # identical bits: equal (none==none,
-                                                # string ptr eq, table eq ptr, etc.)
-    # string/string or table/table: content comparison (no bail)
+    jne    .Lceq_content                        # bits differ: content comparison
+    # identical tagged bits
     mov    %rax, %r10
     shr    $48, %r10
     and    $7, %r10d
-    cmp    $3, %r10d
-    jne    .Lceq_table                          # not string: maybe table
-    mov    %rcx, %r10
+    cmp    $6, %r10d
+    je     .Lceq_false                         # tagged NaN: never equal
+    jmp    .Lceq_true                          # none==none, string ptr eq, etc.
+.Lceq_content:
+    # bits differ with at least one tagged operand
+    movabs $TAG_NONE_ENC, %r8
+    cmp    %r8, %rax
+    je     .Lceq_false                       # l is none, r is not
+    cmp    %r8, %rcx
+    je     .Lceq_false                       # r is none, l is not
+    mov    %rsi, %r8
+    mov    %rax, %r9
+    and    %r8, %r9
+    cmp    %r8, %r9
+    jne    .Lceq_false                       # l plain: uncovered pair
+    mov    %rcx, %r9
+    and    %r8, %r9
+    cmp    %r8, %r9
+    jne    .Lceq_false                       # r plain: uncovered pair
+    mov    %rax, %r10
     shr    $48, %r10
-    and    $7, %r10d
-    cmp    $3, %r10d
-    jne    .Lceq_bail
+    and    $7, %r10d                         # ltag
+    mov    %rcx, %r11
+    shr    $48, %r11
+    and    $7, %r11d                         # rtag
+    cmp    %r10d, %r11d
+    jne    .Lceq_false                       # different tags: false
+    cmpl   $3, %r10d
+    je     .Lceq_str                         # string/string: content
+    cmpl   $4, %r10d
+    je     .Lceq_tab                         # table/table: content
+    jmp    .Lceq_false                       # bool true/false, distinct
+                                             # functions, nan payloads: false
+.Lceq_str:
     call   .Lstr_eq
-    jne    .Lceq_false                          # content differs
-    jmp    .Lceq_true                          # content equal
-.Lceq_table:
-    mov    %rax, %r10
-    shr    $48, %r10
-    and    $7, %r10d
-    cmp    $4, %r10d
-    jne    .Lceq_bail                          # not table: C ladder
-    mov    %rcx, %r10
-    shr    $48, %r10
-    and    $7, %r10d
-    cmp    $4, %r10d
-    jne    .Lceq_bail
+    jne    .Lceq_false                       # content differs
+    jmp    .Lceq_true                        # content equal
+.Lceq_tab:
     call   .Ltable_eq
-    jne    .Lceq_false                          # content differs
-    jmp    .Lceq_true                          # content equal
+    jne    .Lceq_false                        # content differs
+    jmp    .Lceq_true                         # content equal
 .Lceq_num:
     vmovq  %rax, %xmm0
     vmovq  %rcx, %xmm1
@@ -1411,8 +1643,6 @@ vm_asm_x86_64_run:
     jp     .Lceq_false                         # nan == -> false
     jne    .Lceq_false
     jmp    .Lceq_true
-.Lceq_bail:
-    jmp    .Ldone
 .Lceq_true:
     movabs $TAG_BOOL_ENC, %r12
     or     $1, %r12                            # MAKE_BOOL(true)
@@ -1430,8 +1660,11 @@ vm_asm_x86_64_run:
     jne    1f
     call   .Ldec_ref
 1:  mov    %r12, (%r15,%r9,8)
-    NEXTI
+    add    $16, %rbx
+    mov    (%rbx), %eax
+    jmp    *(%r13,%rax,8)
 
+    .p2align 4
 .Lop_cmp_neq:
     movl   8(%rbx), %ecx
     movl   12(%rbx), %edx
@@ -1443,35 +1676,52 @@ vm_asm_x86_64_run:
     cmp    %r11, %r10
     jne    .Lcneq_num                          # both plain numbers
     cmp    %rax, %rcx
-    je     .Lcneq_false                        # identical bits -> equal -> neq false
-    # string/string or table/table: content comparison (no bail)
+    jne    .Lcneq_content                      # bits differ: content comparison
+    # identical tagged bits: the NaN value still compares unequal; the other
+    # tagged values are equal to themselves, so neq is false
     mov    %rax, %r10
     shr    $48, %r10
     and    $7, %r10d
-    cmp    $3, %r10d
-    jne    .Lcneq_table                        # not string: maybe table
-    mov    %rcx, %r10
+    cmp    $6, %r10d
+    je     .Lcneq_true                         # tagged NaN: neq true
+    jmp    .Lcneq_false
+.Lcneq_content:
+    # bits differ with at least one tagged operand
+    movabs $TAG_NONE_ENC, %r8
+    cmp    %r8, %rax
+    je     .Lcneq_true                       # l is none, r is not: neq
+    cmp    %r8, %rcx
+    je     .Lcneq_true                       # r is none, l is not: neq
+    mov    %rax, %r10
     shr    $48, %r10
-    and    $7, %r10d
-    cmp    $3, %r10d
-    jne    .Lcneq_bail
+    and    $7, %r10d                         # ltag (garbage when l plain: see below)
+    mov    %rsi, %r8
+    mov    %rax, %r9
+    and    %r8, %r9
+    cmp    %r8, %r9
+    jne    .Lcneq_true                       # l plain: uncovered -> neq
+    mov    %rcx, %r9
+    and    %r8, %r9
+    cmp    %r8, %r9
+    jne    .Lcneq_true                       # r plain: uncovered -> neq
+    mov    %rcx, %r11
+    shr    $48, %r11
+    and    $7, %r11d                         # rtag
+    cmp    %r10d, %r11d
+    jne    .Lcneq_true                       # different tags: uncovered -> neq
+    cmpl   $3, %r10d
+    je     .Lcneq_str                        # string/string: content
+    cmpl   $4, %r10d
+    je     .Lcneq_tab                        # table/table: content
+    jmp    .Lcneq_true                       # bool true/false, functions, nan: neq
+.Lcneq_str:
     call   .Lstr_eq
-    jne    .Lcneq_true                          # content differs -> neq true
-    jmp    .Lcneq_false                         # equal -> neq false
-.Lcneq_table:
-    mov    %rax, %r10
-    shr    $48, %r10
-    and    $7, %r10d
-    cmp    $4, %r10d
-    jne    .Lcneq_bail                         # not table: C ladder
-    mov    %rcx, %r10
-    shr    $48, %r10
-    and    $7, %r10d
-    cmp    $4, %r10d
-    jne    .Lcneq_bail
+    jne    .Lcneq_true                       # contents differ -> neq true
+    jmp    .Lcneq_false                      # equal -> neq false
+.Lcneq_tab:
     call   .Ltable_eq
-    jne    .Lcneq_true                          # content differs -> neq true
-    jmp    .Lcneq_false                         # equal -> neq false
+    jne    .Lcneq_true                       # contents differ -> neq true
+    jmp    .Lcneq_false                      # equal -> neq false
 .Lcneq_num:
     vmovq  %rax, %xmm0
     vmovq  %rcx, %xmm1
@@ -1479,8 +1729,6 @@ vm_asm_x86_64_run:
     jp     .Lcneq_true                         # nan != -> true
     jne    .Lcneq_true
     jmp    .Lcneq_false
-.Lcneq_bail:
-    jmp    .Ldone
 .Lcneq_true:
     movabs $TAG_BOOL_ENC, %r12
     or     $1, %r12
@@ -1498,7 +1746,9 @@ vm_asm_x86_64_run:
     jne    1f
     call   .Ldec_ref
 1:  mov    %r12, (%r15,%r9,8)
-    NEXTI
+    add    $16, %rbx
+    mov    (%rbx), %eax
+    jmp    *(%r13,%rax,8)
 
     CMPV cmp_eq_num,  je, 3f
     CMPV cmp_neq_num, jne, 2f
@@ -1508,6 +1758,7 @@ vm_asm_x86_64_run:
     CMPV cmp_gte, jae, 3f
 
 # OP_FOR_INIT (52)
+    .p2align 4
 .Lop_for_init:
     movl   4(%rbx), %r9d                    # var_reg
     movl   8(%rbx), %ecx                    # end_reg
@@ -1543,48 +1794,19 @@ vm_asm_x86_64_run:
     vmovq  %xmm0, (%rdi)                    # foriter.index
     vmovq  %xmm1, 8(%rdi)                   # .end
     vmovq  %xmm2, 16(%rdi)                  # .step
+    mov    %rdi, VM_iterator_top(%r14)      # publish the new active frame
     NEXTI
 .Lfor_init_nonnum:
     pxor   %xmm0, %xmm0
     vmovq  %xmm0, (%rdi)
     vmovq  %xmm0, 8(%rdi)
     vmovq  %xmm0, 16(%rdi)
+    mov    %rdi, VM_iterator_top(%r14)      # publish the new active frame
     NEXTI
 .Lfor_init_overflow:
     subl   $1, VM_iterator_depth(%r14)
+    subq   $24, VM_iterator_top(%r14)      # keep the cached frame in step
     jmp    .Ldone
-
-    movl   4(%rbx), %r9d                    # var_reg
-    movl   8(%rbx), %ecx                    # end_reg
-    movl   12(%rbx), %edx                   # step_reg
-    mov    VM_iterator_depth(%r14), %eax
-    add    $1, %eax
-    mov    %eax, VM_iterator_depth(%r14)
-    cmpl   $1024, %eax                      # VM_MAX_ITER_STACK
-    jae    .Lfor_init_overflow
-    mov    VM_iterator_stack(%r14), %rdi    # foriter* base
-    # frame address = base + depth*24 (ForIter = 3 doubles)
-    imul   $3, %eax, %eax                   # depth * 3 doubles
-    lea    (%rdi,%rax,8), %rdi              # &iterator_stack[depth]
-    mov    (%r15,%r9,8), %r8                # vstart
-    mov    (%r15,%rcx,8), %rcx              # vend
-    mov    (%r15,%rdx,8), %rdx              # vstep
-    # all three plain (IS_NUMBER == IS_PLAIN)?
-    mov    %r8, %r10
-    and    %rcx, %r10
-    and    %rdx, %r10
-    mov    %rsi, %r11                       # QNAN_BITS
-    mov    %r10, %rax
-    and    %r11, %rax
-    cmp    %r11, %rax
-    jne    .Lfor_init_nonnum                # some operand tagged -> 0,0,0
-    vmovq  %r8, %xmm0
-    vmovq  %rcx, %xmm1
-    vmovq  %rdx, %xmm2
-    vmovq  %xmm0, (%rdi)                    # foriter.index
-    vmovq  %xmm1, 8(%rdi)                   # .end
-    vmovq  %xmm2, 16(%rdi)                  # .step
-    NEXTI
 
 # FOR_NEXT (53)
     FORCOND for_next, NEXTI, jump_op1
@@ -1592,6 +1814,7 @@ vm_asm_x86_64_run:
     FORCOND for_next_loop, jump_op1, NEXTI
 
 # OP_TABLE_ITER_INIT (55)
+    .p2align 4
 .Lop_table_iter_init:
     movl   VM_table_iter_depth(%r14), %eax
     leal   1(%eax), %edx
@@ -1600,11 +1823,11 @@ vm_asm_x86_64_run:
     movl   %edx, VM_table_iter_depth(%r14)
     movl   4(%rbx), %ecx                      # table reg
     mov    (%r15,%rcx,8), %rax                # table value
-    mov    %rax, %r10                          # keep original bits in r10
+    mov    %rax, %r10                         # keep original bits in r10
     mov    %rsi, %r11
-    and    %r11, %r10                          # r10 = val & QNAN
+    and    %r11, %r10                         # r10 = val & QNAN
     cmp    %r11, %r10
-    jne    1f                                  # not tagged: empty iter
+    jne    1f                                 # not tagged: empty iter
     shr    $48, %rax                          # tag from ORIGINAL bits (rax intact path)
     and    $7, %eax
     cmp    $4, %eax
@@ -1618,7 +1841,7 @@ vm_asm_x86_64_run:
     movl   VM_table_iter_depth(%r14), %edx
     movslq %edx, %rdx
     shl    $5, %rdx
-    add    %rdx, %rdi                          # iter
+    add    %rdx, %rdi                         # iter
     mov    %rax, TI_table(%rdi)
     movl   $0, TI_array_index(%rdi)
     movl   $0, TI_bucket_index(%rdi)
@@ -1640,13 +1863,14 @@ vm_asm_x86_64_run:
 .Ltin_bail:
     jmp    .Ldone
 
+    .p2align 4
 .Lop_table_iter_next:
     TRY_JIT_LOOP
     movl   VM_table_iter_depth(%r14), %eax
     shl    $5, %eax
     mov    VM_table_iters(%r14), %rdi
     add    %rdi, %rax                          # iter
-    mov    TI_table(%rax), %r10                 # t
+    mov    TI_table(%rax), %r10                # t
     testq  %r10, %r10
     je     .Ltin_exit                          # empty: pop + exit
     # generation guard
@@ -1665,9 +1889,9 @@ vm_asm_x86_64_run:
     # NONE slot? (bits == TAG_NONE_ENC)
     movabs $TAG_NONE_ENC, %r11
     cmp    %r11, %r12
-    je     .Ltin_next_slot                    # skip hole
+    je     .Ltin_next_slot                     # skip hole
     # publish into regs[op0]
-    movl   4(%rbx), %ecx                      # var reg
+    movl   4(%rbx), %ecx                       # var reg
     mov    (%r15,%rcx,8), %r8                  # old
     mov    %r12, (%r15,%rcx,8)
     # val tagged? incref
@@ -1679,7 +1903,7 @@ vm_asm_x86_64_run:
     mov    %r12, %rdi
     call   .Linc_ref
 1:  movl   4(%rbx), %ecx                      # var reg reload
-    mov    (%r15,%rcx,8), %r8                  # old (re-read)
+    mov    (%r15,%rcx,8), %r8                 # old (re-read)
     mov    %rsi, %r11
     mov    %r8, %r10
     and    %r11, %r10
@@ -1733,22 +1957,63 @@ vm_asm_x86_64_run:
     subl   $1, VM_table_iter_depth(%r14)
     movl   12(%rbx), %ecx                      # exit addr
     shl    $4, %ecx
-    mov    VM_code(%r14), %rdx
-    add    %rdx, %rcx
-    mov    %rcx, %rbx
-    jmp    .Ldispatch
+    lea    (%rbp,%rcx), %rbx                   # code base cached in rbp
+    mov    (%rbx), %eax                # dispatch from the jump target
+    jmp    *(%r13,%rax,8)
 .Ltin_hash:
-    jmp    .Ldone                              # hash part: C
+    # hash part: the same bucket-walk the c handler runs
+    mov    TBL_entries(%r10), %r11
+    test   %r11, %r11
+    jz     .Ltin_exit                          # no hash part: pop + exit
+.Ltin_hloop:
+    movl   TI_bucket_index(%rax), %ecx         # while (bi < cap || ce)
+    cmpl   TBL_capacity(%r10), %ecx
+    jl     .Ltin_hbody
+    cmpq   $0, TI_current_entry(%rax)
+    jne    .Ltin_hbody
+    jmp    .Ltin_exit                          # scan finished: pop + exit
+.Ltin_hbody:
+    cmpq   $0, TI_current_entry(%rax)
+    jne    .Ltin_hyield
+    mov    (%r11,%rcx,8), %r8                  # ce = entries[bi]
+    mov    %r8, TI_current_entry(%rax)
+    incl   TI_bucket_index(%rax)               # bi++
+    jmp    .Ltin_hloop
+.Ltin_hyield:
+    mov    TI_current_entry(%rax), %r11        # entry
+    mov    TE_next(%r11), %r8
+    mov    %r8, TI_current_entry(%rax)         # advance the chain cursor
+    mov    TE_value(%r11), %r12                # value in r12: survives helpers
+    mov    %rsi, %r10                          # t is dead from here on
+    mov    %r12, %rdi
+    and    %r10, %rdi
+    cmp    %r10, %rdi
+    jne    1f                                  # plain value: no incref
+    call   .Linc_ref
+1:  movl   4(%rbx), %ecx                       # var reg
+    mov    (%r15,%rcx,8), %r8                  # old
+    mov    %rsi, %r10
+    mov    %r8, %rdi
+    and    %r10, %rdi
+    cmp    %r10, %rdi
+    jne    2f                                  # old plain: no decref
+    call   .Ldec_ref
+    movl   4(%rbx), %ecx                       # var reg reload
+2:  mov    %r12, (%r15,%rcx,8)
+    NEXTI
 
 # OP_POP_ITER (57) / OP_POP_TABLE_ITER (58)
+    .p2align 4
 .Lop_pop_iter:
     movl   VM_iterator_depth(%r14), %eax
     testl  %eax, %eax
-    jns    1f
-    subl   $1, %eax
+    js     1f                              # negative: nothing to pop (c semantics)
+    subl   $1, %eax                        # depth >= 0: pop the frame
     movl   %eax, VM_iterator_depth(%r14)
+    subq   $24, VM_iterator_top(%r14)      # keep the cached frame in step
 1:  NEXTI
 
+    .p2align 4
 .Lop_pop_table_iter:
     movl   VM_table_iter_depth(%r14), %eax
     testl  %eax, %eax
@@ -1758,6 +2023,7 @@ vm_asm_x86_64_run:
 1:  NEXTI
 
 # OP_TABLE_GET (59)
+    .p2align 4
 .Lop_table_get:
     movl   4(%rbx), %r9d                        # dest
     movl   8(%rbx), %ecx                        # table reg
@@ -1781,42 +2047,41 @@ vm_asm_x86_64_run:
     mov    %r12, %rax
     and    %r10, %rax
     cmp    %r10, %rax
-    jne    .Ltg_hash                            # tagged key -> hash walk
+    je     .Ltg_hash                             # tagged key -> hash walk
     # array part fast path: num in [1, 2^31-1], whole, in range
     vmovq  %r12, %xmm0
-    cvttsd2si %xmm0, %rax                       # (int)num (trunc)
+    cvttsd2si %xmm0, %rax                        # (int)num (trunc)
     cvtsi2sd %rax, %xmm1
     ucomisd %xmm1, %xmm0
-    jne    .Ltg_hash                            # not whole -> hash walk
-    jp     .Ltg_hash                            # nan key -> hash walk
+    jne    .Ltg_hash                             # not whole -> hash walk
+    jp     .Ltg_hash                             # nan key -> hash walk
     test   %rax, %rax
-    jle    .Ltg_hash                            # num < 1 -> hash walk
+    jle    .Ltg_hash                             # num < 1 -> hash walk
     cmp    $0x7FFFFFFF, %rax
-    jg     .Ltg_hash                            # num > 2^31-1 -> hash walk
-    lea    -1(%rax), %r8                        # idx0
+    jg     .Ltg_hash                             # num > 2^31-1 -> hash walk
+    lea    -1(%rax), %r8                         # idx0
     cmp    TBL_array_count(%rdi), %r8d
-    jge    .Ltg_hash                            # idx >= array_count -> hash
+    jge    .Ltg_hash                             # idx >= array_count -> hash
     mov    TBL_array_part(%rdi), %r11
     test   %r11, %r11
-    jz     .Ltg_hash                            # no array part -> hash
-    mov    (%r11,%r8,8), %rax                   # val = array_part[idx]
+    jz     .Ltg_hash                             # no array part -> hash
+    mov    (%r11,%r8,8), %r12                    # val = array_part[idx] (r12 survives helpers)
     movabs $TAG_NONE_ENC, %r10
-    cmp    %r10, %rax
-    je     .Ltg_hash                            # empty slot -> hash walk
+    cmp    %r10, %r12
+    je     .Ltg_hash                             # empty slot -> hash walk
     # hit: incref if tagged, then store
     mov    %rsi, %r10
-    mov    %rax, %r11
+    mov    %r12, %r11
     and    %r10, %r11
     cmp    %r10, %r11
     jne    .Ltg_store
-    mov    %rax, %rdi
+    mov    %r12, %rdi
     call   .Linc_ref
     jmp    .Ltg_store
-    # hash walk
 .Ltg_hash:
     mov    TBL_entries(%rdi), %r11
     test   %r11, %r11
-    jz     .Ltg_none                            # no hash part -> miss NONE
+    jz     .Ltg_n1                              # no hash part -> miss NONE
     # hash_value_key inline
     mov    %rsi, %r10
     mov    %r12, %rax
@@ -1838,20 +2103,38 @@ vm_asm_x86_64_run:
     movzbl STR_hash_computed(%r8), %eax
     testl  %eax, %eax
     jnz    1f
-    # compute djb2: h = 5381; h = (h<<5)+h + c
+    # lazy djb2: h = h*33 + c, unrolled four bytes at a time
     mov    $5381, %ecx                         # h
     movl   STR_length(%r8), %edx               # len
     xor    %r9d, %r9d                          # i
     lea    STR_chars(%r8), %r10
-2:  cmpl   %edx, %r9d
-    jge    3f
+2:  mov    %edx, %eax                          # len - i >= 4?
+    sub    %r9d, %eax
+    cmp    $4, %eax
+    jl     3f
+    movzbl (%r10,%r9,1), %r11d                 # c0
+    imul   $35937, %r11d, %r11d                # c0 * 33^3
+    movzbl 1(%r10,%r9,1), %eax                 # c1
+    imul   $1089, %eax, %eax                   # c1 * 33^2
+    add    %eax, %r11d
+    movzbl 2(%r10,%r9,1), %eax                 # c2
+    imul   $33, %eax, %eax                     # c2 * 33
+    add    %eax, %r11d
+    movzbl 3(%r10,%r9,1), %eax                 # c3
+    add    %eax, %r11d                         # r11d = c0*35937+c1*1089+c2*33+c3
+    imul   $1185921, %ecx, %eax                # h * 33^4
+    add    %r11d, %eax
+    mov    %eax, %ecx                          # h = group hash
+    add    $4, %r9d
+    jmp    2b
+3:  cmpl   %edx, %r9d                          # tail: up to three bytes
+    jge    4f
     movzbl (%r10,%r9,1), %eax
-    shl    $5, %ecx
-    add    %ecx, %ecx                           # h = h*33
+    imul   $33, %ecx, %ecx                     # h = h*33 + c
     add    %eax, %ecx
     inc    %r9d
-    jmp    2b
-3:  movl   %ecx, STR_hash(%r8)
+    jmp    3b
+4:  movl   %ecx, STR_hash(%r8)
     movb   $1, STR_hash_computed(%r8)
     mov    %ecx, %eax
 1:  movl   STR_hash(%r8), %eax                 # hash
@@ -1874,27 +2157,46 @@ vm_asm_x86_64_run:
     mov    %r11d, %eax                          # hash
 .Ltg_walk:
     mov    %eax, %r9d                           # hash (32-bit)
+
     mov    TBL_capacity(%rdi), %ecx             # capacity (pow2)
     dec    %ecx
     and    %ecx, %eax                           # index = hash & (cap-1)
     mov    TBL_entries(%rdi), %r11
     mov    (%r11,%rax,8), %r10                  # entry = entries[index]
     test   %r10, %r10
-    jz     .Ltg_none                            # empty bucket -> miss
+    jz     .Ltg_n2                              # empty bucket -> miss
 .Ltg_chain:
     cmpl   %r9d, TE_hash(%r10)
     jne    .Ltg_next
+.Ltg_keq:
     # key_equal(entry->key, key) inline
     mov    TE_key(%r10), %rax                   # a
+    # NaN never equals: the tag test masks away the payload bits, matching the
+    # c semantics for tagged NaN values of any sign/payload
+    movabs $(QNAN_BITS | (7 << 48)), %r11
+    movabs $TAG_NAN_ENC, %rdx
+    mov    %rax, %rcx
+    and    %r11, %rcx
+    cmp    %rdx, %rcx
+    je     .Ltg_next                            # a is a tagged NaN
+    mov    %r12, %rcx
+    and    %r11, %rcx
+    cmp    %rdx, %rcx
+    je     .Ltg_next                            # b is a tagged NaN
     # fast: bitwise equal (covers same-pointer strings & tagged pairs)
     cmp    %r12, %rax
-    je     .Ltg_hit                             # a == b
-    # NAN never equal
-    movabs $TAG_NAN_ENC, %r11
-    cmp    %r11, %rax
-    je     .Ltg_next
-    cmp    %r11, %r12
-    je     .Ltg_next
+    jne    .Ltg_b1
+    # tagged: same object; plain: NaN self-compare comes back unordered
+    mov    %rsi, %r11
+    mov    %rax, %rcx
+    and    %r11, %rcx
+    cmp    %r11, %rcx
+    je     .Ltg_hit
+    vmovq  %rax, %xmm0
+    vucomisd %xmm0, %xmm0
+    jp     .Ltg_next
+    jmp    .Ltg_hit
+.Ltg_b1:
     # both strings? (a tagged string && b tagged string)
     mov    %rsi, %r11
     mov    %rax, %rcx
@@ -1919,47 +2221,85 @@ vm_asm_x86_64_run:
     movl   STR_length(%r8), %ecx
     cmpl   %ecx, STR_length(%rdx)
     jne    .Ltg_next                            # len differ
-    # memcmp(sa->chars, sb->chars, len)
-    lea    STR_chars(%r8), %rdi                 # dst for repcmpsb
-    lea    STR_chars(%rdx), %rsi                # src
-    mov    %ecx, %eax
-    mov    %rcx, %rcx
-    repe cmpsb
-    jne    .Ltg_restore_qnan                    # bytes differ
+    # key compare: qword chunks inline, memcmp only for long keys
+    test   %ecx, %ecx
+    jz     .Ltg_hit                             # both empty keys: equal
+    cmp    $8, %ecx
+    ja     1f
+    # 1..8 bytes: one qword, garbage tail masked off
+    mov    STR_chars(%r8), %rax                 # first 8 bytes of sa
+    xor    STR_chars(%rdx), %rax                # diff; garbage in the low bytes
+    shl    $3, %ecx                             # 8*len
+    neg    %ecx
+    add    $64, %ecx                            # cl = 64 - 8*len
+    shl    %cl, %rax                            # garbage shifts out the top
+    jne    .Ltg_next                            # differs somewhere in [0,len)
     jmp    .Ltg_hit
-.Ltg_restore_qnan:
-    movabs $QNAN_BITS, %rsi                     # rsi clobbered by cmpsb
-    jmp    .Ltg_next
+1:  cmp    $16, %ecx
+    ja     .Ltg_scmp_long                       # > 16: memcmp
+    # 9..16: first and last qword, both fully in bounds
+    mov    STR_chars(%r8), %rax
+    cmp    STR_chars(%rdx), %rax
+    jne    .Ltg_next
+    mov    (STR_CHARS-8)(%r8,%rcx), %rax        # last qword of sa
+    cmp    (STR_CHARS-8)(%rdx,%rcx), %rax       # last qword of sb
+    jne    .Ltg_next
+    jmp    .Ltg_hit
 .Ltg_justnum:
     mov    %r12, %rcx
     and    %r11, %rcx
     cmp    %r11, %rcx
-    jne    .Ltg_next                            # types differ
-    # plain numbers: == (bit compare is what C == does for non-NaN)
-    cmp    %r12, %rax
-    je     .Ltg_hit
-    jmp    .Ltg_next
+    je     .Ltg_next                            # b tagged: types differ
+    # plain numbers: fp compare gives c == semantics (covers -0.0 vs +0.0)
+    vmovq  %rax, %xmm0
+    vmovq  %r12, %xmm1
+    ucomisd %xmm1, %xmm0
+    jp     .Ltg_next                            # NaN: never equal
+    jne    .Ltg_next
+    jmp    .Ltg_hit
 .Ltg_maybe_num:
     # a tagged non-string; if b same-tag non-number: bitwise already false
     jmp    .Ltg_next
+.Ltg_scmp_long:
+    # key longer than sixteen bytes
+    sub    $32, %rsp
+    mov    %r9, 0(%rsp)                          # hash
+    mov    %r10, 8(%rsp)                          # chain entry
+    mov    %rsi, 16(%rsp)                         # kernel QNAN constant
+    lea    STR_chars(%r8), %rdi                   # sa chars
+    lea    STR_chars(%rdx), %rsi                  # sb chars
+    mov    %ecx, %edx                             # len
+    vzeroupper
+    call   memcmp@PLT
+    movabs $QNAN_BITS, %rsi            # rsi is clobbered by the c call above
+    mov    0(%rsp), %r9
+    mov    8(%rsp), %r10
+    mov    16(%rsp), %rsi
+    add    $32, %rsp
+    test   %eax, %eax                            # zf=1 iff equal
+    jne    .Ltg_next
+    jmp    .Ltg_hit
 .Ltg_next:
     mov    TE_next(%r10), %r10
     test   %r10, %r10
     jnz    .Ltg_chain
-    jmp    .Ltg_none                            # end of chain -> miss
+    jmp    .Ltg_n3                              # end of chain -> miss
 .Ltg_hit:
     mov    %r10, %r8                            # save entry
-    mov    TE_value(%r8), %rax                  # val
+    mov    TE_value(%r8), %r12                  # val in r12 (survives helpers)
     mov    %rsi, %r11
-    mov    %rax, %r10
+    mov    %r12, %r10
     and    %r11, %r10
     cmp    %r11, %r10
     jne    .Ltg_store                           # plain number: no incref
-    mov    %rax, %rdi
+    mov    %r12, %rdi
     call   .Linc_ref
     jmp    .Ltg_store
+.Ltg_n1:
+.Ltg_n2:
+.Ltg_n3:
 .Ltg_none:
-    movabs $TAG_NONE_ENC, %rax                  # val = NONE
+    movabs $TAG_NONE_ENC, %r12                  # val = NONE
 .Ltg_store:
     # dest reg (r9d may be clobbered by helpers): reload
     movl   4(%rbx), %r9d
@@ -1971,10 +2311,11 @@ vm_asm_x86_64_run:
     jne    1f
     call   .Ldec_ref
     movl   4(%rbx), %r9d
-1:  mov    %rax, (%r15,%r9,8)
+1:  mov    %r12, (%r15,%r9,8)
     NEXTI
 
 # OP_TABLE_GET_CONST (60)
+    .p2align 4
 .Lop_table_get_const:
     movl   4(%rbx), %r9d                       # dest
     movl   8(%rbx), %ecx                       # table reg
@@ -1985,78 +2326,115 @@ vm_asm_x86_64_run:
     mov    %rax, %r8
     and    %r10, %r8
     cmp    %r10, %r8
-    jne    .Ldone                              # not tagged -> C handles
+    jne    .Ltgc_none                          # not tagged: result is none
     shr    $48, %rax
     and    $7, %eax
     cmp    $4, %eax
-    jne    .Ldone                              # not table -> C
+    jne    .Ltgc_none                          # not table: result is none
     movl   8(%rbx), %ecx
     mov    (%r15,%rcx,8), %rax
     movabs $PTR_MASK, %r10
     and    %r10, %rax                          # t
-    mov    %rax, %r12                          # keep t in r12
-    # ic = vm->const_ic; guard capacity
-    mov    VM_const_ic(%r14), %rdx
-    test   %rdx, %rdx
-    jz     .Ldone
-    mov    VM_const_ic_cap(%r14), %ecx         # capacity
-    # pc = ip - code
-    mov    %rbx, %r8
-    sub    VM_code(%r14), %r8
-    sar    $4, %r8
-    cmpl   %ecx, %r8d
-    jae    .Ldone                              # pc out of IC range -> C
-    imul   $TIC_SIZE, %r8, %r8
-    add    %rdx, %r8                           # ic slot ptr
-    # ic->table == t ?
-    mov    (%r8), %rcx
-    cmp    %r12, %rcx
-    jne    .Ldone
-    # key_str = constants[key_idx].cached_str
+    mov    %rax, %r12                          # keep t in r12 (survives the helper)
+    # key_str through the interned-string mirror
+    mov    VM_const_str_cache(%r14), %r11
+    test   %r11, %r11
+    jz     1f
+    mov    (%r11,%rdx,8), %r11                 # key_str
+    test   %r11, %r11
+    jnz    2f
+1:  # mirror miss or unfilled: decode constants[key_idx].cached_str
     mov    VM_chunk(%r14), %rdi
     mov    CHUNK_constants(%rdi), %rdi
-    movl   12(%rbx), %edx
     imul   $48, %edx, %edx
     add    %rdx, %rdi
     mov    CONST_cached_str(%rdi), %r11         # key_str
-    # ic->key == key_str ?
-    mov    TIC_key(%r8), %rcx
+2:  # ic slot: pc = (ip - code) / 16; a null ic just skips the refill
+    mov    VM_const_ic(%r14), %rdx
+    xor    %r9, %r9                             # ic = NULL default (r9 carries it)
+    test   %rdx, %rdx
+    jz     .Ltgc_miss                          # no IC array at all: slow, no refill
+    mov    VM_const_ic_cap(%r14), %ecx          # capacity
+    mov    %rbx, %r8
+    sub    %rbp, %r8
+    sar    $4, %r8
+    cmpl   %ecx, %r8d
+    jae    .Ltgc_miss                          # pc out of IC range: slow, no refill
+    imul   $TIC_SIZE, %r8, %r8
+    add    %rdx, %r8                           # base + pc*TIC_SIZE
+    mov    %r8, %r9                             # ic slot ptr
+.Ltgc_check:
+    # table/key/generation/entry still describe this exact lookup?
+    mov    (%r9), %rcx
+    cmp    %r12, %rcx
+    jne    .Ltgc_miss
+    mov    TIC_key(%r9), %rcx
     cmp    %r11, %rcx
-    jne    .Ldone
-    # ic->generation == t->generation ?
-    mov    TIC_generation(%r8), %ecx
+    jne    .Ltgc_miss
+    mov    TIC_generation(%r9), %ecx
     cmp    TBL_generation(%r12), %ecx
-    jne    .Ldone
-    # entry != NULL ?
-    mov    TIC_entry(%r8), %rcx
+    jne    .Ltgc_miss
+    mov    TIC_entry(%r9), %rcx
     test   %rcx, %rcx
-    jz     .Ldone
-    # val = entry->value
+    jz     .Ltgc_miss                          # cold slot: slow path refills it
+    # hit: val = entry->value; incref when tagged
     mov    TE_value(%rcx), %rax
-    # incref val if tagged
     mov    %rsi, %r10
     mov    %rax, %r11
     and    %r10, %r11
     cmp    %r10, %r11
     jne    1f
+    mov    %rax, %rdi                          # the incref takes the value itself
     push   %rax
     push   %rcx
     call   .Linc_ref
     pop    %rcx
     pop    %rax
-1:  # old dest dec if tagged, store
-    movl   4(%rbx), %r9d
+1:  jmp    .Ltgc_store
+.Ltgc_miss:
+    # inline-cache miss
+    sub    $16, %rsp
+    mov    %rsi, (%rsp)                        # home the QNAN constant
+    mov    %r14, %rdi                          # vm
+    mov    %r12, %rsi                          # table
+    mov    %r11, %rdx                          # key_str
+    mov    %r9, %rcx                           # ic (null when out of range)
+    vzeroupper
+    call   vm_asm_ic_get_slow@PLT
+    movabs $QNAN_BITS, %rsi            # rsi is clobbered by the c call above
+    mov    (%rsp), %rsi                        # restore the kernel constant
+    add    $16, %rsp
+    # rax = value (already incref'd on hit)
+.Ltgc_store:
+    movl   4(%rbx), %r9d                       # dest (reload: volatile)
     mov    (%r15,%r9,8), %rdx                  # old
     mov    %rsi, %r10
     mov    %rdx, %rdi
     and    %r10, %rdi
     cmp    %r10, %rdi
     jne    2f
-    call   .Ldec_ref
+    mov    %rax, %r12                          # the table pointer is dead here: use r12
+    call   .Ldec_ref                           # to carry the value across the decref
+    mov    %r12, %rax
 2:  mov    %rax, (%r15,%r9,8)
+    NEXTI
+.Ltgc_none:
+    # not a table: the c handler answers none
+    movl   4(%rbx), %r9d                       # dest
+    mov    (%r15,%r9,8), %rdx                  # old
+    mov    %rsi, %r10
+    mov    %rdx, %rdi
+    and    %r10, %rdi
+    cmp    %r10, %rdi
+    jne    1f
+    call   .Ldec_ref
+    movl   4(%rbx), %r9d                       # dest reload after the call
+1:  movabs $TAG_NONE_ENC, %rax
+    mov    %rax, (%r15,%r9,8)
     NEXTI
 
 # OP_TABLE_GET_INT (61)
+    .p2align 4
 .Lop_table_get_int:
     movl   4(%rbx), %r9d                      # dst
     movl   8(%rbx), %ecx                      # table reg
@@ -2066,7 +2444,13 @@ vm_asm_x86_64_run:
     mov    %rdi, %rcx
     and    %rax, %rcx
     cmp    %rax, %rcx
-    je     .Ldone                             # not tagged: C handles it
+    jne    .Ldone                             # plain value: C handles it
+    shr    $48, %rdi
+    and    $7, %edi
+    cmpl   $4, %edi                           # defensive tag check: a non-table
+    jne    .Ldone                             # tagged value must go to C
+    movl   8(%rbx), %ecx                      # reload table reg
+    mov    (%r15,%rcx,8), %rdi                # table value (fresh)
     movabs $PTR_MASK, %rax
     and    %rax, %rdi                         # table* t
     mov    TBL_array_count(%rdi), %eax
@@ -2098,18 +2482,20 @@ vm_asm_x86_64_run:
     jmp    .Ltgi_store
 
 # OP_TABLE_GET_NUM (62)
+    .p2align 4
 .Lop_table_get_num:
     movl   8(%rbx), %edx                      # table reg
-    movl   12(%rbx), %r8d                      # key reg
+    movl   12(%rbx), %r8d                     # key reg
     mov    (%r15,%rdx,8), %rax                # table_val
     mov    %rsi, %r11
     mov    %rax, %r10
     and    %r11, %r10
     cmp    %r11, %r10
     jne    .Ltcgn_bail
-    shr    $48, %r10
-    and    $7, %r10d
-    cmp    $4, %r10d
+    mov    %rax, %rdx                         # tag extraction through a dead scratch
+    shr    $48, %rdx
+    and    $7, %edx
+    cmp    $4, %edx
     jne    .Ltcgn_bail
     movabs $PTR_MASK, %r10
     and    %r10, %rax                         # t
@@ -2134,7 +2520,7 @@ vm_asm_x86_64_run:
     mov    %r12, %rdi
     call   .Linc_ref
 1:  movl   4(%rbx), %ecx                      # dest reload
-    mov    (%r15,%rcx,8), %r8                  # old dest
+    mov    (%r15,%rcx,8), %r8                 # old dest
     mov    %rsi, %r11
     mov    %r8, %r10
     and    %r11, %r10
@@ -2148,104 +2534,326 @@ vm_asm_x86_64_run:
 .Ltcgn_bail:
     jmp    .Ldone
 
-# OP_TABLE_GET_KEY_STR (63) / OP_TABLE_SET_KEY_STR (68)
+# OP_TABLE_GET_KEY_STR (63)
+    .p2align 4
 .Lop_get_key_str:
-    sub    $104, %rsp                       # 96 bytes + 8 alignment pad
-    mov    %rbx, 48(%rsp)
-    mov    %rsi, 56(%rsp)
-    mov    %r12, 64(%rsp)
-    mov    %r13, 72(%rsp)
-    mov    %r14, 80(%rsp)
-    mov    %r15, 88(%rsp)
-    # number format (whole numbers only)
-    movl   12(%rbx), %r8d
-    mov    %r8d, %r10d
-    shr    $16, %r10d
-    and    $0xFFFF, %r8d
-    mov    (%r15,%r8,8), %rax
+    sub    $112, %rsp
+    movl   12(%rbx), %eax                   # packed operand
+    mov    %eax, %r10d
+    shr    $16, %r10d                       # prefix pool index
+    and    $0xFFFF, %eax                    # number register
+    mov    VM_const_str_cache(%r14), %rdx
+    test   %rdx, %rdx
+    jz     .Lgks_bail                       # no mirrors: c decodes the slow way
+    mov    (%rdx,%r10,8), %r11              # interned prefix
+    test   %r11, %r11
+    jz     .Lgks_bail                       # not a string constant: c
+    mov    %r11, 88(%rsp)                   # prefix stash for the c-call path
+    mov    (%r15,%rax,8), %rax              # number bits
     vmovq  %rax, %xmm0
     cvttsd2si %xmm0, %rax
     cvtsi2sd %rax, %xmm1
     ucomisd %xmm1, %xmm0
-    jne    .Lgks_bail
-    jp     .Lgks_bail
+    jne    .Lgks_bail                       # fractional: c formats via snprintf
+    jp     .Lgks_bail                       # nan: c
     test   %rax, %rax
-    js     .Lgks_bail
-    movabs $0x1000000000000, %r11
-    cmp    %r11, %rax
+    js     .Lgks_bail                       # negative: c formats the sign
+    movabs $0x1000000000000, %rcx           # whole-number cap
+    cmp    %rcx, %rax
     jae    .Lgks_bail
-    # uitoa: fill from buf+32 backwards
-    lea    40(%rsp), %r9                       # nbuf end
-    mov    %rax, %rdi
-    mov    $10, %r11
-1:  xor    %edx, %edx
-    div    %r11
-    add    $48, %dl
+    movl   STR_length(%r11), %r12d          # prefix length
+    cmp    $48, %r12d
+    ja     .Lgks_bail                       # oversized prefix: c
+    # format the numeric tail backwards from the end of its scratch area
+    # (before the prefix copy: the copy helper clobbers rax, which holds n).
+    # divide by ten through the reciprocal multiply: ~3 cycles per digit
+    # instead of the ~30 a hardware div costs
+    lea    15(%rsp,%r12), %r9               # digits end = key + prefix_len + 15
+    movabs $0xCCCCCCCCCCCCCCCD, %rcx        # ceil(2^67 / 10)
+1:  mov    %rax, %r8                        # n
+    mulq   %rcx                             # rdx:rax = n * magic
+    shr    $3, %rdx                         # q = n / 10
+    mov    %rdx, %rax                       # next n
+    imul   $10, %rdx, %rdx                  # q * 10
+    sub    %rdx, %r8                        # r = n - 10q (0..9)
+    add    $48, %r8b                        # digit character
     dec    %r9
-    mov    %dl, (%r9)
+    mov    %r8b, (%r9)
     test   %rax, %rax
     jnz    1b
-    lea    40(%rsp), %r8
-    sub    %r9, %r8                            # nlen in r8
-    mov    %r9, 0(%rsp)                        # tail ptr in out-cell temporarily
-    mov    %r8, 8(%rsp)                        # nlen in nbuf[0] cell temporarily
-    # prefix (r10 free to clobber)
-    mov    VM_chunk(%r14), %rdi
-    mov    CHUNK_constants(%rdi), %rdi
-    movl   12(%rbx), %r10d
-    shr    $16, %r10d
-    imul   $48, %r10, %r10
-    add    %rdi, %r10
-    mov    CONST_cached_str(%r10), %r12         # prefix
-    # table
+    # copy the prefix into the combined-key scratch inline
+    cmp    $16, %r12d
+    ja     7f
+    cmp    $8, %r12d
+    jb     8f
+    mov    STR_chars(%r11), %rax            # first qword of the prefix
+    mov    %rax, (%rsp)
+    mov    (STR_CHARS-8)(%r11,%r12), %rax   # last qword of the prefix
+    mov    %rax, -8(%rsp,%r12)
+    jmp    9f
+8:  # 1..7 byte prefix
+    xor    %ecx, %ecx
+1:  cmp    %r12d, %ecx
+    jae    9f
+    movzbl (STR_CHARS)(%r11,%rcx,1), %eax
+    mov    %al, (%rsp,%rcx,1)
+    inc    %ecx
+    jmp    1b
+7:  # long prefix: the copy helper
+    lea    STR_chars(%r11), %rdx
+    mov    %rsp, %rdi
+    mov    %r12, %rcx
+    call   .Lcon_memcpy
+9:
+    # slide the digits down so they sit flush behind the prefix
+    lea    15(%rsp,%r12), %rax
+    sub    %r9, %rax                        # nlen
+    mov    %rax, 64(%rsp)                   # nlen stash for the c-call path
+    lea    (%rsp,%r12), %r10
+    mov    %r10, 104(%rsp)                  # tail stash = key + prefix_len
+    lea    (%rsp,%r12), %r8                 # dst cursor
+    lea    15(%rsp,%r12), %r10              # src-end sentinel
+2:  cmp    %r10, %r9
+    jge    3f
+    movzbl (%r9), %eax
+    mov    %al, (%r8)
+    inc    %r9
+    inc    %r8
+    jmp    2b
+3:  # total = dst cursor - keybuf
+    mov    %r8, %r12
+    sub    %rsp, %r12
+    cmp    $16, %r12d
+    ja     .Lgks_helper                     # too long for the inline compares
+    # hash: the constant fill precomputed the prefix hash; continue over the digits
+    mov    104(%rsp), %r9                   # hash start = digits behind the prefix
+    mov    %r8, %r10                        # hash end
+    movl   STR_hash(%r11), %r8d             # h
+    # djb2 tail: h = h*33 + c, unrolled four bytes at a time (the four char
+    # terms of a group are independent multiplies, only the h*33^4 term chains)
+4:  mov    %r10, %rax
+    sub    %r9, %rax
+    cmp    $4, %rax
+    jl     5f
+    movzbl (%r9), %ecx
+    imul   $35937, %ecx, %ecx               # c0 * 33^3
+    movzbl 1(%r9), %eax
+    imul   $1089, %eax, %eax                # c1 * 33^2
+    add    %eax, %ecx
+    movzbl 2(%r9), %eax
+    imul   $33, %eax, %eax                  # c2 * 33
+    add    %eax, %ecx
+    movzbl 3(%r9), %eax
+    add    %eax, %ecx                       # c3
+    imul   $1185921, %r8d, %eax             # h * 33^4
+    add    %ecx, %eax
+    mov    %eax, %r8d
+    add    $4, %r9
+    jmp    4b
+5:  cmp    %r10, %r9
+    jge    6f
+    movzbl (%r9), %eax
+    imul   $33, %r8d, %r8d                  # h = h*33 + c
+    add    %eax, %r8d
+    inc    %r9
+    jmp    5b
+6:  # the slot must hold a table; anything else is a plain miss
     movl   8(%rbx), %ecx
     mov    (%r15,%rcx,8), %rax
-    movabs $PTR_MASK, %r11
-    and    %r11, %rax                          # t
-    # recompute tail+nlen from the stash: tail = 0(%rsp), nlen = 8(%rsp)
-    mov    0(%rsp), %rdx                       # tail
-    mov    8(%rsp), %rcx                       # nlen
-    mov    %rax, %rdi                          # t
-    movabs $TAG_NONE_ENC, %r10
-    # out cell must NOT be tail now — put out at 16(%rsp) (nbuf[2])
-    mov    %r10, 16(%rsp)                      # out = NONE
-    mov    %r12, %rsi                          # prefix
-    lea    16(%rsp), %r8                       # &out
-    call   table_get_concat_key@PLT
-    mov    16(%rsp), %r13                      # result val in r13
-    mov    16(%rsp), %rax                      # result val (stash below!)
-    mov    %rax, 24(%rsp)                       # safe STASH (dec_ref clobbers rax)
-    mov    88(%rsp), %r15
-    mov    80(%rsp), %r14
-    mov    72(%rsp), %r13
-    mov    64(%rsp), %r12
-    mov    56(%rsp), %rsi
-    mov    48(%rsp), %rbx
-    movl   4(%rbx), %r9d
-    # dec old dest if tagged, store out
-    mov    (%r15,%r9,8), %r11
-    mov    %rsi, %r10
-    mov    %r11, %rdi
-    and    %r10, %rdi
-    cmp    %r10, %rdi
-    jne    2f
+    mov    %rsi, %rdx
+    mov    %rax, %rdi
+    and    %rdx, %rdi
+    cmp    %rdx, %rdi
+    jne    .Lgks_store_none
+    shr    $48, %rax
+    and    $7, %eax
+    cmp    $4, %eax
+    jne    .Lgks_store_none
+    mov    (%r15,%rcx,8), %rax
+    movabs $PTR_MASK, %rcx
+    and    %rcx, %rax                       # t
+    mov    TBL_entries(%rax), %r10          # bucket array
+    test   %r10, %r10
+    jz     .Lgks_store_none                 # no hash part: miss
+    mov    TBL_capacity(%rax), %ecx
+    dec    %ecx
+    and    %r8d, %ecx                       # bucket index
+    mov    (%r10,%rcx,8), %rdx              # e = bucket head
+    test   %rdx, %rdx
+    jz     .Lgks_store_none                 # empty bucket: miss
+.Lgks_walk:
+    cmpl   %r8d, TE_hash(%rdx)              # hash matches?
+    jne    .Lgks_next
+    mov    TE_key(%rdx), %rax
+    movabs $PTR_MASK, %rcx
+    and    %rcx, %rax                       # stored key string
+    cmpl   %r12d, STR_length(%rax)          # same total length?
+    jne    .Lgks_next
+    cmp    $8, %r12d
+    jb     .Lgks_cbytes                     # 1..7 bytes: byte loop
+    mov    STR_chars(%rax), %rcx            # first qword of the stored key
+    mov    (%rsp), %rdi                     # first qword of the scratch key
+    cmp    %rcx, %rdi
+    jne    .Lgks_next
+    mov    -8(%rsp,%r12), %rcx              # last qword of the scratch key
+    mov    (STR_CHARS-8)(%rax,%r12), %rdi   # last qword of the stored key
+    cmp    %rcx, %rdi
+    jne    .Lgks_next
+    jmp    .Lgks_hit                        # 8..16 bytes: both qwords matched
+.Lgks_cbytes:
+    xor    %ecx, %ecx
+5:  movzbl (%rsp,%rcx), %edi
+    cmpb   %dil, (STR_CHARS)(%rax,%rcx,1)
+    jne    .Lgks_next
+    inc    %rcx
+    cmp    %r12d, %ecx
+    jb     5b
+    jmp    .Lgks_hit
+.Lgks_next:
+    mov    TE_next(%rdx), %rdx
+    test   %rdx, %rdx
+    jz     .Lgks_store_none
+    jmp    .Lgks_walk
+.Lgks_hit:
+    mov    TE_value(%rdx), %r12             # hit value
+    mov    %rsi, %rcx
+    mov    %r12, %rdi
+    and    %rcx, %rdi
+    cmp    %rcx, %rdi
+    jne    1f
+    call   .Linc_ref                        # the caller owns a new reference
+1:  jmp    .Lgks_store
+.Lgks_store_none:
+    movabs $TAG_NONE_ENC, %r12              # miss result
+.Lgks_store:
+    movl   4(%rbx), %eax                    # dest register
+    mov    (%r15,%rax,8), %rdi              # old value
+    mov    %rsi, %rcx
+    mov    %rdi, %rdx
+    and    %rcx, %rdx
+    cmp    %rcx, %rdx
+    jne    1f
     call   .Ldec_ref
-2:  mov    24(%rsp), %rax
-    mov    %rax, (%r15,%r9,8)
-    add    $104, %rsp
+    movl   4(%rbx), %eax                    # dest reload (the helper clobbers rax)
+1:  mov    %r12, (%r15,%rax,8)
+    add    $112, %rsp
+    NEXTI
+
+# combined key longer than sixteen bytes: one c call with the scratch digits as the tail
+.Lgks_helper:
+    movl   8(%rbx), %ecx
+    mov    (%r15,%rcx,8), %rax
+    mov    %rsi, %rdx
+    mov    %rax, %rdi
+    and    %rdx, %rdi
+    cmp    %rdx, %rdi
+    jne    .Lgks_store_none                 # not a table: miss
+    shr    $48, %rax
+    and    $7, %eax
+    cmp    $4, %eax
+    jne    .Lgks_store_none
+    mov    (%r15,%rcx,8), %rax
+    movabs $PTR_MASK, %rdx
+    and    %rdx, %rax                       # t
+    movabs $TAG_NONE_ENC, %rdx
+    mov    %rdx, 80(%rsp)                   # out defaults to none; set on hit
+    mov    104(%rsp), %rdx                  # tail
+    mov    64(%rsp), %rcx                   # nlen
+    mov    %rax, %rdi                        # t
+    mov    88(%rsp), %rsi                   # prefix (kernel QNAN reloaded after)
+    lea    80(%rsp), %r8                    # &out
+    vzeroupper
+    call   table_get_concat_key@PLT
+    movabs $QNAN_BITS, %rsi
+    mov    80(%rsp), %r12
+    movl   4(%rbx), %eax                    # dest
+    mov    (%r15,%rax,8), %rdi              # old
+    mov    %rsi, %rcx
+    mov    %rdi, %rdx
+    and    %rcx, %rdx
+    cmp    %rcx, %rdx
+    jne    1f
+    call   .Ldec_ref
+    movl   4(%rbx), %eax
+1:  mov    %r12, (%r15,%rax,8)
+    add    $112, %rsp
     NEXTI
 
 .Lgks_bail:
-    mov    88(%rsp), %r15
-    mov    80(%rsp), %r14
-    mov    72(%rsp), %r13
-    mov    64(%rsp), %r12
-    mov    56(%rsp), %rsi
-    mov    48(%rsp), %rbx
-    add    $104, %rsp
+    add    $112, %rsp
     jmp    .Ldone
 
-# OP_TABLE_SET_INT (64)
+# OP_TABLE_SET (64)
+    .p2align 4
+.Lop_table_set:
+    movl   4(%rbx), %ecx                      # table reg
+    movl   8(%rbx), %edx                      # key reg
+    movl   12(%rbx), %r8d                     # val reg
+    mov    (%r15,%rcx,8), %rax                # table_val
+    mov    %rsi, %r11
+    mov    %rax, %r10
+    and    %r11, %r10
+    cmp    %r11, %r10
+    jne    .Lts_bail                           # not tagged: c error semantics
+    mov    %rax, %rcx                          # tag extraction through a dead scratch
+    shr    $48, %rcx
+    and    $7, %ecx
+    cmp    $4, %ecx
+    jne    .Lts_bail                           # not a table
+    movabs $PTR_MASK, %r10
+    and    %r10, %rax                          # t
+    mov    (%r15,%rdx,8), %r12                 # key
+    mov    %rsi, %r10
+    mov    %r12, %r9
+    and    %r10, %r9
+    cmp    %r10, %r9
+    je     .Lts_bail                           # tagged key: full c semantics
+    vmovq  %r12, %xmm0
+    cvttsd2si %xmm0, %r9d                      # (int)num
+    vmovq  %r9, %xmm1
+    cvtsi2sd %r9d, %xmm1
+    vucomisd %xmm1, %xmm0
+    jne    .Lts_bail                           # fractional: c
+    jp     .Lts_bail                           # nan key: c
+    test   %r9d, %r9d
+    jle    .Lts_bail                           # < 1: c
+    cmp    $0x7FFFFFFF, %r9d
+    jg     .Lts_bail                           # > 2^31-1: c
+    lea    -1(%r9), %ecx                       # idx0
+    cmp    TBL_array_count(%rax), %ecx
+    jge    .Lts_bail                           # beyond the extent: c handles gaps/growth
+    cmpq   $0, TBL_array_part(%rax)
+    je     .Lts_bail
+    mov    TBL_array_part(%rax), %rdi
+    mov    (%rdi,%rcx,8), %r12                 # old (r12 survives the helpers)
+    mov    (%r15,%r8,8), %r10                  # val
+    mov    %r10, (%rdi,%rcx,8)                 # store
+    # incref val if tagged (val spilled to the stack across the call)
+    mov    %rsi, %r11
+    mov    %r10, %r9
+    and    %r11, %r9
+    cmp    %r11, %r9
+    jne    1f
+    sub    $16, %rsp
+    mov    %r10, (%rsp)
+    mov    %r10, %rdi
+    call   .Linc_ref
+    mov    (%rsp), %r10
+    add    $16, %rsp
+1:  # decref old if tagged
+    mov    %rsi, %r11
+    mov    %r12, %r9
+    and    %r11, %r9
+    cmp    %r11, %r9
+    jne    2f
+    mov    %r12, %rdi
+    call   .Ldec_ref
+2:  NEXTI
+.Lts_bail:
+    jmp    .Ldone
+
+# OP_TABLE_SET_INT (64x shared)
+    .p2align 4
 .Lop_table_set_int:
     movl   4(%rbx), %ecx                      # table reg
     movl   8(%rbx), %r8d                      # 1-based index
@@ -2255,7 +2863,13 @@ vm_asm_x86_64_run:
     mov    %rdi, %rcx
     and    %rax, %rcx
     cmp    %rax, %rcx
-    je     .Ldone                             # not tagged: C handles it
+    jne    .Ldone                             # plain value: C handles it
+    shr    $48, %rdi
+    and    $7, %edi
+    cmpl   $4, %edi                           # defensive tag check: a non-table
+    jne    .Ldone                             # tagged value must go to C
+    movl   4(%rbx), %ecx                      # reload table reg
+    mov    (%r15,%rcx,8), %rdi                # table value (fresh)
     movabs $PTR_MASK, %rax
     and    %rax, %rdi                         # table* t
     mov    TBL_array_capacity(%rdi), %eax
@@ -2292,6 +2906,7 @@ vm_asm_x86_64_run:
 3:  NEXTI
 
 # OP_TABLE_SET_CONST (65)
+    .p2align 4
 .Lop_table_set_const:
     movl   4(%rbx), %ecx                       # table reg
     mov    (%r15,%rcx,8), %rax                 # table value
@@ -2299,51 +2914,60 @@ vm_asm_x86_64_run:
     mov    %rax, %r8
     and    %r10, %r8
     cmp    %r10, %r8
-    jne    .Ldone                              # not tagged -> C
+    jne    .Ltsc_skip                          # not a table: c skips the store
     shr    $48, %rax
     and    $7, %eax
     cmp    $4, %eax
-    jne    .Ldone                              # not table -> C
+    jne    .Ltsc_skip                          # not table: c skips the store
     movl   4(%rbx), %ecx
     mov    (%r15,%rcx,8), %rax
     movabs $PTR_MASK, %r10
     and    %r10, %rax                          # t
-    mov    %rax, %r12                          # t in r12
-    # ic slot
-    mov    VM_const_ic(%r14), %rdx
-    test   %rdx, %rdx
-    jz     .Ldone
-    mov    VM_const_ic_cap(%r14), %ecx
-    mov    %rbx, %r8
-    sub    VM_code(%r14), %r8
-    sar    $4, %r8
-    cmpl   %ecx, %r8d
-    jae    .Ldone
-    imul   $TIC_SIZE, %r8, %r8
-    add    %rdx, %r8                           # ic
-    mov    (%r8), %rcx
-    cmp    %r12, %rcx                          # ic->table == t
-    jne    .Ldone
-    # key_str
+    mov    %rax, %r12                          # t in r12 (survives the helper)
+    # key_str through the interned-string mirror
+    mov    VM_const_str_cache(%r14), %r11
+    movl   8(%rbx), %edx                       # key_idx
+    test   %r11, %r11
+    jz     1f
+    mov    (%r11,%rdx,8), %r11                 # key_str
+    test   %r11, %r11
+    jnz    2f
+1:  # mirror miss or unfilled: decode constants[key_idx].cached_str
     mov    VM_chunk(%r14), %rdi
     mov    CHUNK_constants(%rdi), %rdi
-    movl   8(%rbx), %edx                       # key_idx
     imul   $48, %edx, %edx
     add    %rdx, %rdi
-    mov    CONST_cached_str(%rdi), %r11
+    mov    CONST_cached_str(%rdi), %r11         # key_str
+2:  # ic slot: pc = (ip - code) / 16; a null ic just skips the refill
+    mov    VM_const_ic(%r14), %rdx
+    xor    %r9, %r9                             # ic = NULL default (r9 carries it)
+    test   %rdx, %rdx
+    jz     .Ltsc_miss                          # no IC array: slow, no refill
+    mov    VM_const_ic_cap(%r14), %ecx
+    mov    %rbx, %r8
+    sub    %rbp, %r8
+    sar    $4, %r8
+    cmpl   %ecx, %r8d
+    jae    .Ltsc_miss                          # pc out of range: slow, no refill
+    imul   $TIC_SIZE, %r8, %r8
+    add    %rdx, %r8                           # ic
+    mov    %r8, %r9
+    mov    (%r8), %rcx
+    cmp    %r12, %rcx                          # ic->table == t
+    jne    .Ltsc_miss
     mov    TIC_key(%r8), %rcx
     cmp    %r11, %rcx
-    jne    .Ldone
+    jne    .Ltsc_miss
     mov    TIC_generation(%r8), %ecx
     cmp    TBL_generation(%r12), %ecx
-    jne    .Ldone
+    jne    .Ltsc_miss
     mov    TIC_entry(%r8), %rcx
     test   %rcx, %rcx
-    jz     .Ldone
+    jz     .Ltsc_miss
     # val = regs[val_reg]; old = entry->value; entry->value = val
     movl   12(%rbx), %edx
     mov    (%r15,%rdx,8), %rax                 # val
-    mov    TE_value(%rcx), %r13                # old
+    mov    TE_value(%rcx), %r9                  # old in a scratch preserved by helpers
     mov    %rax, TE_value(%rcx)
     # incref val if tagged
     mov    %rsi, %r10
@@ -2353,34 +2977,54 @@ vm_asm_x86_64_run:
     jne    1f
     push   %rax
     push   %rcx
-    push   %r13
     call   .Linc_ref
-    pop    %r13
     pop    %rcx
     pop    %rax
 1:  # decref old if tagged
     mov    %rsi, %r10
-    mov    %r13, %rdi
+    mov    %r9, %rdi
     and    %r10, %rdi
     cmp    %r10, %rdi
     jne    2f
     call   .Ldec_ref
 2:  NEXTI
+.Ltsc_miss:
+    # inline-cache miss: the c helper performs the update-or-insert with full
+    # refcount semantics and refills the slot; the kernel keeps dispatching
+    sub    $16, %rsp
+    mov    %rsi, (%rsp)                        # home the QNAN constant
+    movl   12(%rbx), %edx                      # val reg
+    mov    (%r15,%rdx,8), %r8                  # val
+    mov    %r14, %rdi                          # vm
+    mov    %r12, %rsi                          # table
+    mov    %r11, %rdx                          # key_str
+    mov    %r9, %rcx                           # ic (null when out of range)
+    vzeroupper
+    call   vm_asm_ic_set_slow@PLT
+    movabs $QNAN_BITS, %rsi            # rsi is clobbered by the c call above
+    mov    (%rsp), %rsi                        # restore the kernel constant
+    add    $16, %rsp
+    NEXTI
+.Ltsc_skip:
+    # not a table: the c handler performs no store and just moves on
+    NEXTI
 
 # OP_TABLE_SET_NUM (67)
+    .p2align 4
 .Lop_table_set_num:
     movl   4(%rbx), %ecx                      # table reg
     movl   8(%rbx), %edx                      # key reg
-    movl   12(%rbx), %r8d                      # val reg
+    movl   12(%rbx), %r8d                     # val reg
     mov    (%r15,%rcx,8), %rax                # table_val
     mov    %rsi, %r11
     mov    %rax, %r10
     and    %r11, %r10
     cmp    %r11, %r10
     jne    .Ltcsn_bail
-    shr    $48, %r10
-    and    $7, %r10d
-    cmp    $4, %r10d
+    mov    %rax, %rcx                         # tag extraction through a dead scratch
+    shr    $48, %rcx
+    and    $7, %ecx
+    cmp    $4, %ecx
     jne    .Ltcsn_bail
     movabs $PTR_MASK, %r10
     and    %r10, %rax                         # t
@@ -2389,159 +3033,388 @@ vm_asm_x86_64_run:
     vmovq  %r9, %xmm1
     cvtsi2sd %r9d, %xmm1
     vucomisd %xmm1, %xmm0
-    jne    .Ltcsn_bail                        # not whole: C
+    jne    .Ltcsn_hashset                     # fractional: hash insert via the c writer
     subl   $1, %r9d                           # idx
+    testl  %r9d, %r9d
+    js     .Ltcsn_hashset                     # key < 1: hash insert via the c writer
     cmpl   TBL_array_capacity(%rax), %r9d
-    jae    .Ltcsn_bail                        # growth: C
+    jae    .Ltcsn_grow                        # growth: c writer, kernel stays live
     cmpq   $0, TBL_array_part(%rax)
-    je     .Ltcsn_bail
+    je     .Ltcsn_grow
     mov    TBL_array_part(%rax), %rdi
-    mov    (%rdi,%r9,8), %r12                 # old
-    mov    (%r15,%r8,8), %r10                 # val (r10 survives inc/dec)
+    mov    (%rdi,%r9,8), %r12                 # old in r12: survives the helpers
+    mov    (%r15,%r8,8), %r10                 # val
     mov    %r10, (%rdi,%r9,8)                 # store
-    # val tagged? incref
+    # logical count update before any helper call: rax still holds t here
+    leal   1(%r9), %ecx
+    cmpl   TBL_array_count(%rax), %ecx
+    jle    1f
+    movl   %ecx, TBL_array_count(%rax)
+1:  # val tagged? incref (val spilled to the stack across the call)
     mov    %rsi, %r11
-    mov    %r10, %r9
-    and    %r11, %r9
-    cmp    %r11, %r9
-    jne    1f
+    mov    %r10, %rcx
+    and    %r11, %rcx
+    cmp    %r11, %rcx
+    jne    2f
+    sub    $16, %rsp
+    mov    %r10, (%rsp)
     mov    %r10, %rdi
     call   .Linc_ref
-    # val was tagged: array_part/idx may have moved; reload base + idx
-    movl   4(%rbx), %ecx
-    mov    (%r15,%rcx,8), %rax
-    movabs $PTR_MASK, %r10
-    and    %r10, %rax
-    vmovq  (%r15,%rdx,8), %xmm0
-    cvttsd2si %xmm0, %r9d
-    subl   $1, %r9d
-    mov    TBL_array_part(%rax), %rdi
-    mov    (%rdi,%r9,8), %r12                 # old re-read
-1:  # old tagged? decref
+    mov    (%rsp), %r10
+    add    $16, %rsp
+2:  # old tagged? decref (old already lives in r12)
     mov    %rsi, %r11
-    mov    %r12, %r9
-    and    %r11, %r9
-    cmp    %r11, %r9
-    jne    2f
+    mov    %r12, %rcx
+    and    %r11, %rcx
+    cmp    %r11, %rcx
+    jne    3f
     mov    %r12, %rdi
     call   .Ldec_ref
-2:  # idx+1 > array_count? update (rax still holds t for the plain path)
-    leal   1(%r9), %r11d
-    cmpl   TBL_array_count(%rax), %r11d
-    jle    3f
-    movl   %r11d, TBL_array_count(%rax)
 3:  NEXTI
 .Ltcsn_bail:
     jmp    .Ldone
+.Ltcsn_grow:
+    # index beyond the array part
+    sub    $16, %rsp
+    mov    %rsi, (%rsp)                        # home the QNAN constant
+    mov    %rax, %rdi                          # t
+    mov    %r9d, %esi                         # 0-based index
+    mov    (%r15,%r8,8), %rdx                  # val
+    vzeroupper
+    call   table_set_int@PLT
+    movabs $QNAN_BITS, %rsi            # rsi is clobbered by the c call above
+    mov    (%rsp), %rsi                        # restore the kernel constant
+    add    $16, %rsp
+    NEXTI
+.Ltcsn_hashset:
+    # fractional or sub-1 key
+    sub    $16, %rsp
+    mov    %rsi, (%rsp)                        # home the QNAN constant
+    mov    (%r15,%rdx,8), %rsi                 # key value (rdx = key reg)
+    mov    (%r15,%r8,8), %rdx                  # val (r8 = val reg)
+    mov    %rax, %rdi                          # t
+    vzeroupper
+    call   table_set@PLT
+    movabs $QNAN_BITS, %rsi            # rsi is clobbered by the c call above
+    mov    (%rsp), %rsi                        # restore the kernel constant
+    add    $16, %rsp
+    NEXTI
 
+# OP_TABLE_SET_KEY_STR (68)
+    .p2align 4
 .Lop_set_key_str:
-    sub    $104, %rsp
-    mov    %rbx, 48(%rsp)
-    mov    %rsi, 56(%rsp)
-    mov    %r12, 64(%rsp)
-    mov    %r13, 72(%rsp)
-    mov    %r14, 80(%rsp)
-    mov    %r15, 88(%rsp)
-    # number format (whole, non-negative, < 1e15) else bail
-    movl   12(%rbx), %r8d
-    mov    %r8d, %r10d
-    shr    $16, %r10d                          # prefix_idx
-    and    $0xFFFF, %r8d                       # num_reg
-    mov    (%r15,%r8,8), %rax
+    sub    $112, %rsp
+    movl   12(%rbx), %eax
+    mov    %eax, %r10d
+    shr    $16, %r10d                       # prefix pool index
+    and    $0xFFFF, %eax                    # number register
+    mov    VM_const_str_cache(%r14), %rdx
+    test   %rdx, %rdx
+    jz     .Lskss_bail
+    mov    (%rdx,%r10,8), %r11              # interned prefix
+    test   %r11, %r11
+    jz     .Lskss_bail
+    mov    %r11, 88(%rsp)
+    mov    (%r15,%rax,8), %rax              # number bits
     vmovq  %rax, %xmm0
     cvttsd2si %xmm0, %rax
     cvtsi2sd %rax, %xmm1
     ucomisd %xmm1, %xmm0
-    jne    .Lskss_bail
+    jne    .Lskss_bail                      # fractional: c formats it
     jp     .Lskss_bail
     test   %rax, %rax
-    js     .Lskss_bail
-    movabs $0x1000000000000, %r11
-    cmp    %r11, %rax
+    js     .Lskss_bail                      # negative: c
+    movabs $0x1000000000000, %rcx
+    cmp    %rcx, %rax
     jae    .Lskss_bail
-    # uitoa
-    lea    40(%rsp), %r9
-    mov    %rax, %rdi
-    mov    $10, %r11
-1:  xor    %edx, %edx
-    div    %r11
-    add    $48, %dl
+    movl   8(%rbx), %ecx                    # value register
+    mov    (%r15,%rcx,8), %rdi              # through rdi: rax still holds n
+    mov    %rdi, 80(%rsp)                   # value stash (survives every call)
+    movl   STR_length(%r11), %r12d          # prefix length
+    cmp    $48, %r12d
+    ja     .Lskss_bail                      # oversized prefix: c
+    # format the numeric tail before the prefix copy (the helper clobbers rax).
+    # reciprocal-multiply division by ten: ~3 cycles per digit, not ~30
+    lea    15(%rsp,%r12), %r9               # digits end
+    movabs $0xCCCCCCCCCCCCCCCD, %rcx        # ceil(2^67 / 10)
+1:  mov    %rax, %r8                        # n
+    mulq   %rcx                             # rdx:rax = n * magic
+    shr    $3, %rdx                         # q = n / 10
+    mov    %rdx, %rax                       # next n
+    imul   $10, %rdx, %rdx                  # q * 10
+    sub    %rdx, %r8                        # r = n - 10q (0..9)
+    add    $48, %r8b                        # digit character
     dec    %r9
-    mov    %dl, (%r9)
+    mov    %r8b, (%r9)
     test   %rax, %rax
     jnz    1b
-    lea    40(%rsp), %r8
-    sub    %r9, %r8                            # nlen -> keep in a callee slot
-    mov    %r8, 96(%rsp)                       # save nlen
-    # value first (op1 = val_reg)
-    movl   8(%rbx), %edx
-    mov    (%r15,%rdx,8), %rax                 # value
-    mov    %rax, 0(%rsp)                       # spare cell (not used as out)
-    # prefix
-    mov    VM_chunk(%r14), %rdi
-    mov    CHUNK_constants(%rdi), %rdi
-    movl   12(%rbx), %r10d
-    shr    $16, %r10d
-    imul   $48, %r10, %r10
-    add    %rdi, %r10
-    mov    CONST_cached_str(%r10), %r12        # prefix
-    # table (must be a table or bail — C raises error)
+    # copy the prefix into the combined-key scratch
+    cmp    $16, %r12d
+    ja     7f
+    cmp    $8, %r12d
+    jb     8f
+    mov    STR_chars(%r11), %rax            # first qword of the prefix
+    mov    %rax, (%rsp)
+    mov    (STR_CHARS-8)(%r11,%r12), %rax   # last qword of the prefix
+    mov    %rax, -8(%rsp,%r12)
+    jmp    9f
+8:  # 1..7 byte prefix
+    xor    %ecx, %ecx
+1:  cmp    %r12d, %ecx
+    jae    9f
+    movzbl (STR_CHARS)(%r11,%rcx,1), %eax
+    mov    %al, (%rsp,%rcx,1)
+    inc    %ecx
+    jmp    1b
+7:  # long prefix: the copy helper
+    lea    STR_chars(%r11), %rdx
+    mov    %rsp, %rdi
+    mov    %r12, %rcx
+    call   .Lcon_memcpy
+9:
+    # slide the digits down flush behind the prefix (dst < src: overlap-safe)
+    lea    15(%rsp,%r12), %rax
+    sub    %r9, %rax                        # nlen
+    mov    %rax, 64(%rsp)                   # nlen stash
+    lea    (%rsp,%r12), %r10
+    mov    %r10, 104(%rsp)                  # tail stash = key + prefix_len
+    lea    (%rsp,%r12), %r8                 # dst cursor
+    lea    15(%rsp,%r12), %r10              # src-end sentinel
+2:  cmp    %r10, %r9
+    jge    3f
+    movzbl (%r9), %eax
+    mov    %al, (%r8)
+    inc    %r9
+    inc    %r8
+    jmp    2b
+3:  mov    %r8, %r12                        # total = dst cursor - keybuf
+    sub    %rsp, %r12
+    cmp    $16, %r12d
+    ja     .Lskss_helper                    # too long for inline compares
+    mov    104(%rsp), %r9                   # hash start = digits behind the prefix
+    mov    %r8, %r10                        # hash end
+    movl   STR_hash(%r11), %r8d             # h = precomputed prefix hash
+4:  mov    %r10, %rax
+    sub    %r9, %rax
+    cmp    $4, %rax
+    jl     5f
+    movzbl (%r9), %ecx
+    imul   $35937, %ecx, %ecx               # c0 * 33^3
+    movzbl 1(%r9), %eax
+    imul   $1089, %eax, %eax                # c1 * 33^2
+    add    %eax, %ecx
+    movzbl 2(%r9), %eax
+    imul   $33, %eax, %eax                  # c2 * 33
+    add    %eax, %ecx
+    movzbl 3(%r9), %eax
+    add    %eax, %ecx
+    imul   $1185921, %r8d, %eax             # h * 33^4
+    add    %ecx, %eax
+    mov    %eax, %r8d
+    add    $4, %r9
+    jmp    4b
+5:  cmp    %r10, %r9
+    jge    6f
+    movzbl (%r9), %eax
+    imul   $33, %r8d, %r8d                  # h = h*33 + c
+    add    %eax, %r8d
+    inc    %r9
+    jmp    5b
+6:  # the slot must hold a table; the c step raises the type error otherwise
     movl   4(%rbx), %ecx
     mov    (%r15,%rcx,8), %rax
-    mov    %rsi, %r10
-    mov    %rax, %r11
-    and    %r10, %r11
-    cmp    %r10, %r11
+    mov    %rsi, %rdx
+    mov    %rax, %rdi
+    and    %rdx, %rdi
+    cmp    %rdx, %rdi
     jne    .Lskss_bail
     shr    $48, %rax
     and    $7, %eax
     cmp    $4, %eax
     jne    .Lskss_bail
+    mov    (%r15,%rcx,8), %rax
+    movabs $PTR_MASK, %rdx
+    and    %rdx, %rax                       # t
+    mov    %rax, 96(%rsp)                   # table stash
+    mov    TBL_entries(%rax), %r10
+    test   %r10, %r10
+    jz     .Lskss_helper                    # lazy bucket allocation: c
+    # load factor gate before the walk, exactly where the c helper has it
+    movl   TBL_hash_count(%rax), %edx
+    lea    1(%rdx), %edx
+    shl    $2, %edx
+    movl   TBL_capacity(%rax), %ecx
+    lea    (%rcx,%rcx,2), %ecx
+    cmp    %ecx, %edx
+    jg     .Lskss_helper                    # rehash owns the update path too
+    mov    TBL_capacity(%rax), %ecx
+    dec    %ecx
+    and    %r8d, %ecx                       # bucket index
+    mov    %r12, %r9                         # total -> r9 for the walk
+    mov    (%r10,%rcx,8), %r12               # e = bucket head
+    test   %r12, %r12
+    jz     .Lskss_insert
+.Lskss_walk:
+    cmpl   %r8d, TE_hash(%r12)
+    jne    .Lskss_next
+    mov    TE_key(%r12), %rax
+    movabs $PTR_MASK, %rcx
+    and    %rcx, %rax
+    cmpl   %r9d, STR_length(%rax)
+    jne    .Lskss_next
+    cmp    $8, %r9d
+    jb     .Lskss_cbytes
+    mov    STR_chars(%rax), %rcx
+    mov    (%rsp), %rdi
+    cmp    %rcx, %rdi
+    jne    .Lskss_next
+    mov    -8(%rsp,%r9), %rcx
+    mov    (STR_CHARS-8)(%rax,%r9), %rdi
+    cmp    %rcx, %rdi
+    jne    .Lskss_next
+    jmp    .Lskss_hit
+.Lskss_cbytes:
+    xor    %ecx, %ecx
+5:  movzbl (%rsp,%rcx), %edi
+    cmpb   %dil, (STR_CHARS)(%rax,%rcx,1)
+    jne    .Lskss_next
+    inc    %rcx
+    cmp    %r9d, %ecx
+    jb     5b
+    jmp    .Lskss_hit
+.Lskss_next:
+    mov    TE_next(%r12), %r12
+    test   %r12, %r12
+    jz     .Lskss_insert
+    jmp    .Lskss_walk
+.Lskss_hit:
+    mov    TE_value(%r12), %rdi              # old value
+    call   .Ldec_ref                         # release the old reference
+    mov    80(%rsp), %rax
+    mov    %rax, TE_value(%r12)              # publish the new value
+    mov    80(%rsp), %rdi
+    call   .Linc_ref                         # the table owns a new reference
+    add    $112, %rsp
+    NEXTI
+
+# miss: fused allocation — the key string and its entry share one malloc block
+.Lskss_insert:
+    mov    96(%rsp), %rax                   # t
+    mov    %r8, 72(%rsp)                    # h stash (malloc clobbers r8)
+    mov    %r9, 104(%rsp)                   # total stash
+    lea    28(%r9), %rdi                    # 20 (string header) + total + 1 + 7
+    and    $-8, %rdi                        # padded key block
+    add    $40, %rdi                        # + sizeof(TableEntry) (40)
+    call   malloc@PLT
+    movabs $QNAN_BITS, %rsi                 # rsi is clobbered by the c call above
+    test   %rax, %rax
+    jz     .Lskss_lost                      # allocation failed: drop like the c helper
+    mov    %rax, 64(%rsp)                   # block stash
+    movl   $1, 0(%rax)                      # ref_count = 1
+    movl   $1, 4(%rax)                      # type = VAL_STRING
+    mov    72(%rsp), %rcx
+    movl   %ecx, 8(%rax)                    # hash
+    movb   $1, 12(%rax)                     # hash_computed
+    movq   104(%rsp), %rcx                  # total
+    movl   %ecx, 16(%rax)                   # length
+    # copy the combined key into the block inline: total <= 16 here, so two
+    # overlapping qwords cover it with no call and no byte loop
+    mov    64(%rsp), %rax                   # block (safe home across the copy)
+    cmp    $8, %rcx
+    jb     2f
+    mov    (%rsp), %rdx                     # first qword of the key
+    mov    %rdx, STR_chars(%rax)
+    mov    -8(%rsp,%rcx), %rdx              # last qword of the key
+    mov    %rdx, (STR_CHARS-8)(%rax,%rcx)
+    jmp    3f
+2:  # 1..7 byte key
+    xor    %edx, %edx
+1:  cmp    %ecx, %edx
+    jae    3f
+    movzbl (%rsp,%rdx,1), %edi
+    mov    %dil, (STR_CHARS)(%rax,%rdx,1)
+    inc    %edx
+    jmp    1b
+3:  mov    64(%rsp), %rax
+    movq   104(%rsp), %rcx                  # total
+    movb   $0, (STR_CHARS)(%rax,%rcx,1)     # terminating nul
+    lea    28(%rcx), %rdx
+    and    $-8, %rdx                        # padded
+    lea    (%rax,%rdx), %r11                # ne = block + padded
+    movabs $TAG_STRING_ENC, %rdx
+    or     %rax, %rdx                       # boxed key
+    mov    %rdx, TE_key(%r11)
+    mov    72(%rsp), %rcx
+    movl   %ecx, TE_hash(%r11)
+    mov    80(%rsp), %rdx
+    mov    %rdx, TE_value(%r11)
+    movb   $1, TE_fused(%r11)               # fused: key and entry share the block
+    mov    96(%rsp), %rax                   # t
+    mov    TBL_entries(%rax), %rdi
+    mov    TBL_capacity(%rax), %ecx
+    dec    %ecx
+    mov    72(%rsp), %rdx                   # h
+    and    %edx, %ecx                       # bucket index
+    mov    (%rdi,%rcx,8), %rdx              # old bucket head
+    mov    %rdx, TE_next(%r11)
+    mov    %r11, (%rdi,%rcx,8)              # publish as the new head
+    incl   TBL_hash_count(%rax)
+    mov    80(%rsp), %rdi
+    call   .Linc_ref                        # the table owns a new reference
+    add    $112, %rsp
+    NEXTI
+
+.Lskss_lost:
+    add    $112, %rsp
+    NEXTI
+
+# long key, lazy bucket init, or rehash point: the c helper owns those
+.Lskss_helper:
     movl   4(%rbx), %ecx
     mov    (%r15,%rcx,8), %rax
-    movabs $PTR_MASK, %r10
-    and    %r10, %rax                          # t
-    # args: (t, prefix, tail, nlen, value)
-    mov    0(%rsp), %r8                        # value
-    mov    %r9, %rdx                           # tail
-    mov    96(%rsp), %rcx                      # nlen
-    mov    %rax, %rdi                          # t
-    mov    %r12, %rsi                          # prefix
+    mov    %rsi, %rdx
+    mov    %rax, %rdi
+    and    %rdx, %rdi
+    cmp    %rdx, %rdi
+    jne    .Lskss_bail                       # not a table: c raises the error
+    shr    $48, %rax
+    and    $7, %eax
+    cmp    $4, %eax
+    jne    .Lskss_bail
+    mov    (%r15,%rcx,8), %rax
+    movabs $PTR_MASK, %rdx
+    and    %rdx, %rax                       # t
+    mov    104(%rsp), %rdx                  # tail
+    mov    64(%rsp), %rcx                   # nlen
+    mov    80(%rsp), %r8                    # value
+    mov    88(%rsp), %rsi                   # prefix (kernel QNAN reloaded after)
+    mov    %rax, %rdi                       # t
+    vzeroupper
     call   table_set_concat_key@PLT
-    mov    88(%rsp), %r15
-    mov    80(%rsp), %r14
-    mov    72(%rsp), %r13
-    mov    64(%rsp), %r12
-    mov    56(%rsp), %rsi
-    mov    48(%rsp), %rbx
-    add    $104, %rsp
+    movabs $QNAN_BITS, %rsi
+    add    $112, %rsp
     NEXTI
 
 .Lskss_bail:
-    mov    88(%rsp), %r15
-    mov    80(%rsp), %r14
-    mov    72(%rsp), %r13
-    mov    64(%rsp), %r12
-    mov    56(%rsp), %rsi
-    mov    48(%rsp), %rbx
-    add    $104, %rsp
+    add    $112, %rsp
     jmp    .Ldone
 
 # OP_TABLE_APPEND (69)
+    .p2align 4
 .Lop_table_append:
     movl   4(%rbx), %ecx                      # table reg
     movl   8(%rbx), %edx                      # val reg
-    mov    (%r15,%rcx,8), %rdi                 # table value
+    mov    (%r15,%rcx,8), %rdi                # table value
     movabs $PTR_MASK, %rax
-    and    %rax, %rdi                          # table* t
-    mov    TBL_array_part(%rdi), %r8           # array_part
+    and    %rax, %rdi                         # table* t
+    mov    TBL_array_part(%rdi), %r8          # array_part
     test   %r8, %r8
-    je     .Lta_bail                           # lazy init: C
-    mov    TBL_array_count(%rdi), %eax         # idx = count
+    je     .Lta_bail                          # lazy init: C
+    mov    TBL_array_count(%rdi), %eax        # idx = count
     cmp    TBL_array_capacity(%rdi), %eax
-    jae    .Lta_bail                           # needs grow: C
-    mov    (%r15,%rdx,8), %r10                 # val
-    mov    (%r8,%rax,8), %r11                  # old
+    jae    .Lta_bail                          # needs grow: C
+    mov    (%r15,%rdx,8), %r10                # val
+    mov    (%r8,%rax,8), %r11                 # old
     mov    %r10, (%r8,%rax,8)                 # store
     # incref val if tagged
     mov    %rsi, %rax
@@ -2570,6 +3443,7 @@ vm_asm_x86_64_run:
     jmp    .Ldone
 
 # OP_NEW_TABLE (70)
+    .p2align 4
 .Lop_new_table:
     movl   4(%rbx), %ecx                     # dest reg
     # r12 is callee-saved and survives the table_create call: stash old value
@@ -2592,6 +3466,7 @@ vm_asm_x86_64_run:
     NEXTI
 
 # OP_LOAD_TABLE (71)
+    .p2align 4
 .Lop_load_table:
     mov    VM_chunk(%r14), %rdi                # chunk
     mov    CHUNK_constants(%rdi), %r8
@@ -2606,11 +3481,11 @@ vm_asm_x86_64_run:
     push   %r15
     push   %r8
     push   %rdi
-    sub    $8, %rsp                            # align: 9 pushes keep rsp%16==0 at call
-    mov    %rdi, %rdi                          # chunk arg
-    mov    %r8, %rsi                           # constant* arg
+    # eight aligned pushes: the c call below lands 16-aligned as-is
+    mov    %rdi, %rdi                      # chunk arg
+    mov    %r8, %rsi                       # constant* arg
     call   vm_materialize_const_table@PLT
-    add    $8, %rsp
+    movabs $QNAN_BITS, %rsi                # rsi is clobbered by the c call above
     pop    %rdi
     pop    %r8
     pop    %r15
@@ -2621,63 +3496,69 @@ vm_asm_x86_64_run:
     pop    %rbx
     # rax = Table*
     mov    %rax, %r11
-    movl   4(%rbx), %r9d                       # dest
-    mov    (%r15,%r9,8), %rdx                  # old
+    movl   4(%rbx), %r9d              # dest
+    mov    (%r15,%r9,8), %rdx         # old
     mov    %rsi, %r10
     mov    %rdx, %rdi
-    and    %r10, %rdi
+    and    %r10, %rdi                 # scratch mask for the tag test
     cmp    %r10, %rdi
     jne    1f
+    mov    %rdx, %rdi                 # full old value for the decref
     call   .Ldec_ref
-1:  movabs $0x7FFC000000000000, %r10        # TAG_TABLE (QNAN | 4<<48)
+1:  movabs $0x7FFC000000000000, %r10  # TAG_TABLE (QNAN | 4<<48)
     or     %r10, %r11
     mov    %r11, (%r15,%r9,8)
     NEXTI
 
+    .p2align 4
 .Lop_concat:
     # operand fetch + string/string gate
     movl   4(%rbx), %r9d                      # dest
-    movl   8(%rbx), %ecx                     # left reg
-    movl   12(%rbx), %edx                    # right reg
+    movl   8(%rbx), %ecx                      # left reg
+    movl   12(%rbx), %edx                     # right reg
     mov    (%r15,%rcx,8), %rax                # l raw
     mov    (%r15,%rdx,8), %rdx                # r raw
-    # any non-(string+string) pair: shared c helper handles all mixes
+    # left must be a tagged string; a plain number on the right opens the
+    # uitoa fast path below, everything else falls to the c helper
     mov    %rsi, %r11
     mov    %rax, %r10
     and    %r11, %r10
     cmp    %r11, %r10
-    jne    .Lcon_mixed
+    jne    .Lcon_mixed                        # left plain: c helper
+    shr    $48, %rax
+    and    $7, %eax
+    cmp    $3, %eax
+    jne    .Lcon_mixed                        # left not a string: c helper
     mov    %rsi, %r10
     mov    %rdx, %r11
     and    %r10, %r11
     cmp    %r10, %r11
-    jne    .Lcon_mixed
-    mov    %rax, %r10
-    shr    $48, %r10
-    and    $7, %r10d
-    cmp    $3, %r10d
-    jne    .Lcon_mixed
-    mov    %rdx, %r11
-    shr    $48, %r11
-    and    $7, %r11d
-    cmp    $3, %r11d
-    jne    .Lcon_mixed
+    jne    .Lcon_num                          # right plain: uitoa fast path
+    shr    $48, %rdx
+    and    $7, %edx
+    cmp    $3, %edx
+    jne    .Lcon_mixed                        # right tagged but not a string
     movabs $PTR_MASK, %r10
+    movl   8(%rbx), %ecx                      # left reg (rax was tag-split)
+    mov    (%r15,%rcx,8), %rax
     mov    %rax, %r11
-    and    %r10, %r11                          # a  (r11)
+    and    %r10, %r11                         # a  (r11)
+    movl   12(%rbx), %ecx                     # right reg (rdx was tag-split)
+    mov    (%r15,%rcx,8), %rdx
     mov    %rdx, %r12
-    and    %r10, %r12                          # b  (r12)
-    mov    STR_length(%r11), %r10d             # la (r10d, zero-extended)
-    mov    STR_length(%r12), %r8d              # lb (r8d)
+    and    %r10, %r12                         # b  (r12)
+    mov    STR_length(%r11), %r10d            # la (r10d, zero-extended)
+    mov    STR_length(%r12), %r8d             # lb (r8d)
     # accumulator path: dest == left reg AND ref_count == 1
-    cmpl   %ecx, %r9d
+    movl   8(%rbx), %eax                      # left reg index (ecx holds right)
+    cmpl   %eax, %r9d
     jne    .Lcon_fresh
     cmpl   $1, 0(%r11)
     jne    .Lcon_fresh
     # realloc(a, 48 + la + lb + 1)
     mov    %r11, %rdi                          # ptr
     mov    %r10, %rax                          # la (64-bit)
-    lea    (STR_CHARS+1)(%rax,%r8), %rsi        # size = header + la + lb + NUL
+    lea    (STR_CHARS+1)(%rax,%r8), %rsi       # size = header + la + lb + NUL
     push   %rbx
     push   %r12                                # [b]
     push   %r13
@@ -2685,8 +3566,11 @@ vm_asm_x86_64_run:
     push   %r15
     push   %r10                                # [la] (saved across call)
     push   %r8                                 # [lb]
+    sub    $8, %rsp                            # align the c call
     vzeroupper
     call   realloc@PLT
+    movabs $QNAN_BITS, %rsi                    # rsi is clobbered by the c call above
+    add    $8, %rsp
     pop    %r8                                 # [lb]
     pop    %r10                                # [la]
     pop    %r15
@@ -2699,8 +3583,8 @@ vm_asm_x86_64_run:
     je     .Lcon_bail                          # realloc failed: C retries
     # out in rax; append b at out->chars + la; r10=la, r8=lb, r12=b restored
     push   %rax                                # [out]
-    push   %r10                               # [la]
-    push   %r8                                # [lb]
+    push   %r10                                # [la]
+    push   %r8                                 # [lb]
     push   %r12                                # [b]
     lea    STR_CHARS(%rax), %rdi               # rdi = &out->chars[0]
     add    %r10, %rdi                          # rdi += la  (64-bit)
@@ -2716,13 +3600,13 @@ vm_asm_x86_64_run:
     add    %r8, %rcx                           # rcx = la + lb
     mov    %ecx, STR_length(%rax)
     movb   $0, STR_hash_computed(%rax)
-    movb   $0, STR_CHARS(%rax,%rcx)           # chars[la+lb] = 0
+    movb   $0, STR_CHARS(%rax,%rcx)            # chars[la+lb] = 0
     # regs[dest] = MAKE_STRING(out) (overwrite, no decref)
     movabs $PTR_MASK, %r11
     and    %r11, %rax
     movabs $TAG_STRING_ENC, %r11
     or     %r11, %rax
-    movl   4(%rbx), %r9d                      # dest (reloaded: r9 is volatile)
+    movl   4(%rbx), %r9d                       # dest (reloaded: r9 is volatile)
     mov    %rax, (%r15,%r9,8)
     NEXTI
 
@@ -2730,7 +3614,7 @@ vm_asm_x86_64_run:
     # fresh exact allocation: out = malloc(48 + la + lb + 1)
     mov    %r10, %rax                          # la (64-bit)
     add    %r8, %rax                           # total = la + lb
-    lea    (STR_CHARS+1)(%rax), %rdi            # + header + NUL(1)
+    lea    (STR_CHARS+1)(%rax), %rdi           # + header + NUL(1)
     push   %rbx
     push   %r11                                # [a]
     push   %r12                                # [b]
@@ -2741,6 +3625,7 @@ vm_asm_x86_64_run:
     push   %r8                                 # [lb]
     vzeroupper
     call   malloc@PLT
+    movabs $QNAN_BITS, %rsi                    # rsi is clobbered by the c call above
     pop    %r8                                 # [lb]
     pop    %r10                                # [la]
     pop    %r15
@@ -2762,15 +3647,15 @@ vm_asm_x86_64_run:
     mov    %ecx, STR_length(%rax)
     # copy a: [out] on stack; dst=out->chars, src=a->chars, cnt=la
     push   %rax                                # [out]
-    push   %r10                               # [la]
-    push   %r8                                # [lb]
+    push   %r10                                # [la]
+    push   %r8                                 # [lb]
     lea    STR_chars(%r11), %rdx               # src = a->chars
-    mov    %r10, %rcx                           # cnt = la
-    lea    STR_chars(%rax), %rdi                # dst = out->chars
+    mov    %r10, %rcx                          # cnt = la
+    lea    STR_chars(%rax), %rdi               # dst = out->chars
     call   .Lcon_memcpy
     pop    %r8
     pop    %r10
-    pop    %rax                                 # out
+    pop    %rax                                # out
     # copy b: dst = out->chars + la
     push   %rax                                # [out]
     push   %r10
@@ -2782,7 +3667,7 @@ vm_asm_x86_64_run:
     call   .Lcon_memcpy
     pop    %r8
     pop    %r10
-    pop    %rax                                 # out
+    pop    %rax                                # out
     # NUL-terminate at out->chars[la+lb]
     mov    %r10, %rcx
     add    %r8, %rcx
@@ -2806,10 +3691,122 @@ vm_asm_x86_64_run:
     mov    %rax, (%r15,%r9,8)
     NEXTI
 
+# string + plain number
+.Lcon_num:
+    test   %rdx, %rdx                         # negative double (incl. -0.0)
+    js     .Lcon_mixed                        # needs the c formatting path
+    vmovq  %rdx, %xmm0
+    cvttsd2si %xmm0, %rax                     # (long long)n
+    vmovq  %rax, %xmm1
+    cvtsi2sd %rax, %xmm1
+    ucomisd %xmm1, %xmm0
+    jne    .Lcon_mixed                        # fractional: %.15g in c
+    movabs $0x1000000000000, %r11             # 2^48: %.0f stays exact here
+    cmp    %r11, %rax
+    jae    .Lcon_mixed
+    sub    $48, %rsp                          # frame: [rsp]=nlen, digits at +8..40
+    lea    40(%rsp), %r8                      # digit fill cursor (backwards)
+    mov    %rax, %rdi
+    mov    $10, %rcx
+1:  xor    %edx, %edx
+    div    %rcx
+    add    $48, %dl
+    dec    %r8
+    mov    %dl, (%r8)
+    test   %rax, %rax
+    jnz    1b
+    lea    40(%rsp), %rax
+    sub    %r8, %rax                          # nlen
+    mov    %rax, 0(%rsp)                      # stash the length
+    # a (left string) and la
+    movl   8(%rbx), %ecx
+    mov    (%r15,%rcx,8), %rax
+    movabs $PTR_MASK, %r11
+    and    %r11, %rax
+    mov    %rax, %r12                         # a in r12 (survives the copies)
+    mov    STR_length(%r12), %r10d            # la
+    mov    0(%rsp), %r8                       # nlen
+    # out = malloc(48 + la + nlen + 1)
+    mov    %r10, %rax
+    add    %r8, %rax
+    lea    (STR_CHARS+1)(%rax), %rdi
+    push   %rbx
+    push   %rsi
+    push   %r12
+    push   %r13
+    push   %r14
+    push   %r15
+    push   %r10                                # [la]
+    push   %r8                                 # [nlen]
+    sub    $8, %rsp                            # align the c call
+    vzeroupper
+    call   malloc@PLT
+    movabs $QNAN_BITS, %rsi                    # rsi is clobbered by the c call above
+    add    $8, %rsp
+    pop    %r8                                 # [nlen]
+    pop    %r10                                # [la]
+    pop    %r15
+    pop    %r14
+    pop    %r13
+    pop    %r12                                # [a]
+    pop    %rsi
+    pop    %rbx
+    movabs $QNAN_BITS, %rsi
+    test   %rax, %rax
+    jz     .Lcon_num_fail                     # oom: hand it to the c helper
+    # header
+    movl   $1, 0(%rax)                        # ref_count
+    movl   $1, 4(%rax)                        # type = VAL_STRING
+    movl   $0, STR_hash(%rax)
+    movb   $0, STR_hash_computed(%rax)
+    mov    %r10, %rcx
+    add    %r8, %rcx
+    mov    %ecx, STR_length(%rax)             # total = la + nlen
+    # copy a's chars
+    lea    STR_chars(%r12), %rdx              # src
+    lea    STR_CHARS(%rax), %rdi              # dst
+    mov    %r10, %rcx                         # cnt = la
+    push   %rax
+    call   .Lcon_memcpy                       # internal: no alignment rules
+    pop    %rax
+    # copy the digits after a's chars
+    lea    40(%rsp), %rdx                     # digits end (frame base intact)
+    sub    %r8, %rdx                          # digits start
+    lea    (STR_CHARS)(%rax,%r10,1), %rdi     # dst = out->chars + la
+    mov    %r8, %rcx                          # cnt = nlen
+    push   %rax
+    call   .Lcon_memcpy
+    pop    %rax
+    # NUL-terminate and publish
+    mov    %r10, %rcx
+    add    %r8, %rcx
+    movb   $0, STR_CHARS(%rax,%rcx)
+    add    $48, %rsp                          # drop the uitoa frame
+    movabs $PTR_MASK, %r11
+    and    %r11, %rax
+    movabs $TAG_STRING_ENC, %r11
+    or     %r11, %rax                         # tagged result
+    push   %rax                               # [tagged] across the decref
+    movl   4(%rbx), %r9d                      # dest (r9 survives the helper)
+    lea    (%r15,%r9,8), %rdi
+    mov    (%rdi), %rdi                       # old
+    mov    %rsi, %rax
+    mov    %rdi, %rcx
+    and    %rax, %rcx
+    cmp    %rax, %rcx
+    jne    1f                                 # old plain: skip
+    call   .Ldec_ref
+1:  pop    %rax
+    mov    %rax, (%r15,%r9,8)
+    NEXTI
+.Lcon_num_fail:
+    add    $48, %rsp                          # drop the uitoa frame
+    jmp    .Lcon_mixed                        # c helper retries / answers none
+
 # mixed concat: any non-string operand pair goes through the shared c helper
 .Lcon_mixed:
     # spill kernel regs, call, restore, store result
-    sub    $80, %rsp                           # keeps rsp 16-aligned for the C call
+    sub    $80, %rsp                          # keeps rsp 16-aligned for the C call
     mov    %rbx, 0(%rsp)
     mov    %rsi, 8(%rsp)
     mov    %r12, 16(%rsp)
@@ -2822,6 +3819,7 @@ vm_asm_x86_64_run:
     mov    (%r15,%rcx,8), %rsi                # right Value
     vzeroupper
     call   vm_concat_values@PLT
+    movabs $QNAN_BITS, %rsi                   # rsi is clobbered by the c call above
     mov    0(%rsp), %rbx
     mov    8(%rsp), %rsi
     mov    16(%rsp), %r12
@@ -2845,27 +3843,29 @@ vm_asm_x86_64_run:
 .Lcon_bail:
     jmp    .Ldone
 
+    .p2align 4
 .Lop_and:
     movl   8(%rbx), %ecx                      # a reg
     movl   12(%rbx), %edx                     # b reg
     mov    (%r15,%rcx,8), %rax
-    and    (%r15,%rdx,8), %rax                 # a & b: bit0 = a&b (AND gate)
+    and    (%r15,%rdx,8), %rax                # a & b: bit0 = a&b (AND gate)
     movabs $TAG_BOOL_ENC, %rcx
     mov    %rax, %rdx
     and    $1, %rdx
-    or     %rcx, %rdx                          # MAKE_BOOL(a&b)
+    or     %rcx, %rdx                         # MAKE_BOOL(a&b)
     movl   4(%rbx), %r9d
     lea    (%r15,%r9,8), %rdi
-    mov    (%rdi), %rdi                        # old dest
+    mov    (%rdi), %rdi                       # old dest
     mov    %rsi, %rax
     mov    %rdi, %rcx
     and    %rax, %rcx
     cmp    %rax, %rcx
-    jne    1f                                  # old plain: skip
+    jne    1f                                 # old plain: skip
     call   .Ldec_ref
 1:  mov    %rdx, (%r15,%r9,8)
     NEXTI
 
+    .p2align 4
 .Lop_or:
     movl   8(%rbx), %ecx                      # a reg
     movl   12(%rbx), %edx                     # b reg
@@ -2874,20 +3874,21 @@ vm_asm_x86_64_run:
     movabs $TAG_BOOL_ENC, %rcx
     mov    %rax, %rdx
     and    $1, %rdx
-    or     %rcx, %rdx                          # MAKE_BOOL(a|b)
+    or     %rcx, %rdx                         # MAKE_BOOL(a|b)
     movl   4(%rbx), %r9d
     lea    (%r15,%r9,8), %rdi
-    mov    (%rdi), %rdi                        # old dest
+    mov    (%rdi), %rdi                       # old dest
     mov    %rsi, %rax
     mov    %rdi, %rcx
     and    %rax, %rcx
     cmp    %rax, %rcx
-    jne    1f                                  # old plain: skip
+    jne    1f                                 # old plain: skip
     call   .Ldec_ref
 1:  mov    %rdx, (%r15,%r9,8)
     NEXTI
 
 # OP_PUSH_ARG (75)
+    .p2align 4
 .Lop_push_arg:
     mov    VM_args_top(%r14), %ecx
     cmpl   $VM_MAX_ARGS_STACK, %ecx
@@ -2906,10 +3907,11 @@ vm_asm_x86_64_run:
     NEXTI
 
 # OP_CALL (76)
+    .p2align 4
 .Lop_call:
     movl   VM_call_depth(%r14), %eax
     cmpl   $(1024 - 1), %eax
-    jae    .Ldone                               # overflow: c prints error
+    jae    .Ldone                              # overflow: c prints error
 # ifdef APEX_JIT_ENABLED
     mov    VM_jit(%r14), %rax
     test   %rax, %rax
@@ -2923,7 +3925,8 @@ vm_asm_x86_64_run:
     movl   4(%rbx), %edx                       # dest_reg
     movl   12(%rbx), %ecx                      # arg_count
     call   vm_asm_jit_call_many@PLT
-    mov    (%rsp), %rsi                         # restore the kernel constant
+    movabs $QNAN_BITS, %rsi                    # rsi is clobbered by the c call above
+    mov    (%rsp), %rsi                        # restore the kernel constant
     add    $32, %rsp
     testb  %al, %al
     jz     1f                                  # not native: regular call
@@ -2966,11 +3969,12 @@ vm_asm_x86_64_run:
     push   %r13
     push   %r14
     push   %r15
-    mov    %r9, %rsi                            # frame_idx = next frame
-    mov    %r8, %rdx                            # needed = max(max_regs, argc)
+    mov    %r9, %rsi                     # frame_idx = next frame
+    mov    %r8, %rdx                     # needed = max(max_regs, argc)
     mov    %r14, %rdi
     vzeroupper
     call   vm_ensure_frame_capacity@PLT
+    movabs $QNAN_BITS, %rsi              # rsi is clobbered by the c call above
     testb  %al, %al
     pop    %r15
     pop    %r14
@@ -2982,19 +3986,18 @@ vm_asm_x86_64_run:
     pop    %r8
     pop    %rsi
     pop    %rbx
-    jz     .Ldone                               # growth failed: halt
-    mov    VM_registers(%r14), %r15             # reload regs (pool may move)
-    jmp    .Lop_call                            # retry with grown capacity
+    jz     .Ldone                    # growth failed: halt
+    mov    VM_registers(%r14), %r15  # reload regs (pool may move)
+    jmp    .Lop_call                 # retry with grown capacity
 .Lcall76_green:
     # push call frame
     movl   VM_call_depth(%r14), %eax
     imul   $CF_SIZE, %eax, %eax
     lea    VM_call_stack(%r14), %rdx
     add    %rdx, %rax
-    mov    %rax, %r9                            # cf
+    mov    %rax, %r9                 # cf
     lea    16(%rbx), %rdx
-    mov    VM_code(%r14), %rcx
-    sub    %rcx, %rdx
+    sub    %rbp, %rdx
     sar    $4, %rdx
     movl   %edx, CF_return_address(%r9)
     movl   4(%rbx), %ecx
@@ -3019,47 +4022,31 @@ vm_asm_x86_64_run:
     mov    %r11, %r15
     mov    %r11, VM_registers(%r14)
     # copy args: regs[i] = args_stack[args_top - argc + i]
-    movl   12(%rbx), %ecx                       # argc
-    movl   VM_args_top(%r14), %edx              # args_top
-    sub    $32, %rsp                            # scratch: [rsp]=argc [rsp+8]=args_base [rsp+16]=i
-    movl   %ecx, (%rsp)
-    movl   %edx, 8(%rsp)                        # args_base = args_top - argc
-    sub    %ecx, %edx
-    movl   %edx, 8(%rsp)
-    movq   $0, 16(%rsp)                         # i = 0
+    movl   12(%rbx), %r9d                      # argc (r9: preserved by dec_ref)
+    movl   VM_args_top(%r14), %r8d             # args_base = args_top - argc
+    sub    %r9d, %r8d                          # (r8: preserved by dec_ref)
+    xor    %r10d, %r10d                        # i (r10: preserved by dec_ref)
 .Lc76_loop:
-    mov    (%rsp), %ecx                         # argc
-    cmp    %ecx, 16(%rsp)                       # i >= argc?
-    jge    .Lc76_done
-    # rdx = &args_stack[args_base + i]
-    movl   8(%rsp), %eax                        # args_base
-    add    16(%rsp), %rax                       # + i  (64-bit i in qword)
-    lea    VM_args_stack(%r14), %rdx
-    mov    (%rdx,%rax,8), %r12                  # _arg
-    # rdx = &regs[i]
-    mov    16(%rsp), %rax
-    lea    (%r15,%rax,8), %rdx
-    mov    (%rdx), %r11                         # _old
-    mov    %r12, (%rdx)                         # regs[i] = _arg
+    cmp    %r9d, %r10d                         # i >= argc?
+    jae    .Lc76_done
+    lea    (%r8,%r10), %rax                    # args_base + i
+    mov    VM_args_stack(%r14,%rax,8), %r12    # _arg (r12: survives the helper)
+    lea    (%r15,%r10,8), %rdx                 # &regs[i]
+    mov    (%rdx), %r11                        # _old
+    mov    %r12, (%rdx)                        # regs[i] = _arg
     # dec _old if tagged
-    mov    %rsi, %r10
+    mov    %rsi, %rax
     mov    %r11, %rdi
-    and    %r10, %rdi
-    cmp    %r10, %rdi
+    and    %rax, %rdi
+    cmp    %rax, %rdi
     jne    .Lc76_next
-    push   %r12
-    push   %rdx
-    call   .Ldec_ref
-    pop    %rdx
-    pop    %r12
+    call   .Ldec_ref                           # r9/r10/r12 all preserved
 .Lc76_next:
-    incq   16(%rsp)
+    inc    %r10
     jmp    .Lc76_loop
 .Lc76_done:
-    add    $32, %rsp
-    # args_top -= argc
-    movl   12(%rbx), %ecx
-    subl   %ecx, VM_args_top(%r14)
+    # args_top -= argc (r9d still live: dec_ref preserves it)
+    subl   %r9d, VM_args_top(%r14)
     # jump to function body
     mov    VM_chunk(%r14), %rdi
     mov    CHUNK_functions(%rdi), %rdi
@@ -3068,12 +4055,12 @@ vm_asm_x86_64_run:
     add    %rdi, %rax
     mov    FN_address(%rax), %r9d
     shl    $4, %r9
-    mov    VM_code(%r14), %rcx
-    add    %r9, %rcx
-    mov    %rcx, %rbx
-    jmp    .Ldispatch
+    lea    (%rbp,%r9), %rbx  # code base cached in rbp
+    mov    (%rbx), %eax                # dispatch from the jump target
+    jmp    *(%r13,%rax,8)
 
 # OP_CALL_BUILTIN (77)
+    .p2align 4
 .Lop_call_builtin:
     movl   12(%rbx), %eax                       # argc
     shl    $3, %rax                             # argc*8
@@ -3106,36 +4093,83 @@ vm_asm_x86_64_run:
     mov    %r15, 40(%r10)
     movabs $TAG_NONE_ENC, %r11
     mov    %r11, -8(%r10)                       # result = NONE
-    # vm_call_builtin(vm, name, argc, args, &result)
-    mov    %r14, %rdi
-    mov    VM_chunk(%r14), %rsi
-    mov    CHUNK_constants(%rsi), %rsi
+    # name from the constant pool (needed by every dispatch path)
+    mov    VM_chunk(%r14), %r11
+    mov    CHUNK_constants(%r11), %r11
     movl   8(%rbx), %edx
     imul   $48, %edx, %edx
-    add    %rdx, %rsi
-    mov    8(%rsi), %rsi                         # name (StringObject*)
+    add    %rdx, %r11
+    mov    8(%r11), %r11                         # name (char*)
+    # per-pc handler cache
+    mov    %rbx, %rax
+    sub    %rbp, %rax
+    sar    $4, %rax                              # pc
+    mov    VM_builtin_cache(%r14), %rcx
+    test   %rcx, %rcx
+    jz     .Lcb_resolve                          # cache not built: resolve
+    cmpl   VM_builtin_cache_cap(%r14), %eax
+    jae    .Lcb_plain                            # pc out of range: full router
+    mov    (%rcx,%rax,8), %r9                    # cached entry
+    cmpq   $1, %r9
+    je     .Lcb_plain                            # plain builtin: full router
+    test   %r9, %r9
+    jz     .Lcb_resolve                          # unresolved: resolve + fill
+    # cached module handler: the same five-argument contract
+    mov    %r14, %rdi
+    mov    %r11, %rsi                            # name
     movl   12(%rbx), %edx                        # argc
     mov    %rsp, %rcx                            # args*
-    mov    %r10, %r8                             # r8 = saves base; &result = r10-8
-    lea    -8(%r8), %r8                          # &result
+    lea    -8(%r10), %r8                         # &result
     push   %r10
     push   %rax                                  # alignment pad
-    call   vm_call_builtin@PLT
+    call   *%r9
     movzbl %al, %eax                             # ok
     add    $8, %rsp                              # drop pad
     pop    %r10
-    mov    %eax, 48(%r10)                        # stash ok
+    jmp    .Lcb_stash
+.Lcb_resolve:
+    # first execution at this pc: dispatch through c and remember the handler
+    mov    %r14, %rdi
+    mov    %rax, %rsi                           # pc
+    mov    %r11, %rdx                           # name
+    movl   12(%rbx), %ecx                       # argc
+    mov    %rsp, %r8                            # args*
+    lea    -8(%r10), %r9                        # &result
+    push   %r10
+    push   %rax                                 # alignment pad
+    call   vm_asm_builtin_slow@PLT
+    movabs $QNAN_BITS, %rsi            # rsi is clobbered by the c call above
+    movzbl %al, %eax                            # ok
+    add    $8, %rsp                             # drop pad
+    pop    %r10
+    jmp    .Lcb_stash
+.Lcb_plain:
+    # plain builtin or out-of-range pc: the full c router
+    mov    %r14, %rdi
+    mov    %r11, %rsi                           # name
+    movl   12(%rbx), %edx                       # argc
+    mov    %rsp, %rcx                           # args*
+    lea    -8(%r10), %r8                        # &result
+    push   %r10
+    push   %rax                                 # alignment pad
+    call   vm_call_builtin@PLT
+    movabs $QNAN_BITS, %rsi                     # rsi is clobbered by the c call above
+    movzbl %al, %eax                            # ok
+    add    $8, %rsp                             # drop pad
+    pop    %r10
+.Lcb_stash:
+    mov    %eax, 48(%r10)                       # stash ok
     # restore kernel regs
     mov    40(%r10), %r15
     mov    32(%r10), %r14
     mov    24(%r10), %r13
     mov    16(%r10), %r12
-    mov    8(%r10), %rsi                         # restore QNAN
+    mov    8(%r10), %rsi                        # restore QNAN
     mov    0(%r10), %rbx
     # decref pushed args
     movl   12(%rbx), %r8d
     movl   VM_args_top(%r14), %r9d
-    sub    %r8d, %r9d                            # base
+    sub    %r8d, %r9d                           # base
     xor    %edx, %edx
 .Lcb_decref:
     cmpl   %r8d, %edx
@@ -3143,8 +4177,8 @@ vm_asm_x86_64_run:
     mov    %r9, %rcx
     add    %rdx, %rcx
     lea    VM_args_stack(%r14), %r11
-    mov    (%r11,%rcx,8), %rdi                   # arg
-    mov    %rsi, %rax                            # QNAN scratch
+    mov    (%r11,%rcx,8), %rdi                  # arg
+    mov    %rsi, %rax                           # QNAN scratch
     mov    %rdi, %rcx
     and    %rax, %rcx
     cmp    %rax, %rcx
@@ -3197,6 +4231,7 @@ vm_asm_x86_64_run:
     NEXTI
 
 # CALL family (76..80)
+    .p2align 4
 .Lop_call_0:
     movl   VM_call_depth(%r14), %eax
     cmpl   $(1024 - 1), %eax                   # >= VM_MAX_CALL_FRAMES-1
@@ -3213,6 +4248,7 @@ vm_asm_x86_64_run:
     movl   8(%rbx), %esi                      # func_idx
     movl   4(%rbx), %edx                      # dest_reg
     call   vm_asm_jit_call_0@PLT
+    movabs $QNAN_BITS, %rsi                   # rsi is clobbered by the c call above
     mov    (%rsp), %rsi
     add    $32, %rsp
     testb  %al, %al
@@ -3224,6 +4260,7 @@ vm_asm_x86_64_run:
 # endif
     jmp    .Lcall_setup
 
+    .p2align 4
 .Lop_call_1:
     movl   VM_call_depth(%r14), %eax
     cmpl   $(1024 - 1), %eax
@@ -3238,10 +4275,11 @@ vm_asm_x86_64_run:
     vzeroupper
     mov    %r14, %rdi                         # vm
     movl   8(%rbx), %esi                      # func_idx
-    movl   4(%rbx), %edx                     # dest_reg
+    movl   4(%rbx), %edx                      # dest_reg
     movl   12(%rbx), %ecx                     # arg reg index
     mov    (%r15,%rcx,8), %rcx                # arg value -> rcx
     call   vm_asm_jit_call_1@PLT
+    movabs $QNAN_BITS, %rsi                   # rsi is clobbered by the c call above
     mov    (%rsp), %rsi
     add    $32, %rsp
     testb  %al, %al
@@ -3252,9 +4290,10 @@ vm_asm_x86_64_run:
 1:
 # endif
     movl   12(%rbx), %r10d                     # arg reg
-    mov    (%r15,%r10,8), %r12                  # _arg snapshot (callee-saved)
+    mov    (%r15,%r10,8), %r12                 # _arg snapshot (callee-saved)
     jmp    .Lcall_setup
 
+    .p2align 4
 .Lop_call_2:
     movl   VM_call_depth(%r14), %eax
     cmpl   $(1024 - 1), %eax
@@ -3272,9 +4311,10 @@ vm_asm_x86_64_run:
     movl   4(%rbx), %edx                      # dest_reg
     movl   12(%rbx), %r8d                     # arg_base
     mov    (%r15,%r8,8), %rcx                 # a1 -> rcx (4th param)
-    inc    %r8                                 # arg_base + 1
+    inc    %r8                                # arg_base + 1
     mov    (%r15,%r8,8), %r8                  # a2 -> r8 (5th param)
     call   vm_asm_jit_call_2@PLT
+    movabs $QNAN_BITS, %rsi                   # rsi is clobbered by the c call above
     mov    (%rsp), %rsi
     add    $32, %rsp
     testb  %al, %al
@@ -3286,15 +4326,19 @@ vm_asm_x86_64_run:
 # endif
     # args live in consecutive caller registers arg_base, arg_base+1
     movl   12(%rbx), %r10d                     # arg_base
-    mov    (%r15,%r10,8), %rax                  # arg0
+    mov    (%r15,%r10,8), %rax                 # arg0
     push   %rax
     leaq   1(%r10), %r10
-    mov    (%r15,%r10,8), %rax                  # arg1
+    mov    (%r15,%r10,8), %rax                 # arg1
     push   %rax
     jmp    .Lcall2_setup
 
 # shared frame push; entered with eax = call_depth
 .Lcall_setup:
+    # coroutines switch frames per task with a different limit
+    mov    VM_current_task(%r14), %r10
+    test   %r10, %r10
+    jnz    .Lcall_bail
     # pre-checks, no mutation
     movl   VM_current_frame(%r14), %ecx
     leal   1(%ecx), %edx                       # next frame idx
@@ -3318,8 +4362,7 @@ vm_asm_x86_64_run:
     mov    %rax, %r9                           # cf
     # write the frame
     lea    16(%rbx), %rdx                      # ip + 1
-    mov    VM_code(%r14), %rcx
-    sub    %rcx, %rdx
+    sub    %rbp, %rdx
     sar    $4, %rdx                            # byte diff -> instruction index
     movl   %edx, CF_return_address(%r9)
     movl   4(%rbx), %ecx                       # dest_reg = op0
@@ -3369,10 +4412,9 @@ vm_asm_x86_64_run:
     add    %rdi, %rax
     mov    FN_address(%rax), %r9d
     shl    $4, %r9
-    mov    VM_code(%r14), %rcx
-    add    %r9, %rcx
-    mov    %rcx, %rbx
-    jmp    .Ldispatch
+    lea    (%rbp,%r9), %rbx  # code base cached in rbp
+    mov    (%rbx), %eax      # dispatch from the jump target
+    jmp    *(%r13,%rax,8)
 
 # CALL_2: same frame push with two args copied to regs[0..1]
 .Lcall2_setup:
@@ -3386,10 +4428,10 @@ vm_asm_x86_64_run:
     jae    .Lcall2_bail_pop2
     mov    VM_chunk(%r14), %rdi
     mov    CHUNK_functions(%rdi), %rdi
-    movl   8(%rbx), %eax                       # func_idx
+    movl   8(%rbx), %eax                        # func_idx
     imul   $FN_SIZE, %eax, %eax
     add    %rdi, %rax
-    mov    FN_max_registers(%rax), %edi          # needed
+    mov    FN_max_registers(%rax), %edi         # needed
     mov    VM_frame_capacity(%r14), %r10
     mov    (%r10,%rdx,4), %r8d
     cmpl   %edi, %r8d
@@ -3402,8 +4444,7 @@ vm_asm_x86_64_run:
     mov    %rax, %r9                            # cf
     # write the frame
     lea    16(%rbx), %rdx
-    mov    VM_code(%r14), %rcx
-    sub    %rcx, %rdx
+    sub    %rbp, %rdx
     sar    $4, %rdx
     movl   %edx, CF_return_address(%r9)
     movl   4(%rbx), %ecx
@@ -3489,6 +4530,7 @@ vm_asm_x86_64_run:
     incl   %esi                          # frame_idx = current + 1
     vzeroupper
     call   vm_ensure_frame_capacity@PLT
+    movabs $QNAN_BITS, %rsi              # rsi is clobbered by the c call above
     testb  %al, %al
     pop    %r15
     pop    %r14
@@ -3507,43 +4549,59 @@ vm_asm_x86_64_run:
     jmp    .Ldone
 
 # RETURN family (81..85)
+    .p2align 4
 .Lop_return:
-    movl   4(%rbx), %ecx                      # value reg
+    movl   4(%rbx), %ecx                       # value reg
     mov    (%r15,%rcx,8), %r12                 # ret_val
-    call   .Lret_coro
-    jmp    .Lret_common
+    cmpq   $0, VM_current_task(%r14)
+    je     .Lret_common                        # ordinary return: no call
+    cmpl   $0, VM_call_depth(%r14)
+    jne    .Lret_common                        # coroutine with frames: ditto
+    jmp    .Lret_coro                          # coroutine top level: complete
 
+    .p2align 4
 .Lop_return_num:
     movl   4(%rbx), %ecx
     mov    (%r15,%rcx,8), %r12                 # number: no incref, no dest decref
-    call   .Lret_coro
-    jmp    .Lret_store_nodec
+    cmpq   $0, VM_current_task(%r14)
+    je     .Lret_store_nodec
+    cmpl   $0, VM_call_depth(%r14)
+    jne    .Lret_store_nodec
+    jmp    .Lret_coro
 
+    .p2align 4
 .Lop_return_num_imm:
     movslq 8(%rbx), %rax                      # (int)op1
     cvtsi2sd %eax, %xmm0
     vmovq  %xmm0, %r12                        # number bits: never tagged
-    call   .Lret_coro
-    jmp    .Lret_store_path
+    cmpq   $0, VM_current_task(%r14)
+    je     .Lret_store_path
+    cmpl   $0, VM_call_depth(%r14)
+    jne    .Lret_store_path
+    jmp    .Lret_coro
 
+    .p2align 4
 .Lop_return_bool:
     movl   4(%rbx), %ecx
     mov    (%r15,%rcx,8), %r12                 # bool: no incref, no dest decref
-    call   .Lret_coro
-    jmp    .Lret_store_nodec
+    cmpq   $0, VM_current_task(%r14)
+    je     .Lret_store_nodec
+    cmpl   $0, VM_call_depth(%r14)
+    jne    .Lret_store_nodec
+    jmp    .Lret_coro
 
+    .p2align 4
 .Lop_return_none:
     movabs $TAG_NONE_ENC, %r12
-    call   .Lret_coro
-    jmp    .Lret_store_path
+    cmpq   $0, VM_current_task(%r14)
+    je     .Lret_store_path
+    cmpl   $0, VM_call_depth(%r14)
+    jne    .Lret_store_path
+    jmp    .Lret_coro
 
-# coroutine completion: shared by all RETURN variants
+# coroutine completion
 .Lret_coro:
     mov    VM_current_task(%r14), %r10
-    test   %r10, %r10
-    jz     .Lret_coro_ret
-    cmpl   $0, VM_call_depth(%r14)
-    jne    .Lret_coro_ret
     # future_resolve(vm, cur, r12)
     mov    %r14, %rdi
     mov    %r10, %rsi
@@ -3558,8 +4616,11 @@ vm_asm_x86_64_run:
     push   %r13
     push   %r14
     push   %r15
+    sub    $8, %rsp                    # align the resolve call
     vzeroupper
     call   future_resolve@PLT
+    movabs $QNAN_BITS, %rsi            # rsi is clobbered by the c call above
+    add    $8, %rsp
     pop    %r15
     pop    %r14
     pop    %r13
@@ -3570,14 +4631,11 @@ vm_asm_x86_64_run:
     pop    %r8
     pop    %rcx
     pop    %rax
-    movabs $QNAN_BITS, %rsi                    # restore QNAN constant
-    movl   $0, VM_current_task(%r14)           # leave coroutine mode
-    movb   $0, VM_running(%r14)                # stop this slice
-    mov    %rbx, %rax                          # return current ip
-    add    $8, %rsp                             # discard the stub return slot
+    movabs $QNAN_BITS, %rsi           # restore QNAN constant
+    movl   $0, VM_current_task(%r14)  # leave coroutine mode
+    movb   $0, VM_running(%r14)       # stop this slice
+    mov    %rbx, %rax                 # return current ip
     jmp    .Ldone
-.Lret_coro_ret:
-    ret
 
 .Lret_common:
     # RETURN: incref ret_val if tagged
@@ -3592,23 +4650,27 @@ vm_asm_x86_64_run:
 .Lret_store_path:
     movl   VM_call_depth(%r14), %eax
     testl  %eax, %eax
-    je     .Lret_bail                          # coroutine / top-level: C
-    subl   $1, %eax                             # eax = call_depth - 1 (frame index to pop)
-    movl   %eax, VM_call_depth(%r14)            # store decremented depth
-    shl    $5, %eax                             # * 32 = CF_SIZE
-    lea    VM_call_stack(%r14), %rdx   # inline array, not a pointer
+    je     .Lret_bail                       # coroutine / top-level: C
+    subl   $1, %eax                         # eax = call_depth - 1 (frame index to pop)
+    movl   %eax, VM_call_depth(%r14)        # store decremented depth
+    shl    $5, %eax                         # * 32 = CF_SIZE
+    lea    VM_call_stack(%r14), %rdx        # inline array, not a pointer
     add    %rdx, %rax
-    mov    %rax, %r9                            # cf
+    mov    %rax, %r9                        # cf
     movl   CF_frame_index(%r9), %ecx
     movl   %ecx, VM_current_frame(%r14)
-    mov    CF_caller_regs(%r9), %r15           # r15 = caller regs (kernel view)
+    mov    CF_caller_regs(%r9), %r15        # r15 = caller regs (kernel view)
     mov    %r15, VM_registers(%r14)
-    movl   CF_base_iter(%r9), %ecx
+    movslq CF_base_iter(%r9), %rcx
     movl   %ecx, VM_iterator_depth(%r14)
+    mov    VM_iterator_stack(%r14), %rdx
+    lea    (%rcx,%rcx,2), %eax              # depth * 3 (three doubles per frame)
+    lea    (%rdx,%rax,8), %rdx              # &iterator_stack[depth]
+    mov    %rdx, VM_iterator_top(%r14)      # keep the cached frame in step
     movl   CF_base_titer(%r9), %ecx
     movl   %ecx, VM_table_iter_depth(%r14)
     movl   CF_dest_reg(%r9), %ecx
-    mov    (%r15,%rcx,8), %r8                   # old dest value
+    mov    (%r15,%rcx,8), %r8               # old dest value
     mov    %rsi, %r11
     mov    %r8, %r10
     and    %r11, %r10
@@ -3616,41 +4678,45 @@ vm_asm_x86_64_run:
     jne    1f
     mov    %r8, %rdi
     call   .Ldec_ref
-    movl   CF_dest_reg(%r9), %ecx              # dest: reload after dec clobber
-1:  mov    %r12, (%r15,%rcx,8)                 # regs[dest] = ret_val
+    movl   CF_dest_reg(%r9), %ecx           # dest: reload after dec clobber
+1:  mov    %r12, (%r15,%rcx,8)              # regs[dest] = ret_val
     jmp    .Lret_jump
 .Lret_store_nodec:
     movl   VM_call_depth(%r14), %eax
     testl  %eax, %eax
-    je     .Lret_bail                          # coroutine / top-level: C
-    subl   $1, %eax                             # eax = call_depth - 1 (frame index to pop)
-    movl   %eax, VM_call_depth(%r14)            # store decremented depth
-    shl    $5, %eax                             # * 32 = CF_SIZE
-    lea    VM_call_stack(%r14), %rdx   # inline array, not a pointer
+    je     .Lret_bail                       # coroutine / top-level: C
+    subl   $1, %eax                         # eax = call_depth - 1 (frame index to pop)
+    movl   %eax, VM_call_depth(%r14)        # store decremented depth
+    shl    $5, %eax                         # * 32 = CF_SIZE
+    lea    VM_call_stack(%r14), %rdx        # inline array, not a pointer
     add    %rdx, %rax
-    mov    %rax, %r9                            # cf
+    mov    %rax, %r9                        # cf
     movl   CF_frame_index(%r9), %ecx
     movl   %ecx, VM_current_frame(%r14)
-    mov    CF_caller_regs(%r9), %r15           # r15 = caller regs (kernel view)
+    mov    CF_caller_regs(%r9), %r15        # r15 = caller regs (kernel view)
     mov    %r15, VM_registers(%r14)
-    movl   CF_base_iter(%r9), %ecx
+    movslq CF_base_iter(%r9), %rcx
     movl   %ecx, VM_iterator_depth(%r14)
+    mov    VM_iterator_stack(%r14), %rdx
+    lea    (%rcx,%rcx,2), %eax              # depth * 3 (three doubles per frame)
+    lea    (%rdx,%rax,8), %rdx              # &iterator_stack[depth]
+    mov    %rdx, VM_iterator_top(%r14)      # keep the cached frame in step
     movl   CF_base_titer(%r9), %ecx
     movl   %ecx, VM_table_iter_depth(%r14)
     movl   CF_dest_reg(%r9), %ecx
-    mov    %r12, (%r15,%rcx,8)                 # regs[dest] = ret_val (no decref of old)
+    mov    %r12, (%r15,%rcx,8)              # regs[dest] = ret_val (no decref of old)
     # fallthrough
 .Lret_jump:
-    movl   CF_return_address(%r9), %r9d        # return pc
+    movl   CF_return_address(%r9), %r9d     # return pc
     shl    $4, %r9
-    mov    VM_code(%r14), %rcx
-    add    %r9, %rcx
-    mov    %rcx, %rbx
-    jmp    .Ldispatch
+    lea    (%rbp,%r9), %rbx                 # code base cached in rbp
+    mov    (%rbx), %eax                     # dispatch from the jump target
+    jmp    *(%r13,%rax,8)
 .Lret_bail:
     jmp    .Ldone
 
 # OP_AWAIT (86)
+    .p2align 4
 .Lop_await:
     movl   8(%rbx), %ecx                       # src reg
     mov    (%r15,%rcx,8), %rax                 # v
@@ -3659,11 +4725,11 @@ vm_asm_x86_64_run:
     mov    %rax, %r8
     and    %r10, %r8
     cmp    %r10, %r8
-    jne    .Ldone                               # plain value: C
+    jne    .Ldone                              # plain value: C
     shr    $48, %rax
     and    $7, %rax
     cmp    $7, %rax
-    jne    .Ldone                               # not future: C
+    jne    .Ldone                              # not future: C
     movl   8(%rbx), %ecx
     mov    (%r15,%rcx,8), %rax
     movabs $PTR_MASK, %r10
@@ -3690,6 +4756,7 @@ vm_asm_x86_64_run:
     call   .Ldec_ref
     pop    %r11
 2:  mov    %r11, (%r15,%r9,8)
+    NEXTI
 
 # pending future: drive the scheduler in c, then store the result
 .Law_pending:
@@ -3700,8 +4767,7 @@ vm_asm_x86_64_run:
     # suspend current task
     # cur->saved_ip = (ip+1) - code  ; cur->saved_dest_reg = dest
     lea    16(%rbx), %rdx
-    mov    VM_code(%r14), %rcx
-    sub    %rcx, %rdx
+    sub    %rbp, %rdx
     sar    $4, %rdx
     movl   %edx, 92(%r10)                      # cur->saved_ip
     movl   4(%rbx), %ecx
@@ -3715,7 +4781,7 @@ vm_asm_x86_64_run:
     jne    1f
     call   .Ldec_ref
 1:  movl   8(%rbx), %ecx                      # src reg
-    mov    (%r15,%rcx,8), %rax                 # v
+    mov    (%r15,%rcx,8), %rax                # v
     mov    %rax, 104(%r10)                    # cur->awaiting = v
     mov    %rsi, %rdx
     mov    %rax, %rdi
@@ -3760,6 +4826,7 @@ vm_asm_x86_64_run:
     shl    $3, %rsi                            # 8 * cap
     vzeroupper
     call   realloc@PLT                         # rax = new array
+    movabs $QNAN_BITS, %rsi                    # rsi is clobbered by the c call above
     pop    %rax                                # drop pad
     pop    %rsi                                # [cap] (unused now)
     pop    %r10                                # cur
@@ -3801,8 +4868,11 @@ vm_asm_x86_64_run:
     push   %r13
     push   %r14
     push   %r15
+    sub    $8, %rsp                            # align the c call
     vzeroupper
     call   future_start@PLT
+    movabs $QNAN_BITS, %rsi                    # rsi is clobbered by the c call above
+    add    $8, %rsp
     pop    %r15
     pop    %r14
     pop    %r13
@@ -3836,6 +4906,7 @@ vm_asm_x86_64_run:
     mov    %r14, %rdi                         # vm
     vzeroupper
     call   vm_drive_until@PLT
+    movabs $QNAN_BITS, %rsi                   # rsi is clobbered by the c call above
     mov    0(%rsp), %rbx
     mov    8(%rsp), %rsi
     mov    16(%rsp), %r12
@@ -3864,10 +4935,10 @@ vm_asm_x86_64_run:
 .Law_pending_done:
     add    $80, %rsp
     NEXTI
-NEXTI
 
 # OP_ASYNC_CALL_BUILTIN (87)
 
+    .p2align 4
 .Lop_async_call_builtin:
     movl   12(%rbx), %eax                      # argc
     shl    $3, %rax
@@ -3900,26 +4971,74 @@ NEXTI
     mov    %r15, 40(%r10)
     movabs $TAG_NONE_ENC, %r11
     mov    %r11, -8(%r10)
-    mov    %r14, %rdi
-    mov    VM_chunk(%r14), %rsi
-    mov    CHUNK_constants(%rsi), %rsi
+    # name from the constant pool (needed by every dispatch path)
+    mov    VM_chunk(%r14), %r11
+    mov    CHUNK_constants(%r11), %r11
     movl   8(%rbx), %edx
     imul   $48, %edx, %edx
-    add    %rdx, %rsi
-    mov    8(%rsi), %rsi
-    movl   12(%rbx), %edx
-    mov    %rsp, %rcx
-    mov    %r10, %r8
-    lea    -8(%r8), %r8
-    # builtin_async = true
-    movb   $1, VM_builtin_async(%r14)
+    add    %rdx, %r11
+    mov    8(%r11), %r11                         # name (char*)
+    # per-pc handler cache (same gate as the synchronous call site)
+    mov    %rbx, %rax
+    sub    %rbp, %rax
+    sar    $4, %rax                              # pc
+    mov    VM_builtin_cache(%r14), %rcx
+    test   %rcx, %rcx
+    jz     .Lacb_resolve
+    cmpl   VM_builtin_cache_cap(%r14), %eax
+    jae    .Lacb_plain
+    mov    (%rcx,%rax,8), %r9
+    cmpq   $1, %r9
+    je     .Lacb_plain
+    test   %r9, %r9
+    jz     .Lacb_resolve
+    movb   $1, VM_builtin_async(%r14)          # builtin_async = true
+    mov    %r14, %rdi
+    mov    %r11, %rsi                           # name
+    movl   12(%rbx), %edx                       # argc
+    mov    %rsp, %rcx                           # args*
+    lea    -8(%r10), %r8                        # &result
     push   %r10
-    push   %rax
-    call   vm_call_builtin@PLT
+    push   %rax                                  # alignment pad
+    call   *%r9
     movzbl %al, %eax
     add    $8, %rsp
     pop    %r10
     movb   $0, VM_builtin_async(%r14)         # clear flag
+    jmp    .Lacb_stash
+.Lacb_resolve:
+    movb   $1, VM_builtin_async(%r14)          # builtin_async = true
+    mov    %r14, %rdi
+    mov    %rax, %rsi                           # pc
+    mov    %r11, %rdx                           # name
+    movl   12(%rbx), %ecx                       # argc
+    mov    %rsp, %r8                            # args*
+    lea    -8(%r10), %r9                        # &result
+    push   %r10
+    push   %rax                                  # alignment pad
+    call   vm_asm_builtin_slow@PLT
+    movabs $QNAN_BITS, %rsi            # rsi is clobbered by the c call above
+    movzbl %al, %eax
+    add    $8, %rsp
+    pop    %r10
+    movb   $0, VM_builtin_async(%r14)         # clear flag
+    jmp    .Lacb_stash
+.Lacb_plain:
+    movb   $1, VM_builtin_async(%r14)          # builtin_async = true
+    mov    %r14, %rdi
+    mov    %r11, %rsi                           # name
+    movl   12(%rbx), %edx                       # argc
+    mov    %rsp, %rcx                           # args*
+    lea    -8(%r10), %r8                        # &result
+    push   %r10
+    push   %rax                                  # alignment pad
+    call   vm_call_builtin@PLT
+    movabs $QNAN_BITS, %rsi            # rsi is clobbered by the c call above
+    movzbl %al, %eax
+    add    $8, %rsp
+    pop    %r10
+    movb   $0, VM_builtin_async(%r14)         # clear flag
+.Lacb_stash:
     mov    %eax, 48(%r10)
     mov    40(%r10), %r15
     mov    32(%r10), %r14
@@ -3998,18 +5117,20 @@ NEXTI
     NEXTI
 
 # OP_ASYNC_CALL (88)
+    .p2align 4
 .Lop_async_call:
-    sub    $40, %rsp                            # pad 8 + saves(32) => aligned calls
+    sub    $48, %rsp                   # pad 16 + saves(32) => aligned calls
     mov    %rbx, 8(%rsp)
     mov    %rsi, 16(%rsp)
     mov    %r12, 24(%rsp)
-    mov    %r13, 32(%rsp)                        # r13 = DISPATCH TABLE: must survive
+    mov    %r13, 32(%rsp)              # r13 = DISPATCH TABLE: must survive
     # fut = malloc(160)
     mov    $160, %edi
     call   malloc@PLT
+    movabs $QNAN_BITS, %rsi            # rsi is clobbered by the c call above
     test   %rax, %rax
     jz     .Lac88_bail
-    mov    %rax, %r12                           # fut
+    mov    %rax, %r12                  # fut
     # fut_args = argc ? malloc(8 * argc) : NULL
     movl   12(%rbx), %ecx
     test   %ecx, %ecx
@@ -4017,23 +5138,24 @@ NEXTI
     movslq %ecx, %rdi
     shl    $3, %rdi
     call   malloc@PLT
+    movabs $QNAN_BITS, %rsi            # rsi is clobbered by the c call above
     test   %rax, %rax
     jz     .Lac88_bail
-    mov    %rax, %r13                           # fut_args
+    mov    %rax, %r13                  # fut_args
     jmp    .Lac88_init
 .Lac88_noargs:
     xor    %r13, %r13
 .Lac88_init:
-    mov    %r13, 32(%r12)                       # fut->args
-    movl   $1, 0(%r12)                          # ref_count
-    movl   $7, 4(%r12)                          # type = VAL_FUTURE
+    mov    %r13, 32(%r12)               # fut->args
+    movl   $1, 0(%r12)                  # ref_count
+    movl   $7, 4(%r12)                  # type = VAL_FUTURE
     movabs $TAG_NONE_ENC, %r10
-    mov    %r10, 8(%r12)                         # result = NONE
-    movl   $0, 16(%r12)                         # state = 0 (int field)
+    mov    %r10, 8(%r12)                # result = NONE
+    movl   $0, 16(%r12)                 # state = 0 (int field)
     movl   8(%rbx), %eax
-    movl   %eax, 20(%r12)                        # func_idx
+    movl   %eax, 20(%r12)               # func_idx
     movl   12(%rbx), %eax
-    movl   %eax, 24(%r12)                        # arg_count
+    movl   %eax, 24(%r12)               # arg_count
     # zero frame/ownership/waiter blocks (40..84, 112..124, 156)
     movq   $0, 40(%r12)
     movq   $0, 48(%r12)
@@ -4043,9 +5165,9 @@ NEXTI
     movl   $0, 76(%r12)
     movl   $0, 80(%r12)
     movb   $0, 84(%r12)
-    movl   $-1, 88(%r12)                        # frame_idx
+    movl   $-1, 88(%r12)                         # frame_idx
     movl   $0, 92(%r12)                          # saved_ip
-    movl   $-1, 96(%r12)                        # saved_dest_reg
+    movl   $-1, 96(%r12)                         # saved_dest_reg
     mov    %r10, 104(%r12)                       # awaiting = NONE
     movq   $0, 112(%r12)                         # waiters
     movl   $0, 120(%r12)                         # waiter_count
@@ -4055,8 +5177,8 @@ NEXTI
     movl   $0, 156(%r12)                         # saved_call_depth
     # capture args: incref tagged, copy to fut->args[i]
     movl   12(%rbx), %r8d                        # argc
-    movl   VM_args_top(%r14), %r9d             # args_top
-    sub    %r8d, %r9d                           # base
+    movl   VM_args_top(%r14), %r9d               # args_top
+    sub    %r8d, %r9d                            # base
     xor    %edx, %edx
 .Lac88_cap:
     cmpl   %r8d, %edx
@@ -4064,7 +5186,7 @@ NEXTI
     mov    %r9, %rcx
     add    %rdx, %rcx
     lea    VM_args_stack(%r14), %r11
-    mov    (%r11,%rcx,8), %rax                  # a
+    mov    (%r11,%rcx,8), %rax                   # a
     mov    %rsi, %r10
     mov    %rax, %rdi
     and    %r10, %rdi
@@ -4093,7 +5215,7 @@ NEXTI
     jne    2f
     call   .Ldec_ref
 2:  # store tagged fut into dest; keep r12 = UNTAGGED fut for future_start
-    movabs $0x7FFF000000000000, %r10            # QNAN | TAG_FUTURE<<48
+    movabs $0x7FFF000000000000, %r10  # QNAN | TAG_FUTURE<<48
     mov    %r12, %rax
     or     %r10, %rax
     mov    %rax, (%r15,%r9,8)
@@ -4101,12 +5223,13 @@ NEXTI
     mov    %r14, %rdi
     mov    %r12, %rsi
     call   future_start@PLT
+    movabs $QNAN_BITS, %rsi           # rsi is clobbered by the c call above
     # restore (r13 = dispatch table back!)
     mov    8(%rsp), %rbx
     mov    16(%rsp), %rsi
     mov    24(%rsp), %r12
     mov    32(%rsp), %r13
-    add    $40, %rsp
+    add    $48, %rsp
     NEXTI
 
 .Lac88_bail:
@@ -4114,84 +5237,68 @@ NEXTI
     mov    16(%rsp), %rsi
     mov    24(%rsp), %r12
     mov    32(%rsp), %r13
-    add    $40, %rsp
+    add    $48, %rsp
     jmp    .Ldone
 
 # OP_LOAD_GLOBAL (89)
+    .p2align 4
 .Lop_load_global:
-    movl   4(%rbx), %ecx                      # dest reg
+    movl   4(%rbx), %r9d                      # dest reg
     movl   8(%rbx), %edx                      # global idx
     mov    VM_globals(%r14), %rdi
-    mov    (%rdi,%rdx,8), %rax                # gv
-    mov    (%r15,%rcx,8), %r8                  # old dest
-    # gv tagged: incref; .Linc_ref clobbers rax: gv must survive on stack
+    mov    (%rdi,%rdx,8), %r12                # gv in a callee-saved register
     mov    %rsi, %r11
-    mov    %rax, %r10
-    and    %r11, %r10
-    cmp    %r11, %r10
-    jne    1f
-    push   %rax                                # [gv]
-    mov    %rax, %rdi
-    call   .Linc_ref
-    pop    %rax                                # gv restored
-    movl   4(%rbx), %ecx                      # dest reg: reload
-    movl   8(%rbx), %edx                      # idx: reload
-    mov    VM_globals(%r14), %rdi
-    mov    (%rdi,%rdx,8), %rax                # gv re-read
-1:  # old dest tagged: decref
+    mov    %r12, %rdi
+    and    %r11, %rdi
+    cmp    %r11, %rdi
+    jne    1f                                 # plain global: no incref
+    call   .Linc_ref                          # r12 survives the helper
+1:  movl   4(%rbx), %r9d                      # dest reg (r9 is volatile)
+    mov    (%r15,%r9,8), %rdi                 # old value in the dest slot
     mov    %rsi, %r11
-    mov    %r8, %r10
-    and    %r11, %r10
-    cmp    %r11, %r10
+    mov    %rdi, %rcx
+    and    %r11, %rcx
+    cmp    %r11, %rcx
     jne    2f
-    mov    %r8, %rdi
-    call   .Ldec_ref
-    movl   4(%rbx), %ecx                      # dest reg (volatile: reload)
-    mov    VM_globals(%r14), %rdi
-    mov    8(%rbx), %edx
-    mov    (%rdi,%rdx,8), %rax                # gv re-read (stable)
-2:  mov    %rax, (%r15,%rcx,8)
+    call   .Ldec_ref                          # tagged old: r12 still safe
+2:  mov    %r12, (%r15,%r9,8)                 # publish the global
     NEXTI
 
+# mirror of load
+    .p2align 4
 .Lop_store_global:
     movl   4(%rbx), %ecx                      # src reg
     movl   8(%rbx), %edx                      # global idx
-    mov    (%r15,%rcx,8), %rax                # sv
-    mov    VM_globals(%r14), %rdi
-    mov    (%rdi,%rdx,8), %r8                  # old global
-    # sv tagged: incref (inc_ref clobbers rax/rcx/rdx/rdi: reload all after)
+    mov    (%r15,%rcx,8), %r12                # sv in a callee-saved register
     mov    %rsi, %r11
-    mov    %rax, %r10
-    and    %r11, %r10
-    cmp    %r11, %r10
+    mov    %r12, %rdi
+    and    %r11, %rdi
+    cmp    %r11, %rdi
     jne    1f
-    mov    %rax, %rdi
-    call   .Linc_ref
-    movl   4(%rbx), %ecx                      # src reg: reload (volatile)
-    movl   8(%rbx), %edx                      # global idx: reload
-    mov    (%r15,%rcx,8), %rax                # sv re-read
-1:  # old global tagged: decref
+    call   .Linc_ref                          # r12 survives the helper
+1:  movl   8(%rbx), %edx                      # idx (volatile: reload)
+    mov    VM_globals(%r14), %rdi
+    mov    (%rdi,%rdx,8), %rdi                # old global
     mov    %rsi, %r11
-    mov    %r8, %r10
-    and    %r11, %r10
-    cmp    %r11, %r10
+    mov    %rdi, %rcx
+    and    %r11, %rcx
+    cmp    %r11, %rcx
     jne    2f
-    mov    %r8, %rdi
-    call   .Ldec_ref
-    movl   4(%rbx), %ecx                      # src reg: reload
-    movl   8(%rbx), %edx                      # global idx: reload
-    mov    (%r15,%rcx,8), %rax                # sv re-read
-2:  mov    VM_globals(%r14), %rdi
-    mov    %rax, (%rdi,%rdx,8)
+    call   .Ldec_ref                          # tagged old: r12 still safe
+2:  movl   8(%rbx), %edx                      # idx: reload after the call
+    mov    VM_globals(%r14), %rdi
+    mov    %r12, (%rdi,%rdx,8)               # store the source value
     NEXTI
 
-# OP_HALT (91): vm:running = false; return ip so C runs its halt path
+# OP_HALT (91)
+    .p2align 4
 .Lop_halt:
     movb   $0, VM_running(%r14)
     jmp    .Ldone
 
 # fallback: any unlisted opcode (table holes) : return ip to C
 
+    .p2align 4
 .Lop_bail:
     jmp    .Ldone
 
@@ -4199,8 +5306,9 @@ NEXTI
     .section .data
     .align 16
 .Lhandles_bitmap:
-    .quad 4951760157141521099596496895
-    .quad 0
+    .quad -1                                # same 0xffff..ffff bytes as the
+    .quad 0                                 # upstream filler, without the
+                                            # assembler's truncation warning
     .align 256
 
 # slot : handler label
@@ -4269,7 +5377,7 @@ NEXTI
     .quad .Lop_table_get_int       # 61
     .quad .Lop_table_get_num       # 62
     .quad .Lop_get_key_str         # 63
-    .quad .Lop_table_set_int       # 64
+    .quad .Lop_table_set           # 64
     .quad .Lop_table_set_const     # 65
     .quad .Lop_table_set_int       # 66
     .quad .Lop_table_set_num       # 67

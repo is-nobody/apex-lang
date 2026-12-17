@@ -133,6 +133,7 @@ VM* vm_create(const char* source) {
     vm->call_depth = 0;                           // no active calls
     vm->iterator_stack = vm->top_level_iter_storage;  // point at top-level numeric loop storage
     vm->iterator_depth = -1;                      // no active iterators
+    VM_SYNC_ITER_TOP(vm);                          // cache the (empty) active frame
     vm->table_iters = vm->top_level_table_iter_storage;  // point at top-level table iterator storage
     vm->table_iter_depth = -1;                    // no active table iterators
     vm->running = false;                          // not running yet
@@ -283,6 +284,18 @@ void vm_destroy(VM* vm) {
     vm->const_ic = NULL;
     vm->const_ic_capacity = 0;
 
+    // release the constant mirrors and the builtin dispatch cache
+    free(vm->const_value_cache);
+    free(vm->const_str_cache);
+    vm->const_value_cache = NULL;
+    vm->const_str_cache = NULL;
+    vm->const_cache_count = 0;
+    vm->const_cache_chunk = NULL;
+    free(vm->builtin_cache);
+    vm->builtin_cache = NULL;
+    vm->builtin_cache_capacity = 0;
+    vm->builtin_cache_chunk = NULL;
+
     cycle_sweep(vm);                              // free tracked tables the decref pass left behind
     APEX_MUTEX_DESTROY(&vm->cycle_lock);          // destroy tracker list lock
     APEX_MUTEX_DESTROY(&vm->completion_mutex);    // destroy lock
@@ -297,6 +310,57 @@ void vm_destroy(VM* vm) {
     free(vm);                                     // free vm struct
 }
 
+// resolves a builtin name to its module handler
+static BuiltinFn resolve_module_handler(VM* vm, const char* name) {
+    if (vm->c_function_dispatch != NULL) {
+        return NULL;                          // the hook owns those names
+    }
+    switch (name[0]) {
+        case 'o': if (strncmp(name, "os.", 3) == 0)     return os_call_builtin;      break;
+        case 's':
+            if (strncmp(name, "sys.", 4) == 0)     return sys_call_builtin;
+            if (strncmp(name, "string.", 7) == 0)  return string_call_builtin;
+            break;
+        case 'm': if (strncmp(name, "math.", 5) == 0)   return math_call_builtin;    break;
+        case 't': if (strncmp(name, "table.", 6) == 0)  return table_call_builtin;   break;
+        case 'r':
+            if (strncmp(name, "random.", 7) == 0) return random_call_builtin;
+            if (strncmp(name, "regex.", 6) == 0)  return regex_call_builtin;
+            break;
+        case 'j': if (strncmp(name, "json.", 5) == 0)   return json_call_builtin;    break;
+        case 'x': if (strncmp(name, "xml.", 4) == 0)    return xml_call_builtin;     break;
+        case 'c':
+            if (strncmp(name, "csv.", 4) == 0)    return csv_call_builtin;
+            if (strncmp(name, "crypto.", 7) == 0) return crypto_call_builtin;
+            break;
+        case 'b': if (strncmp(name, "base.", 5) == 0)   return base_call_builtin;    break;
+        case 'z': if (strncmp(name, "zip.", 4) == 0)    return zip_call_builtin;     break;
+        case 'd': if (strncmp(name, "datetime.", 9) == 0) return datetime_call_builtin; break;
+        case 'n': if (strncmp(name, "network.", 8) == 0) return network_call_builtin;  break;
+        case 'u': if (strncmp(name, "ui.", 3) == 0)     return ui_call_builtin;      break;
+        default: break;
+    }
+    return NULL;
+}
+
+// first call at a builtin call site
+bool vm_asm_builtin_slow(VM* vm, int pc, const char* name, int arg_count, Value* args, Value* result) {
+    bool ok = vm_call_builtin(vm, name, arg_count, args, result);
+    if (pc < 0 || vm->chunk == NULL) return ok;
+    if (vm->builtin_cache_chunk != vm->chunk                // new bytecode stream:
+        || vm->builtin_cache_capacity < vm->code_count) {   // (re)build the cache
+        free(vm->builtin_cache);
+        vm->builtin_cache = (BuiltinFn*)calloc((size_t)vm->code_count, sizeof(BuiltinFn));
+        vm->builtin_cache_capacity = vm->builtin_cache ? vm->code_count : 0;
+        vm->builtin_cache_chunk = vm->chunk;
+    }
+    if (vm->builtin_cache != NULL && pc < vm->builtin_cache_capacity) {
+        BuiltinFn fn = resolve_module_handler(vm, name);
+        vm->builtin_cache[pc] = fn != NULL ? fn : (BuiltinFn)1; // 1 = plain builtin
+    }
+    return ok;
+}
+
 // dispatches built-in function calls to module-specific handlers
 bool vm_call_builtin(VM* vm, const char* name, int arg_count, Value* args, Value* result) {
     if (vm->c_function_dispatch != NULL) {
@@ -304,9 +368,7 @@ bool vm_call_builtin(VM* vm, const char* name, int arg_count, Value* args, Value
             return true;
         }
     }
-    // module names are unique by their first letter (except the s/c/r pairs),
-    // so routing on name[0] skips an average of six strncmp calls per dispatch;
-    // any name that does not match falls through to the plain builtins below
+    // module names are unique by their first letter (except the s/c/r pairs)
     switch (name[0]) {
         case 'o':                                                            // os
             if (strncmp(name, "os.", 3) == 0) return os_call_builtin(vm, name, arg_count, args, result);

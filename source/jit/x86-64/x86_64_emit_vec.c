@@ -2739,7 +2739,6 @@ static bool emit_jam_build_shape(const X86_64Abi* abi, JITContext* ctx,
     }
 
     // completion: publish the counters
-    size_t complete_lbl = cb->len;
     x86_emit_load_r64_rbp(cb, abi->frame_reg, x86_slot_disp(JB_FRAME));
     emit_u8(cb, 0x49); emit_u8(cb, 0x8D); emit_u8(cb, 0x44);
     emit_u8(cb, 0x24); emit_u8(cb, 0x01);                     // lea rax,[r12+1] (SIB)
@@ -3298,7 +3297,6 @@ static bool emit_nest_reduce_shape(const X86_64Abi* abi, JITContext* ctx,
             // scalar k-tail: r13/r14 sit at the leftover window already
             jr_vpxor(cb, NR_TAIL);
             {
-                size_t tail_top = cb->len;
                 emit_u8(cb, 0x45); emit_u8(cb, 0x85); emit_u8(cb, 0xF6); // test r14d
                 size_t tail_done = jr_jcc(cb, 0x84);              // jz -> fold
                 {
@@ -3484,7 +3482,6 @@ static bool emit_nest_reduce_shape(const X86_64Abi* abi, JITContext* ctx,
         {
             // zero every row, before the skip test
             jr_vpxor(cb, NR_TAIL);
-            size_t tail_top = cb->len;
             emit_u8(cb, 0x45); emit_u8(cb, 0x85); emit_u8(cb, 0xF6); // test r14d
             size_t tail_done = jr_jcc(cb, 0x84);                // jz -> fold
             {
@@ -3680,6 +3677,7 @@ static void vec_emit_chain_root(CodeBuf* cb, const X86_64Abi* abi, int slot,
 // row Table*; whole-key, bounds, part and table-tag checks bail to scalar
 static void vec_emit_chain_hop(CodeBuf* cb, const X86_64Abi* abi, int frame_reg,
                                int key_slot, size_t* fails, int* n_fails) {
+    (void)abi;                                        // abi is not consulted here yet
     // whole 1-based key in [1, 2^31-1] -> r11 (index = key-1 via disp8)
     x86_emit_vmovsd_load_base(cb, frame_reg, 0, key_slot * 8);      // xmm0 = key
     x86_emit_cvttsd2si_gpr64(cb, X86_R11, 0);

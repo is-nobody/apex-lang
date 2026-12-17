@@ -70,6 +70,9 @@ extern bool apex_jit_runtime_enabled;
 #define REGISTER_INITIAL_SIZE 16    // starting register count per frame
 #define REGISTER_MAX_SIZE 4096      // safety cap per frame
 
+// a module-level builtin dispatcher: resolves "module.function" names
+typedef bool (*BuiltinFn)(VM* vm, const char* name, int arg_count, Value* args, Value* result);
+
 #if APEX_JIT_ENABLED
 struct JITContext;   // forward declaration, only when JIT is compiled in
 #endif
@@ -157,7 +160,32 @@ struct VM {
     ApexMutex cycle_lock;           // protects cycle_head across the main and worker threads
 
     struct UiContext* ui;           // per-vm ui state, freed on teardown
+
+    // pre-decoded constant mirrors filled once per chunk at entry, indexed by constant id
+    uint64_t* const_value_cache;      // boxed Value bits per constant, 0 = no shortcut
+    StringObject** const_str_cache;   // cached StringObject* per constant
+    int const_cache_count;            // number of valid entries in both caches
+    BytecodeChunk* const_cache_chunk; // chunk the caches were built for
+
+    // per-pc resolved builtin dispatch cache for the asm kernel
+    BuiltinFn* builtin_cache;      // per-pc resolved handler or null
+    int builtin_cache_capacity;    // number of pc slots allocated
+    BytecodeChunk* builtin_cache_chunk; // chunk the cache was filled for
+
+    // mirror of the jit's native-loop bitmap
+    uint64_t* jit_loop_bitmap;
+
+    // always &iterator_stack[iterator_depth]
+    ForIter* iterator_top;
 };
+
+// recompute the cached active-loop pointer after any iterator_depth change
+#if APEX_ASM_MATH_KERNEL
+#define VM_SYNC_ITER_TOP(vm) \
+    ((vm)->iterator_top = &(vm)->iterator_stack[(vm)->iterator_depth])
+#else
+#define VM_SYNC_ITER_TOP(vm) ((void)0)
+#endif
 
 // swaps the thread-local "current VM" pointer used by table cycle tracking
 VM* vm_tls_swap(VM* vm);

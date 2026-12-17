@@ -5,8 +5,8 @@
 
 # .Ldec_ref — inline value_decref
 .Ldec_ref:
-    mov    %rsi, %rax
-    mov    %rdi, %rcx
+    movabs $QNAN_BITS, %rax                 # self-contained: rsi may hold garbage after
+    mov    %rdi, %rcx                       # a c call in the caller (rsi is caller-saved)
     and    %rax, %rcx
     cmp    %rax, %rcx
     jne    .Ldec_ret                        # plain number: no-op
@@ -75,8 +75,10 @@
     push   %r13
     push   %r14
     push   %r15
+    sub    $8, %rsp  # align the c call (ten pushes leave rsp off by eight)
     vzeroupper
     call   value_decref@PLT
+    add    $8, %rsp
     pop    %r15
     pop    %r14
     pop    %r13
@@ -103,8 +105,8 @@
 
 # helper: value_incref(v) fast path — v (rdi) is a tagged heap value
 .Linc_ref:
-    mov    %rsi, %rax
-    mov    %rdi, %rcx
+    movabs $QNAN_BITS, %rax                 # self-contained: rsi may hold garbage after
+    mov    %rdi, %rcx                       # a c call in the caller (rsi is caller-saved)
     and    %rax, %rcx
     cmp    %rax, %rcx
     jne    .Linc_ret  # plain: no-op
@@ -121,8 +123,10 @@
     push   %r13
     push   %r14
     push   %r15
+    sub    $8, %rsp  # align the c call (six pushes leave rsp off by eight)
     vzeroupper
     call   value_incref@PLT
+    add    $8, %rsp
     pop    %r15
     pop    %r14
     pop    %r13
@@ -185,43 +189,85 @@
     test   %eax, %eax                          # zf=1 iff equal
     ret
 
+# string content equality
 .Lstr_eq:
     movabs $PTR_MASK, %rdx
     and    %rdx, %rax                         # a
     and    %rdx, %rcx                         # b
     mov    STR_length(%rax), %edx             # la
     cmp    %edx, STR_length(%rcx)             # lb == la?
-    jne    .Lstr_eq_ret                        # different lengths: ZF=0
-    # memcmp(a->chars, b->chars, la)
-    lea    STR_chars(%rax), %rdi
-    lea    STR_chars(%rcx), %rsi
-    xor    %eax, %eax                          # result storage
-    sub    $8, %rsp                            # align stack for the call
+    jne    .Lstr_eq_false                     # different lengths
+    cmp    $8, %edx
+    jb     .Lstr_eq_bytes                     # 0..7: byte loop
+    cmp    $17, %edx
+    jae    .Lstr_eq_long                      # 17+: memcmp
+    # 8..16: two overlapping qword compares, both reads stay in bounds
+    mov    STR_chars(%rax), %r8
+    mov    STR_chars(%rcx), %r9
+    cmp    %r8, %r9
+    jne    .Lstr_eq_false
+    mov    (STR_CHARS-8)(%rax,%rdx), %r8      # last qword of a
+    mov    (STR_CHARS-8)(%rcx,%rdx), %r9      # last qword of b
+    cmp    %r8, %r9                           # zf=1 iff fully equal
+    ret
+.Lstr_eq_bytes:
+    test   %edx, %edx
+    jz     .Lstr_eq_true                      # both empty: equal
+    xor    %r8d, %r8d                         # i
+1:  movzbl (STR_CHARS)(%rax,%r8,1), %r9d
+    cmpb   (STR_CHARS)(%rcx,%r8,1), %r9b
+    jne    .Lstr_eq_false
+    inc    %r8
+    cmp    %rdx, %r8
+    jb     1b
+.Lstr_eq_true:
+    xor    %r8d, %r8d
+    test   %r8d, %r8d                         # zf=1
+    ret
+.Lstr_eq_false:
+    mov    $1, %r8d
+    test   %r8d, %r8d                         # zf=0
+    ret
+.Lstr_eq_long:
     push   %r8
     push   %r9
-    push   %r10
-    push   %r11
-    call   strcmp@PLT
-    pop    %r11
-    pop    %r10
+    push   %rax                               # alignment pad for the libc call
+    lea    STR_chars(%rax), %rdi
+    lea    STR_chars(%rcx), %rsi
+    mov    %edx, %edx                         # length (already matched)
+    call   memcmp@PLT
+    add    $8, %rsp                           # drop pad
     pop    %r9
     pop    %r8
-    add    $8, %rsp
-    movabs $QNAN_BITS, %rsi                    # restore kernel QNAN (clobbered as arg)
-    test   %eax, %eax                          # zf=1 iff equal
-.Lstr_eq_ret:
+    movabs $QNAN_BITS, %rsi                   # restore kernel QNAN (clobbered)
+    test   %eax, %eax                         # zf=1 iff equal
     ret
 
 # memcpy helper for CONCAT
 .Lcon_memcpy:
-    push   %r8
-    xor    %eax, %eax
-    test   %ecx, %ecx
-    jle    2f
-1:  movzbl (%rdx,%rax), %r8d
-    mov    %r8b, (%rdi,%rax)
-    add    $1, %eax
-    cmp    %ecx, %eax
-    jb     1b
-2:  pop    %r8
+    cmp    $8, %rcx
+    jb     1f
+    cmp    $17, %rcx
+    jae    3f
+    # 8..16 bytes: first and last qword cover the whole payload
+    mov    (%rdx), %rax
+    mov    %rax, (%rdi)
+    mov    -8(%rdx,%rcx), %rax
+    mov    %rax, -8(%rdi,%rcx)
+    ret
+1:  # 0..7 bytes: short byte loop
+    test   %rcx, %rcx
+    jz     2f
+    movzbl (%rdx), %eax
+    mov    %al, (%rdi)
+    inc    %rdx
+    inc    %rdi
+    dec    %rcx
+    jnz    1b
+2:  ret
+3:  # 17+ bytes: rep movsb moves 32-64 bytes per cycle on erms hardware
+    push   %rsi
+    mov    %rdx, %rsi
+    rep    movsb
+    pop    %rsi
     ret

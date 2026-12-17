@@ -304,25 +304,9 @@ void cycle_sweep(VM* vm) {
     }
 }
 
-// ---- growth instrumentation (APEX_GROW_STATS=1) ----
-uint64_t g_grow_calls = 0, g_grow_fresh = 0, g_grow_copy = 0;
-uint64_t g_grow_copy_elems = 0, g_grow_fill_elems = 0, g_grow_setint = 0;
-__attribute__((destructor)) static void grow_stats_dump(void) {
-    if (!getenv("APEX_GROW_STATS")) return;
-    fprintf(stderr, "[grow] array_part_grow calls=%llu fresh=%llu with_copy=%llu"
-            " copy_elems=%llu fill_elems=%llu table_set_int=%llu\n",
-            (unsigned long long)g_grow_calls, (unsigned long long)g_grow_fresh,
-            (unsigned long long)g_grow_copy,
-            (unsigned long long)g_grow_copy_elems,
-            (unsigned long long)g_grow_fill_elems,
-            (unsigned long long)g_grow_setint);
-}
-
 // grows the array part to fit needed_index; doubling until large enough (shared with the c loop fast paths)
 void array_part_grow(Table* table, int needed_index) {
-    g_grow_calls++;
     if (table->array_part == NULL) {                 // array part not yet allocated
-        g_grow_fresh++;
         table->array_capacity = TABLE_ARRAY_INIT;    // start with default size
         while (table->array_capacity <= needed_index) {
             table->array_capacity *= 2;              // double until index fits
@@ -331,23 +315,19 @@ void array_part_grow(Table* table, int needed_index) {
         for (int i = 0; i < table->array_capacity; i++) {
             table->array_part[i] = MAKE_NONE();       // fill with none (empty slot marker)
         }
-        g_grow_fill_elems += table->array_capacity;
         return;                                       // done, array was just created
     }
     int new_capacity = table->array_capacity;         // start from current capacity
     while (new_capacity <= needed_index) {
         new_capacity *= 2;                            // double until index fits
     }
-    g_grow_copy++;
     Value* new_array = apex_array_alloc(new_capacity);  // allocate new larger array
     for (int i = 0; i < table->array_count; i++) {
         new_array[i] = table->array_part[i];          // copy existing elements
     }
-    g_grow_copy_elems += (uint64_t)table->array_count;
     for (int i = table->array_count; i < new_capacity; i++) {
         new_array[i] = MAKE_NONE();                   // fill remaining slots with none
     }
-    g_grow_fill_elems += (uint64_t)(new_capacity - table->array_count);
     apex_array_free(table->array_part, table->array_capacity);  // free old array
     table->array_part = new_array;                    // point to new array
     table->array_capacity = new_capacity;             // update capacity
@@ -357,7 +337,6 @@ void array_part_grow(Table* table, int needed_index) {
 bool table_set_int(Table* table, int index, Value value) {
     if (index < 0) return false;                 // negative indices not allowed
     if (table->array_part == NULL || index >= table->array_capacity) {
-        g_grow_setint++;
         array_part_grow(table, index);           // grow array to fit index
     }
     value_decref(table->array_part[index]);      // release old value at slot
@@ -671,10 +650,13 @@ Value* table_keys(Table* table, int* out_count) {
 }
 
 // recursively compares two tables for deep equality with cycle detection
+static bool table_equal_values(Value va, Value vb, TablePair* stack, int depth);
+
 static bool table_equal_rec(Table* a, Table* b, TablePair* stack, int depth) {
     if (a == b) return true;                           // same pointer, definitely equal
     if (!a || !b) return false;                        // one is null, not equal
-    if (table_size(a) != table_size(b)) return false;  // different sizes, not equal
+    if (a->array_count != b->array_count) return false;  // positional extents differ
+    if (table_size(a) != table_size(b)) return false;  // logical sizes differ
 
     for (int i = 0; i < depth; i++) {                  // if (a, b) is already on the
         if (stack[i].a == a && stack[i].b == b)        // comparison stack, we arrived here
@@ -686,45 +668,52 @@ static bool table_equal_rec(Table* a, Table* b, TablePair* stack, int depth) {
     stack[depth].a = a;                                // push the current pair
     stack[depth].b = b;
 
-    int key_count;
-    Value* keys = table_keys(a, &key_count);           // get all keys from first table
-    if (!keys) return table_size(a) == 0 && table_size(b) == 0;  // both empty
-
-    bool result = true;
-    for (int i = 0; i < key_count; i++) {
-        Value key = keys[i];
-        Value val_a, val_b;
-        if (!table_get(a, key, &val_a) || !table_get(b, key, &val_b)) {
-            result = false;      // key missing in one table
-            value_decref(key);
-            break;
+    // walk a's own storage directly
+    for (int i = 0; i < a->array_count; i++) {         // positional part
+        Value va = a->array_part[i];
+        if (IS_NONE(va)) continue;                     // hole: not an entry
+        Value vb;
+        if (!table_get(b, MAKE_NUMBER((double)(i + 1)), &vb))
+            return false;                              // b misses the key
+        if (!table_equal_values(va, vb, stack, depth)) {
+            value_decref(vb);                          // b-side get increfs: release
+            return false;
         }
-
-        // recursively compare values by type
-        if (IS_NUMBER(val_a) && IS_NUMBER(val_b)) {
-            if (AS_NUMBER(val_a) != AS_NUMBER(val_b)) result = false;  // numbers differ
-        } else if (IS_STRING(val_a) && IS_STRING(val_b)) {
-            if (!string_equal(AS_STRING(val_a), AS_STRING(val_b))) result = false;  // strings differ
-        } else if (IS_BOOL(val_a) && IS_BOOL(val_b)) {
-            if (AS_BOOL(val_a) != AS_BOOL(val_b)) result = false;      // booleans differ
-        } else if (IS_TABLE(val_a) && IS_TABLE(val_b)) {
-            if (!table_equal_rec(AS_TABLE(val_a), AS_TABLE(val_b), stack, depth + 1))
-                result = false;                                        // nested tables differ
-        } else if (IS_NONE(val_a) && IS_NONE(val_b)) {
-            // both none, equal
-        } else {
-            result = false;     // different types, not equal
-        }
-
-        value_decref(val_a);    // release value references from table_get
-        value_decref(val_b);
-        value_decref(key);      // release key reference
-
-        if (!result) break;
+        value_decref(vb);
     }
+    if (a->entries != NULL) {                          // hash part
+        for (uint32_t slot = 0; slot < (uint32_t)a->capacity; slot++) {
+            for (TableEntry* e = a->entries[slot]; e != NULL; e = e->next) {
+                Value vb;
+                if (!table_get(b, e->key, &vb)) return false;   // b misses the key
+                if (!table_equal_values(e->value, vb, stack, depth)) {
+                    value_decref(vb);
+                    return false;
+                }
+                value_decref(vb);
+            }
+        }
+    }
+    return true;                                       // every a entry matched in b
+}
 
-    free(keys);                 // free keys array
-    return result;              // return comparison result
+static bool table_equal_values(Value va, Value vb, TablePair* stack, int depth) {
+    if (IS_NUMBER(va) && IS_NUMBER(vb)) {
+        return AS_NUMBER(va) == AS_NUMBER(vb);         // numbers: numeric equality
+    }
+    if (IS_STRING(va) && IS_STRING(vb)) {
+        return string_equal(AS_STRING(va), AS_STRING(vb));  // strings: content
+    }
+    if (IS_BOOL(va) && IS_BOOL(vb)) {
+        return AS_BOOL(va) == AS_BOOL(vb);             // booleans: bit equality
+    }
+    if (IS_TABLE(va) && IS_TABLE(vb)) {
+        return table_equal_rec(AS_TABLE(va), AS_TABLE(vb), stack, depth + 1);
+    }
+    if (IS_NONE(va) && IS_NONE(vb)) {
+        return true;                                   // both none, equal
+    }
+    return false;                                     // different types, not equal
 }
 
 // public entry: seeds the recursion stack; exposed for the JIT base-path helper

@@ -386,6 +386,19 @@ JITContext* jit_create(BytecodeChunk* chunk) {
                 }
             }
         }
+        // and its bitmap twin
+        ctx->loop_bitmap = (uint64_t*)calloc((size_t)chunk->code_count / 64 + 1,
+                                             sizeof(uint64_t));
+        for (int i = 0; i < ctx->loop_count; i++) {
+            if (!ctx->loops[i].native_fn && !ctx->loops[i].native_fn_neg &&
+                !ctx->loops[i].native_fn_vec) continue;           // skip failed emits
+            ctx->loop_bitmap[ctx->loops[i].entry_pc / 64] |=
+                (uint64_t)1 << (ctx->loops[i].entry_pc % 64);
+            if (ctx->loops[i].kind == JIT_LOOP_COND_ENTER) {
+                ctx->loop_bitmap[ctx->loops[i].back_edge_pc / 64] |=
+                    (uint64_t)1 << (ctx->loops[i].back_edge_pc % 64);
+            }
+        }
     }
 
     // flip rw -> rx through the backend (mprotect on linux, virtualprotect on windows)
@@ -401,6 +414,11 @@ JITContext* jit_create(BytecodeChunk* chunk) {
 // releases all resources held by the JIT context, including the code page
 void jit_destroy(JITContext* ctx) {
     if (!ctx) return;                                            // null guard
+    // drop the bitmap mirror in the vm before the memory goes away
+    if (ctx->vm != NULL) {
+        VM* v = (VM*)ctx->vm;
+        if (v->jit_loop_bitmap == ctx->loop_bitmap) v->jit_loop_bitmap = NULL;
+    }
     // release the executable page through the backend that allocated it
     if (ctx->code && ctx->backend) {
         ctx->backend->free_exec(ctx->code, ctx->code_size);
@@ -414,6 +432,7 @@ void jit_destroy(JITContext* ctx) {
     free(ctx->range_end);                                        // free range ends
     free(ctx->func_table);                                       // free runtime slots
     free(ctx->many_table);                                       // free many-arg entry slots
+    free(ctx->loop_bitmap);                                      // free the entry bitmap
     free(ctx->return_type);                                      // free return-kind table
     free(ctx->loops);                                            // free loop info array
     free(ctx->pc_to_loop);                                       // free pc->loop lookup
@@ -535,7 +554,14 @@ int jit_compiled_count(JITContext* ctx) {
 }
 
 // back-pointer for numeric-for reseed; ctx dies before vm so no dangling risk
-void jit_set_vm(JITContext* ctx, void* vm) { if (ctx) ctx->vm = vm; }
+void jit_set_vm(JITContext* ctx, void* vm) {
+    if (!ctx) return;
+    ctx->vm = vm;
+    // publish the native-loop bitmap where the asm kernel can test it inline
+    if (vm != NULL) {
+        ((VM*)vm)->jit_loop_bitmap = ctx->loop_bitmap;
+    }
+}
 
 // checks a single live-in slot against the loop's expected kind
 static bool live_in_slot_ok(Value v, JitSlotKind kind, JitTableUse* use) {

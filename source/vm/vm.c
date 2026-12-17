@@ -47,6 +47,79 @@ static inline int vm_itoa(char* buf, long long n) {
     return vm_uitoa(buf, (unsigned long long)n);
 }
 
+// builds the per-chunk constant mirrors the asm kernel dispatches against
+void vm_fill_const_caches(VM* vm, BytecodeChunk* chunk) {
+    if (vm->const_cache_chunk == chunk && vm->const_cache_count == chunk->const_count) {
+        return;                                          // same stream: caches stay warm
+    }
+    free(vm->const_value_cache);                         // release the previous stream's mirrors
+    free(vm->const_str_cache);
+    vm->const_value_cache = NULL;                        // publish empty state until the
+    vm->const_str_cache = NULL;                           // refill succeeds completely
+    vm->const_cache_count = 0;
+    vm->const_cache_chunk = NULL;
+    int n = chunk->const_count;
+    if (n <= 0) return;
+    uint64_t* values = (uint64_t*)calloc(n, sizeof(uint64_t));
+    StringObject** strs = (StringObject**)calloc(n, sizeof(StringObject*));
+    if (!values || !strs) {                              // allocation failed: kernel falls
+        free(values);                                    // back to the multi-field decode
+        free(strs);
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        Constant* c = &chunk->constants[i];
+        switch (c->type) {
+            case CONST_NUMBER: {
+                du64 box;                                  // reinterpret, not convert:
+                box.d = c->number_value;                   // keep the raw ieee bits
+                values[i] = box.u;                         // unboxed double bits
+                strs[i] = NULL;
+                break;
+            }
+            case CONST_NONE:
+                values[i] = MAKE_NONE();
+                strs[i] = NULL;
+                break;
+            case CONST_BOOL:
+                values[i] = MAKE_BOOL(c->bool_value != 0);
+                strs[i] = NULL;
+                break;
+            case CONST_FUNCTION:
+                values[i] = MAKE_FUNCTION(c->function_index);
+                strs[i] = NULL;
+                break;
+            case CONST_STRING:
+                // interned strings are immortal, so the boxed value needs no
+                // refcount churn when copied into registers
+                if (c->cached_str != NULL) {
+                    StringObject* s = (StringObject*)c->cached_str;
+                    if (!s->hash_computed) {              // precompute so the asm
+                        uint32_t h = 5381;                // concat-key paths can
+                        for (int k = 0; k < s->length; k++)  // resume from the cached
+                            h = ((h << 5) + h) + (uint8_t)s->chars[k];  // prefix hash
+                        s->hash = h;
+                        s->hash_computed = true;
+                    }
+                    values[i] = MAKE_STRING(s);
+                    strs[i] = s;
+                } else {
+                    values[i] = 0;                       // interning failed: decode on use
+                    strs[i] = NULL;
+                }
+                break;
+            default:
+                values[i] = 0;                           // table/switch kinds: decode on use
+                strs[i] = NULL;
+                break;
+        }
+    }
+    vm->const_value_cache = values;                      // publish only complete fills
+    vm->const_str_cache = strs;
+    vm->const_cache_count = n;
+    vm->const_cache_chunk = chunk;
+}
+
 // main execution loop with direct threaded dispatch for performance
 bool vm_execute(VM* vm, BytecodeChunk* chunk) {
     if (!vm || !chunk) return false;                      // validate arguments
@@ -110,6 +183,8 @@ bool vm_execute(VM* vm, BytecodeChunk* chunk) {
             return false;                                     // bail out
         }
 
+        vm_fill_const_caches(vm, chunk);                    // pre-decode constants for the asm kernel
+
         if (!vm->preserve_globals) {
             for (int i = 0; i < chunk->global_count; i++) {
                 vm->globals[i] = MAKE_NONE();                 // initialise each global slot
@@ -132,11 +207,10 @@ bool vm_execute(VM* vm, BytecodeChunk* chunk) {
         break;                                      // fall to halt tail + drain
     }
     goto vm_halt_tail;
-#else
+    vm_halt_tail: ;                                  // asm-only target; label lives
+#else                                                 // inside the #if so the c-only
     vm_c_loop(vm, chunk, ip);                       // plain C interpreter for the whole run
-#endif
-vm_halt_tail:
-
+#endif                                               // build sees no unused label
         vm->running = false;
 
         // drain scheduler on normal exit, skip on os.exit()
@@ -176,6 +250,7 @@ vm_halt_tail:
 
             vm_context_restore(vm, &saved_ctx);             // restore top-level pool
             vm->iterator_depth = saved_iter_depth;
+            VM_SYNC_ITER_TOP(vm);
             vm->table_iter_depth = saved_titer;
         }
         vm_tls_restore(prev_tls_vm);  // leave the TLS tracker as we found it
@@ -308,6 +383,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
                     if (_r == JIT_LOOP_RAN_FOR_NEXT) { \
                         if (unlikely(!vm->running)) goto OP_HALT_LABEL; \
                         vm->iterator_depth--; \
+                        VM_SYNC_ITER_TOP(vm); \
                         ip = &vm->code[_exit]; \
                         goto *dispatch_table[ip->opcode]; \
                     } \
@@ -1131,6 +1207,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
         int end_reg = ip->operands[1];           // end value register
         int step_reg = ip->operands[2];          // step value register
         vm->iterator_depth++;                    // push new iterator frame
+        VM_SYNC_ITER_TOP(vm);
         if (unlikely(vm->iterator_depth >= VM_MAX_ITER_STACK)) {  // guard against stack overflow
             fprintf(stderr, "\033[31mRuntime Error: Iterator stack overflow - "
                     "maximum nested loop depth (%d) exceeded.\n\033[0m",
@@ -1173,6 +1250,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
                 goto *dispatch_table[ip->opcode];  // dispatch next instruction
             } else {
                 vm->iterator_depth--;              // pop iterator frame
+                VM_SYNC_ITER_TOP(vm);
                 ip = &vm->code[exit_addr];         // jump to exit address
                 goto *dispatch_table[ip->opcode];  // dispatch next instruction
             }
@@ -1192,6 +1270,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
             goto *dispatch_table[ip->opcode];
         }
         vm->iterator_depth--;                   // pop iterator frame
+        VM_SYNC_ITER_TOP(vm);
         ip++;                                    // fall through to exit
         goto *dispatch_table[ip->opcode];
     }
@@ -1250,7 +1329,10 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
                 goto *dispatch_table[ip->opcode];      // dispatch next instruction
             }
         }
-        while (iter->bucket_index < t->capacity) {    // iterate over hash part
+        // hash part: the bucket index only gates advancing to a new bucket.
+        // once a chain is in flight the remaining entries must still be
+        // yielded even when the bucket cursor has reached capacity
+        while (iter->bucket_index < t->capacity || iter->current_entry != NULL) {
             if (t->entries == NULL) {                 // no hash part allocated (lazy init)
                 vm->table_iter_depth--;               // pop iterator frame
                 ip = &vm->code[exit_addr];            // jump to exit
@@ -1274,6 +1356,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
     }
     OP_POP_ITER_LABEL:
         if (vm->iterator_depth >= 0) vm->iterator_depth--;  // pop numeric iterator frame if any exist
+        VM_SYNC_ITER_TOP(vm);
         ip++;                              // advance to next instruction
         goto *dispatch_table[ip->opcode];  // dispatch next instruction
 
@@ -2114,6 +2197,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
             regs = vm->call_stack[vm->call_depth].caller_registers;  // restore cached caller register frame base
             vm->registers = regs;                // update local regs pointer
             vm->iterator_depth = vm->call_stack[vm->call_depth].base_iterator_depth;  // restore iterator depth
+            VM_SYNC_ITER_TOP(vm);
             vm->table_iter_depth = vm->call_stack[vm->call_depth].base_table_iter_depth;  // restore table iterator depth
             int dest_reg = vm->call_stack[vm->call_depth].dest_reg;                   // dest register for return value
             if (unlikely((regs[dest_reg] & QNAN) == QNAN)) {  // old value is heap object (rare)
@@ -2147,6 +2231,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
             regs = vm->call_stack[vm->call_depth].caller_registers;  // restore cached caller register frame base
             vm->registers = regs;                // update local regs pointer
             vm->iterator_depth = vm->call_stack[vm->call_depth].base_iterator_depth;  // restore iterator depth
+            VM_SYNC_ITER_TOP(vm);
             vm->table_iter_depth = vm->call_stack[vm->call_depth].base_table_iter_depth;  // restore table iterator depth
             regs[dest_reg] = ret_val;            // store return value in caller's dest reg (no incref, unboxed number)
             ip = &vm->code[return_addr];         // jump to return address
@@ -2172,6 +2257,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
             regs = vm->call_stack[vm->call_depth].caller_registers;  // restore cached caller register frame base
             vm->registers = regs;                // update local regs pointer
             vm->iterator_depth = vm->call_stack[vm->call_depth].base_iterator_depth;  // restore iterator depth
+            VM_SYNC_ITER_TOP(vm);
             vm->table_iter_depth = vm->call_stack[vm->call_depth].base_table_iter_depth;  // restore table iterator depth
             regs[dest_reg] = ret_val;            // store number in caller's dest reg (unboxed, no incref)
             ip = &vm->code[return_addr];         // jump to return address
@@ -2198,6 +2284,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
             regs = vm->call_stack[vm->call_depth].caller_registers;  // restore cached caller register frame base
             vm->registers = regs;                // update local regs pointer
             vm->iterator_depth = vm->call_stack[vm->call_depth].base_iterator_depth;  // restore iterator depth
+            VM_SYNC_ITER_TOP(vm);
             vm->table_iter_depth = vm->call_stack[vm->call_depth].base_table_iter_depth;  // restore table iterator depth
             regs[dest_reg] = ret_val;            // store return value in caller's dest reg (unboxed bool, no incref)
             ip = &vm->code[return_addr];         // jump to return address
@@ -2222,6 +2309,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
             regs = vm->call_stack[vm->call_depth].caller_registers;  // restore cached caller register frame base
             vm->registers = regs;                   // update local regs pointer
             vm->iterator_depth = vm->call_stack[vm->call_depth].base_iterator_depth;  // restore iterator depth
+            VM_SYNC_ITER_TOP(vm);
             vm->table_iter_depth = vm->call_stack[vm->call_depth].base_table_iter_depth;  // restore table iterator depth
             if (unlikely((regs[dest_reg] & QNAN) == QNAN)) {  // old value is heap object (rare)
                 value_decref(regs[dest_reg]);       // release old value in dest
@@ -2415,4 +2503,87 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
     OP_HALT_LABEL:
         vm->running = false;                          // stop this interpreter pass
         return !vm->had_error;                         // vm_execute tail does the drain
+}
+
+// inline-cache miss for table[const-string-key] reads
+Value vm_asm_ic_get_slow(VM* vm, Table* table, StringObject* key_str, TableConstIC* ic) {
+    (void)vm;                                         // vm is reserved for the asm abi
+    Value val = MAKE_NONE();                          // default result on miss
+    Value key = MAKE_STRING(key_str);                 // box the interned key
+    table_get(table, key, &val);                      // increfs the hit value
+    if (ic != NULL) {                                 // refill mirrors the c handler
+        if (ic->table != table) {                     // switching to a different table
+            if (ic->table != NULL) {
+                value_decref(MAKE_TABLE(ic->table));  // release the pinned one
+            }
+            ic->table = table;                        // pin the new table so the pointer
+            value_incref(MAKE_TABLE(table));          // cannot be freed while cached
+        }
+        ic->key = key_str;                             // per-pc constant, stable
+        ic->generation = table->generation;            // snapshot for staleness checks
+        ic->entry = NULL;                              // reset; refill below only on hit
+        if (table->entries != NULL && key_str->hash_computed) {
+            uint32_t h = key_str->hash;                // same walk as table_get
+            uint32_t slot = h & (uint32_t)(table->capacity - 1);
+            TableEntry* e = table->entries[slot];
+            while (e) {
+                if (e->hash == h && key_equal(e->key, key)) {
+                    ic->entry = e;                     // cache the entry pointer
+                    break;
+                }
+                e = e->next;
+            }
+        }
+    }
+    return val;                                        // caller publishes into the dest reg
+}
+
+// inline-cache miss for table[const-string-key] writes
+void vm_asm_ic_set_slow(VM* vm, Table* table, StringObject* key_str, TableConstIC* ic, Value val) {
+    (void)vm;                                          // vm is reserved for the asm abi
+    Value key = MAKE_STRING(key_str);                  // box the interned key
+    table_set(table, key, val);                        // full refcount handling
+    if (ic != NULL) {                                  // refill mirrors the c handler
+        if (ic->table != table) {
+            if (ic->table != NULL) {
+                value_decref(MAKE_TABLE(ic->table));
+            }
+            ic->table = table;
+            value_incref(MAKE_TABLE(table));
+        }
+        ic->key = key_str;
+        ic->generation = table->generation;
+        ic->entry = NULL;
+        if (table->entries != NULL && key_str->hash_computed) {
+            uint32_t h = key_str->hash;
+            uint32_t slot = h & (uint32_t)(table->capacity - 1);
+            TableEntry* e = table->entries[slot];
+            while (e) {
+                if (e->hash == h && key_equal(e->key, key)) {
+                    ic->entry = e;
+                    break;
+                }
+                e = e->next;
+            }
+        }
+    }
+}
+
+// table growth for positional append
+void vm_asm_table_append(Table* table, Value val) {
+    if (table->array_part == NULL) {                   // lazy init of the array part
+        table->array_capacity = TABLE_ARRAY_INIT;
+        table->array_part = apex_array_alloc(TABLE_ARRAY_INIT);
+        for (int i = 0; i < TABLE_ARRAY_INIT; i++) {
+            table->array_part[i] = MAKE_NONE();        // fill with the empty marker
+        }
+    }
+    int idx = table->array_count;                      // append position
+    if (idx >= table->array_capacity) {
+        array_part_grow(table, idx);                   // resize to fit
+    }
+    value_decref(table->array_part[idx]);              // release old slot value
+    table->array_part[idx] = val;                      // store the new value
+    value_incref(table->array_part[idx]);              // the slot now owns a reference
+    table->array_count++;
 }

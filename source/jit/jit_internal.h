@@ -211,6 +211,7 @@ struct JITContext {
     int          loop_count;          // number of live entries
     int          loop_capacity;       // allocated capacity
     int*         pc_to_loop;          // code_count entries: -1 or index into loops[]
+    uint64_t*    loop_bitmap;         // code_count bits: set where native loops enter
 
     void* vm;                         // opaque VM pointer for numeric-for seeding (set via jit_set_vm)
 

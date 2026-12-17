@@ -344,6 +344,7 @@ void jit_op_for_init(VM* vm, Value start, Value end, Value step) {
         vm->iterator_stack[vm->iterator_depth].end   = 0.0;
         vm->iterator_stack[vm->iterator_depth].step  = 0.0;
     }
+    VM_SYNC_ITER_TOP(vm);                                           // the asm kernel caches this frame
 }
 
 // shared core of the FOR_NEXT variants; writes var and advances the frame
@@ -356,7 +357,10 @@ static bool for_next_advance(VM* vm, Value* var_dst, bool pop_on_exit) {
         vm->iterator_stack[vm->iterator_depth].index = c + s;      // advance by step
         return true;                                               // body should run
     }
-    if (pop_on_exit) vm->iterator_depth--;                         // pop iterator frame
+    if (pop_on_exit) {                                             // pop iterator frame
+        vm->iterator_depth--;
+        VM_SYNC_ITER_TOP(vm);                                       // keep the cached frame in step
+    }
     return false;                                                  // loop is done
 }
 

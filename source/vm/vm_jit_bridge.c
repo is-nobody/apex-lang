@@ -28,7 +28,7 @@ Instruction* vm_asm_jit_loop_bridge(VM* vm, Instruction* ip) {
                                           vm->frame_capacity[vm->current_frame],
                                           &exit_pc);
     if (r == JIT_LOOP_NOT_APPLICABLE) return NULL;         // gate failed: scalar
-    if (r == JIT_LOOP_RAN_FOR_NEXT) vm->iterator_depth--;  // native loop popped it
+    if (r == JIT_LOOP_RAN_FOR_NEXT) { vm->iterator_depth--; VM_SYNC_ITER_TOP(vm); }  // native loop popped it
     if (r == JIT_LOOP_RAN_TABLE_ITER) vm->table_iter_depth--;
     return &vm->code[exit_pc];
 }

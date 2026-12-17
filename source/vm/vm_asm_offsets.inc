@@ -107,6 +107,7 @@
     .equ TE_key,              0
     .equ TE_hash,             8
     .equ TE_next,             24
+    .equ TE_fused,            32
     .equ TBL_entries,         8
     .equ TBL_capacity,        16
     # Constant (48 bytes)
@@ -128,3 +129,13 @@
     .equ TIC_SIZE,            32
 
     .equ VM_builtin_async,   0x8274
+# constant mirror and builtin caches (appended vm fields)
+    .equ VM_const_value_cache,  91064
+    .equ VM_const_str_cache,    91072
+    .equ VM_const_cache_count,  91080
+    .equ VM_const_cache_chunk,  91088
+    .equ VM_builtin_cache,      91096
+    .equ VM_builtin_cache_cap,  91104
+    .equ VM_builtin_cache_chunk, 91112
+    .equ VM_jit_loop_bitmap,    91120
+    .equ VM_iterator_top,       91128    # ForIter* iterator_top

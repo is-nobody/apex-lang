@@ -180,28 +180,13 @@ void vm_print_value(Value value) {
     }
 }
 
-// shared concat for the asm kernel
+// generic concat used by the asm kernel for any non-(string,string) pair
 Value vm_concat_values(Value left, Value right) {
-    char lbuf[64]; char rbuf[64];
-    const char* ls; int ll; const char* rs; int rl;
-    if (IS_STRING(left)) { ls = AS_STRING(left)->chars; ll = AS_STRING(left)->length; }
-    else if (IS_NUMBER(left)) {
-        double n = AS_NUMBER(left);
-        if (fabs(n) >= 1e6 || fabs(n - (long long)n) < 1e-9) ll = snprintf(lbuf, sizeof lbuf, "%.0f", n);
-        else ll = snprintf(lbuf, sizeof lbuf, "%.15g", n);
-        ls = lbuf;
-    } else if (IS_NONE(left)) { ls = "none"; ll = 4; }
-    else if (IS_BOOL(left)) { ls = AS_BOOL(left) ? "true" : "false"; ll = AS_BOOL(left) ? 4 : 5; }
-    else { ls = ""; ll = 0; }
-    if (IS_STRING(right)) { rs = AS_STRING(right)->chars; rl = AS_STRING(right)->length; }
-    else if (IS_NUMBER(right)) {
-        double n = AS_NUMBER(right);
-        if (fabs(n) >= 1e6 || fabs(n - (long long)n) < 1e-9) rl = snprintf(rbuf, sizeof rbuf, "%.0f", n);
-        else rl = snprintf(rbuf, sizeof rbuf, "%.15g", n);
-        rs = rbuf;
-    } else if (IS_NONE(right)) { rs = "none"; rl = 4; }
-    else if (IS_BOOL(right)) { rs = AS_BOOL(right) ? "true" : "false"; rl = AS_BOOL(right) ? 4 : 5; }
-    else { rs = ""; rl = 0; }
+    char lbuf[4096]; char rbuf[4096];              // scratch for non-string conversion
+    const char* ls = value_to_cstr(left, lbuf, sizeof lbuf);
+    const char* rs = value_to_cstr(right, rbuf, sizeof rbuf);
+    int ll = IS_STRING(left)  ? AS_STRING(left)->length  : (int)strlen(ls);
+    int rl = IS_STRING(right) ? AS_STRING(right)->length : (int)strlen(rs);
     int total = ll + rl;                              // combined length
     StringObject* out = (StringObject*)malloc(sizeof(StringObject) + total + 1);
     if (!out) return MAKE_NONE();                     // oom: none

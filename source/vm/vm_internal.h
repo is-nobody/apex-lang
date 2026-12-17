@@ -113,4 +113,17 @@ bool vm_asm_jit_call_2(VM* vm, int func_idx, int dest_reg, Value a1, Value a2);
 bool vm_asm_jit_call_many(VM* vm, int func_idx, int dest_reg, int arg_count);
 #endif
 
+// builds the per-chunk boxed-constant and interned-string mirrors (see vm.h)
+void vm_fill_const_caches(VM* vm, BytecodeChunk* chunk);
+
+// inline-cache miss handling for const-key table reads/writes
+Value vm_asm_ic_get_slow(VM* vm, Table* table, StringObject* key_str, TableConstIC* ic);
+void vm_asm_ic_set_slow(VM* vm, Table* table, StringObject* key_str, TableConstIC* ic, Value val);
+
+// first call at a builtin call site: dispatch and remember the handler
+bool vm_asm_builtin_slow(VM* vm, int pc, const char* name, int arg_count, Value* args, Value* result);
+
+// lazy-init + growth path for positional append
+void vm_asm_table_append(Table* table, Value val);
+
 #endif // VM_INTERNAL_H

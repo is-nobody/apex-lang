@@ -17,6 +17,9 @@
 #define ARENA_MAX_SLOTS   (ARENA_MIN_SLOTS << (ARENA_CLASS_COUNT - 1))
 #define ARENA_CACHE_BYTES ((size_t)1 << 20)   // per-class free-list cap
 
+// per-thread magazine depth
+#define AMAG_CAP 16
+
 // 32-byte header in front of every arena payload
 typedef struct ArenaBlock {
     struct ArenaBlock* next;
@@ -34,6 +37,14 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static ArenaClass g_class[ARENA_CLASS_COUNT];
 static uint8_t*   g_slab;      // current bump slab, 2 MiB aligned
 static size_t     g_slab_off;  // bump offset inside g_slab
+
+// per-thread per-class magazine
+typedef struct {
+    ArenaBlock* heads[ARENA_CLASS_COUNT];
+    int         counts[ARENA_CLASS_COUNT];
+} ArrayMagazine;
+
+static __thread ArrayMagazine t_mag;
 
 // size class of a request: 0 for <=64 slots, +1 per doubling
 static int arena_class_of(int slots) {
@@ -57,37 +68,51 @@ static uint8_t* arena_slab_new(void) {
     return (uint8_t*)start;
 }
 
+// refills the thread magazine for one class under the single arena lock
+static void magazine_refill(int c) {
+    const size_t payload = (size_t)ARENA_MIN_SLOTS << c;     // class size in slots
+    ArenaBlock* head = NULL;
+    int n = 0;
+    pthread_mutex_lock(&g_lock);
+    while (n < AMAG_CAP) {
+        ArenaBlock* b = g_class[c].head;                    // cached block: reuse
+        if (b != NULL) {
+            g_class[c].head = b->next;
+            g_class[c].cached_bytes -= payload * sizeof(Value);
+        } else {                                            // none cached: bump
+            size_t need = ARENA_HDR_SIZE + payload * sizeof(Value);
+            if (g_slab == NULL || g_slab_off + need > ARENA_SLAB_SIZE) {
+                uint8_t* s = arena_slab_new();              // fresh slab
+                if (s == NULL) break;                       // mmap failed: partial
+                g_slab = s;
+                g_slab_off = 0;
+            }
+            b = (ArenaBlock*)(g_slab + g_slab_off);
+            g_slab_off += need;
+            b->klass = c;
+        }
+        b->next = head;
+        head = b;
+        n++;
+    }
+    pthread_mutex_unlock(&g_lock);
+    t_mag.heads[c] = head;
+    t_mag.counts[c] = n;
+}
+
 Value* apex_array_alloc(int slots) {
     if (slots < 1) slots = 1;
     if (slots > ARENA_MAX_SLOTS)                       // huge: keep malloc semantics
         return (Value*)malloc((size_t)slots * sizeof(Value));
     int c = arena_class_of(slots);
-    size_t payload = (size_t)ARENA_MIN_SLOTS << c;     // class size in slots
-
-    pthread_mutex_lock(&g_lock);
-    ArenaBlock* b = g_class[c].head;                   // cached block: reuse
-    if (b) {
-        g_class[c].head = b->next;
-        g_class[c].cached_bytes -= payload * sizeof(Value);
-        pthread_mutex_unlock(&g_lock);
-        return (Value*)(b + 1);
+    if (t_mag.counts[c] == 0) {
+        magazine_refill(c);                            // one locked refill per batch
+        if (t_mag.counts[c] == 0) return NULL;         // full oom
     }
-    size_t need = ARENA_HDR_SIZE + payload * sizeof(Value);
-    if (!g_slab || g_slab_off + need > ARENA_SLAB_SIZE) {
-        uint8_t* s = arena_slab_new();                // fresh slab
-        if (!s) {                                     // mmap failed: callers see OOM,
-            pthread_mutex_unlock(&g_lock);            // same as a failed malloc
-            return NULL;
-        }
-        g_slab = s;
-        g_slab_off = 0;
-    }
-    ArenaBlock* nb = (ArenaBlock*)(g_slab + g_slab_off);
-    g_slab_off += need;
-    pthread_mutex_unlock(&g_lock);
-    nb->next = NULL;
-    nb->klass = c;
-    return (Value*)(nb + 1);
+    ArenaBlock* b = t_mag.heads[c];                    // common path: no lock
+    t_mag.heads[c] = b->next;
+    t_mag.counts[c]--;
+    return (Value*)(b + 1);
 }
 
 void apex_array_free(Value* block, int slots) {
@@ -98,10 +123,17 @@ void apex_array_free(Value* block, int slots) {
         return;
     }
     int c = arena_class_of(slots);
-    size_t payload = (size_t)ARENA_MIN_SLOTS << c;
-    pthread_mutex_lock(&g_lock);
+    ArenaBlock* b = (ArenaBlock*)block - 1;
+    if (t_mag.counts[c] < AMAG_CAP) {                  // common path: no lock
+        b->klass = c;
+        b->next = t_mag.heads[c];
+        t_mag.heads[c] = b;
+        t_mag.counts[c]++;
+        return;
+    }
+    const size_t payload = (size_t)ARENA_MIN_SLOTS << c;
+    pthread_mutex_lock(&g_lock);                       // magazine full: park one
     if (g_class[c].cached_bytes < ARENA_CACHE_BYTES) { // cache under cap: keep
-        ArenaBlock* b = (ArenaBlock*)block - 1;
         b->next = g_class[c].head;
         b->klass = c;
         g_class[c].head = b;
@@ -110,5 +142,5 @@ void apex_array_free(Value* block, int slots) {
         return;
     }
     pthread_mutex_unlock(&g_lock);
-    // cache full: drop the block; its slab stays mapped for future bumps
+    // cache full: drop; its slab stays mapped for future bumps
 }
