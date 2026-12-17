@@ -1,8 +1,12 @@
-// source/jit/x86-64/x86_64_emit_table.c
-// Table opcode emitters for the x86-64 JIT loop body
+// source/jit/x86-64/strict/x86_64_table.c
+// Strict-tier table ops: fast array_part paths and inline walkers
 // https://github.com/is-nobody/apex-lang
 // MIT license
 
+#include "x86_64_emit_internal.h"
+#include "jit_ops.h"
+#include <stddef.h>
+#include "x86_64_emit_base_internal.h"
 #include "x86_64_emit_internal.h"
 #include "jit_ops.h"
 #include <stddef.h>
@@ -18,7 +22,7 @@
 
 #if !defined(_WIN32) && !defined(_WIN64)                            // only sysv call sites use this
 // loads the vm pointer into an argument register (sysv flavour)
-static void emit_load_vm_sysv(CodeBuf* cb, JITContext* ctx) {
+void emit_load_vm_sysv(CodeBuf* cb, JITContext* ctx) {
     x86_emit_movabs_rax(cb, (uint64_t)(uintptr_t)&ctx->vm);         // rax = &ctx->vm
     x86_emit_load_r64_base(cb, X86_RDI, X86_RAX, 0);                // rdi = ctx->vm
 }
@@ -26,14 +30,14 @@ static void emit_load_vm_sysv(CodeBuf* cb, JITContext* ctx) {
 
 #if defined(_WIN32) || defined(_WIN64)                              // only win64 call sites use this
 // loads the vm pointer into an argument register (win64 flavour)
-static void emit_load_vm_win(CodeBuf* cb, JITContext* ctx) {
+void emit_load_vm_win(CodeBuf* cb, JITContext* ctx) {
     x86_emit_movabs_rax(cb, (uint64_t)(uintptr_t)&ctx->vm);         // rax = &ctx->vm
     x86_emit_load_r64_base(cb, X86_RCX, X86_RAX, 0);                // rcx = ctx->vm
 }
 #endif
 
 // emit jcc rel32 with a placeholder; returns the offset of the rel32 field
-static size_t emit_jcc32_placeholder(CodeBuf* cb, uint8_t op2) {
+size_t emit_jcc32_placeholder(CodeBuf* cb, uint8_t op2) {
     emit_u8(cb, 0x0F); emit_u8(cb, op2);                             // jcc rel32 opcode
     size_t at = cb->len;                                             // offset of the rel32 field
     emit_i32(cb, 0);                                                 // placeholder, patched later
@@ -41,7 +45,7 @@ static size_t emit_jcc32_placeholder(CodeBuf* cb, uint8_t op2) {
 }
 
 // emit jmp rel32 with a placeholder; returns the offset of the rel32 field
-static size_t emit_jmp32_placeholder(CodeBuf* cb) {
+size_t emit_jmp32_placeholder(CodeBuf* cb) {
     emit_u8(cb, 0xE9);                                               // jmp rel32 opcode
     size_t at = cb->len;                                             // offset of the rel32 field
     emit_i32(cb, 0);                                                 // placeholder, patched later
@@ -49,7 +53,7 @@ static size_t emit_jmp32_placeholder(CodeBuf* cb) {
 }
 
 // patch a previously emitted rel32 placeholder to point at `target`
-static void patch_rel32(CodeBuf* cb, size_t at, size_t target) {
+void patch_rel32(CodeBuf* cb, size_t at, size_t target) {
     int32_t rel = (int32_t)target - (int32_t)(at + 4);               // rel32 distance
     memcpy(cb->buf + at, &rel, 4);                                   // write rel32
 }

@@ -1,20 +1,21 @@
-// source/jit/x86-64/x86_64_emit_call.c
-// Call and return emitters for the x86-64 JIT backend
+// source/jit/x86-64/strict/x86_64_call.c
+// Strict-tier calls: direct dispatch and plain-double args
 // https://github.com/is-nobody/apex-lang
 // MIT license
 
 #include "x86_64_emit_internal.h"
 #include "jit_ops.h"
+#include "vm.h"
 #include <stddef.h>
+#include "x86_64_emit_base_internal.h"
 
-// shared checked-call bail-out body, defined further below
 static void func_emit_post_call_check_forced(X86FuncEmitState* st);
 
 // original helper-wrapper emission, defined further below
 static void emit_legacy_builtin_helper(X86FuncEmitState* st, bool async);
 
 // emits an incref of the raw value in src when it is heap-tagged
-static void emit_arg_incref(X86FuncEmitState* st, int src) {
+void emit_arg_incref(X86FuncEmitState* st, int src) {
     CodeBuf* cb = st->cb;
 #if defined(_WIN32) || defined(_WIN64)
     int arg0 = X86_RCX;                                             // win64 first integer parameter
@@ -35,7 +36,7 @@ static void emit_arg_incref(X86FuncEmitState* st, int src) {
 }
 
 // loop tier variant: no hoisted registers, mask loads from the pool per site
-static void emit_arg_incref_loop(CodeBuf* cb, JITContext* ctx, int src) {
+void emit_arg_incref_loop(CodeBuf* cb, JITContext* ctx, int src) {
 #if defined(_WIN32) || defined(_WIN64)
     int arg0 = X86_RCX;                                             // win64 first integer parameter
 #else
@@ -55,7 +56,7 @@ static void emit_arg_incref_loop(CodeBuf* cb, JITContext* ctx, int src) {
 }
 
 // spills every dirty slot before an impending call
-static void spill_dirty_for_call(X86FuncEmitState* st) {
+void spill_dirty_for_call(X86FuncEmitState* st) {
     CodeBuf* cb = st->cb;                                            // destination code buffer
     XmmCache* cache = st->cache;                                     // live register cache
     for (int i = 0; i < XMM_CACHE_REGS; i++) {
@@ -74,7 +75,7 @@ static void spill_dirty_for_call(X86FuncEmitState* st) {
 }
 
 // true when this call site must runtime-check its raw args for a strict callee
-static bool call_targets_strict(X86FuncEmitState* st, int callee) {
+bool call_targets_strict(X86FuncEmitState* st, int callee) {
     JITContext* ctx = st->ctx;                                       // jit context with tiers
     if (st->is_pure) return false;                                  // strict caller proves numeric args
     if (callee < 0 || callee >= ctx->func_count) return false;      // unknown callee: raw path handles it
@@ -82,7 +83,7 @@ static bool call_targets_strict(X86FuncEmitState* st, int callee) {
 }
 
 // emits an is_number test on the raw bits in rax
-static size_t emit_plain_number_test(X86FuncEmitState* st) {
+size_t emit_plain_number_test(X86FuncEmitState* st) {
     CodeBuf* cb = st->cb;
     int m = x86_func_mask_reg(st);                                 // mask reg: rbx or r11
     x86_emit_mov_r64_r64(cb, X86_RDX, X86_RAX);                      // rdx = raw bits
@@ -95,7 +96,7 @@ static size_t emit_plain_number_test(X86FuncEmitState* st) {
 }
 
 // loop tier variant: no hoisted registers, mask loads from the pool per site
-static size_t emit_plain_number_test_loop(CodeBuf* cb, JITContext* ctx) {
+size_t emit_plain_number_test_loop(CodeBuf* cb, JITContext* ctx) {
     x86_pool_load_const(cb, ctx, X86_R11, X86_POOL_QNAN_MASK);      // r11 = qnan mask [rip+pool]
     x86_emit_mov_r64_r64(cb, X86_RDX, X86_RAX);                      // rdx = raw bits
     emit_u8(cb, 0x48); emit_u8(cb, 0x21); emit_u8(cb, 0xDA);         // and rdx, r11
@@ -107,13 +108,13 @@ static size_t emit_plain_number_test_loop(CodeBuf* cb, JITContext* ctx) {
 }
 
 // patches a rel32 jump placeholder to the current code position
-static void patch_jump_here(CodeBuf* cb, size_t at) {
+void patch_jump_here(CodeBuf* cb, size_t at) {
     int32_t rel = (int32_t)cb->len - (int32_t)(at + 4);              // distance to here
     memcpy(cb->buf + at, &rel, 4);                                   // write the rel32
 }
 
 // emits a rel32 conditional branch, returning its placeholder offset
-static size_t emit_jcc32(CodeBuf* cb, uint8_t jcc) {
+size_t emit_jcc32(CodeBuf* cb, uint8_t jcc) {
     emit_u8(cb, 0x0F);                                               // two-byte opcode prefix
     emit_u8(cb, jcc);                                                // jcc rel32
     size_t at = cb->len;                                             // placeholder offset
@@ -122,7 +123,7 @@ static size_t emit_jcc32(CodeBuf* cb, uint8_t jcc) {
 }
 
 // emits a rel32 unconditional jump, returning its placeholder offset
-static size_t emit_jmp32(CodeBuf* cb) {
+size_t emit_jmp32(CodeBuf* cb) {
     emit_u8(cb, 0xE9);                                               // jmp rel32
     size_t at = cb->len;                                             // placeholder offset
     emit_i32(cb, 0);
@@ -130,7 +131,7 @@ static size_t emit_jmp32(CodeBuf* cb) {
 }
 
 // mov r64, [base + index*8 + disp32] — SIB scale 8 with displacement
-static void emit_mov_r64_sib_disp(CodeBuf* cb, int dst, int base, int index, int32_t disp) {
+void emit_mov_r64_sib_disp(CodeBuf* cb, int dst, int base, int index, int32_t disp) {
     uint8_t rex = 0x48 | ((dst >= 8) ? 0x04 : 0)                     // rex.w (+r)
                         | ((index >= 8) ? 0x02 : 0)                   // (+x)
                         | ((base >= 8) ? 0x01 : 0);                   // (+b)
@@ -141,7 +142,7 @@ static void emit_mov_r64_sib_disp(CodeBuf* cb, int dst, int base, int index, int
 }
 
 // mov [base + index*8 + disp32], r64 — SIB scale 8 with displacement
-static void emit_mov_sib_disp_r64(CodeBuf* cb, int base, int index, int src, int32_t disp) {
+void emit_mov_sib_disp_r64(CodeBuf* cb, int base, int index, int src, int32_t disp) {
     uint8_t rex = 0x48 | ((src >= 8) ? 0x04 : 0)                     // rex.w (+r)
                         | ((index >= 8) ? 0x02 : 0)                   // (+x)
                         | ((base >= 8) ? 0x01 : 0);                    // (+b)
@@ -153,7 +154,7 @@ static void emit_mov_sib_disp_r64(CodeBuf* cb, int base, int index, int src, int
 
 #if !defined(_WIN32) && !defined(_WIN64)                             // sysv-only call sites
 // lea r64, [base + index*8 + disp32] — SIB scale 8 with displacement
-static void emit_lea_r64_sib_disp(CodeBuf* cb, int dst, int base, int index, int32_t disp) {
+void emit_lea_r64_sib_disp(CodeBuf* cb, int dst, int base, int index, int32_t disp) {
     uint8_t rex = 0x48 | ((dst >= 8) ? 0x04 : 0)                     // rex.w (+r)
                         | ((index >= 8) ? 0x02 : 0)                   // (+x)
                         | ((base >= 8) ? 0x01 : 0);                   // (+b)
@@ -165,7 +166,7 @@ static void emit_lea_r64_sib_disp(CodeBuf* cb, int dst, int base, int index, int
 #endif
 
 // mov r32, [base + disp32] with rex handling for extended registers
-static void emit_load_r32_base(CodeBuf* cb, int dst, int base, int32_t disp) {
+void emit_load_r32_base(CodeBuf* cb, int dst, int base, int32_t disp) {
     uint8_t rex = ((dst >= 8) ? 0x04 : 0) | ((base >= 8) ? 0x01 : 0);
     if (rex) emit_u8(cb, 0x40 | rex);
     emit_u8(cb, 0x8B);                                                // mov r32, m32 (zero extends)
@@ -174,7 +175,7 @@ static void emit_load_r32_base(CodeBuf* cb, int dst, int base, int32_t disp) {
 }
 
 // mov [base + disp32], r32 with rex handling for extended registers
-static void emit_store_r32_base(CodeBuf* cb, int base, int src, int32_t disp) {
+void emit_store_r32_base(CodeBuf* cb, int base, int src, int32_t disp) {
     uint8_t rex = ((src >= 8) ? 0x04 : 0) | ((base >= 8) ? 0x01 : 0);
     if (rex) emit_u8(cb, 0x40 | rex);
     emit_u8(cb, 0x89);                                                // mov m32, r32
@@ -183,7 +184,7 @@ static void emit_store_r32_base(CodeBuf* cb, int base, int src, int32_t disp) {
 }
 
 // mov byte [base + disp32], imm8 — bool flag stores
-static void emit_store_byte_imm(CodeBuf* cb, int base, int32_t disp, uint8_t imm) {
+void emit_store_byte_imm(CodeBuf* cb, int base, int32_t disp, uint8_t imm) {
     emit_u8(cb, 0xC6);                                                // mov m8, imm8
     emit_u8(cb, 0x80 | (base & 7));                                  // modrm: disp32, base
     emit_i32(cb, disp);
@@ -191,21 +192,21 @@ static void emit_store_byte_imm(CodeBuf* cb, int base, int32_t disp, uint8_t imm
 }
 
 // cmp r32, imm8 — sign-extended immediate compare
-static void emit_cmp_r32_imm8(CodeBuf* cb, int reg, uint8_t imm) {
+void emit_cmp_r32_imm8(CodeBuf* cb, int reg, uint8_t imm) {
     emit_u8(cb, 0x83);                                                // cmp r32, imm8 group
     emit_u8(cb, 0xF8 | (reg & 7));                                    // modrm: reg / 7
     emit_u8(cb, imm);
 }
 
 // sub r32, imm8 — sign-extended immediate subtract
-static void emit_sub_r32_imm8(CodeBuf* cb, int reg, uint8_t imm) {
+void emit_sub_r32_imm8(CodeBuf* cb, int reg, uint8_t imm) {
     emit_u8(cb, 0x83);                                                // sub r32, imm8 group
     emit_u8(cb, 0xE8 | (reg & 7));                                    // modrm: reg / 5
     emit_u8(cb, imm);
 }
 
 // loads the vm pointer into dst: hoisted frame slot when present, pooled otherwise
-static void emit_inline_vm_load(CodeBuf* cb, JITContext* ctx, int vm_slot, int dst) {
+void emit_inline_vm_load(CodeBuf* cb, JITContext* ctx, int vm_slot, int dst) {
     if (vm_slot >= 0)                                                 // vm hoisted in the frame?
         x86_emit_load_r64_rbp(cb, dst, x86_slot_disp(vm_slot));       // dst = [rbp+slot]
     else
@@ -213,7 +214,7 @@ static void emit_inline_vm_load(CodeBuf* cb, JITContext* ctx, int vm_slot, int d
 }
 
 // spills every dirty cache slot to its frame home without touching the tracking
-static void emit_spill_dirty_only(CodeBuf* cb, const XmmCache* cache) {
+void emit_spill_dirty_only(CodeBuf* cb, const XmmCache* cache) {
     for (int i = 0; i < XMM_CACHE_REGS; i++) {                        // every cache register
         int s = cache->reg_slot[i];                                  // slot held in xmm<i>
         if (s < 0 || !cache->slot_dirty[s]) continue;                 // empty or clean, skip
@@ -222,7 +223,7 @@ static void emit_spill_dirty_only(CodeBuf* cb, const XmmCache* cache) {
 }
 
 // reloads every mapped cache slot from its frame home
-static void emit_reload_mappings(CodeBuf* cb, const XmmCache* cache) {
+void emit_reload_mappings(CodeBuf* cb, const XmmCache* cache) {
     for (int i = 0; i < XMM_CACHE_REGS; i++) {                        // every cache register
         int s = cache->reg_slot[i];                                  // slot held in xmm<i>
         if (s < 0) continue;                                         // empty, skip
@@ -231,7 +232,7 @@ static void emit_reload_mappings(CodeBuf* cb, const XmmCache* cache) {
 }
 
 // emits the shared inline store of one args_stack push
-static void emit_args_push_store(CodeBuf* cb, int vm_reg, int top_reg, int value_reg) {
+void emit_args_push_store(CodeBuf* cb, int vm_reg, int top_reg, int value_reg) {
     emit_mov_sib_disp_r64(cb, vm_reg, top_reg, value_reg,             // [vm + args_off + top*8] = value
                           (int32_t)offsetof(VM, args_stack));
     emit_u8(cb, 0xFF); emit_u8(cb, 0xC0 | (top_reg & 7));            // inc r32 (args_top++)
@@ -240,7 +241,7 @@ static void emit_args_push_store(CodeBuf* cb, int vm_reg, int top_reg, int value
 }
 
 // pushes one raw value (in a volatile gpr) onto the vm args stack
-static void emit_push_raw_arg(X86FuncEmitState* st, int value_reg) {
+void emit_push_raw_arg(X86FuncEmitState* st, int value_reg) {
     CodeBuf* cb = st->cb;
     JITContext* ctx = st->ctx;
 #if defined(_WIN32) || defined(_WIN64)
@@ -258,7 +259,7 @@ static void emit_push_raw_arg(X86FuncEmitState* st, int value_reg) {
 }
 
 // pushes count contiguous frame slot values onto the vm args stack in one helper call
-static void emit_push_args_from_frame(X86FuncEmitState* st, int first, int count) {
+void emit_push_args_from_frame(X86FuncEmitState* st, int first, int count) {
     CodeBuf* cb = st->cb;
     JITContext* ctx = st->ctx;
 #if defined(_WIN32) || defined(_WIN64)
@@ -281,7 +282,7 @@ static void emit_push_args_from_frame(X86FuncEmitState* st, int first, int count
 
 // drives the checked dispatch: jit_op_call(vm, &frame[d], func_idx, argc)
 // vm_slot >= 0: vm hoisted into that frame slot; -1: pooled double load
-static void emit_checked_dispatch(CodeBuf* cb, JITContext* ctx,
+void emit_checked_dispatch(CodeBuf* cb, JITContext* ctx,
                                   int func_idx, int argc, int dest_slot, int vm_slot) {
 #if defined(_WIN32) || defined(_WIN64)
     int arg0 = X86_RCX;                                              // win64 arg0 = rcx

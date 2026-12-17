@@ -1,10 +1,10 @@
-// source/jit/x86-64/x86_64_emit_match.c
-// Match and switch emitters for the x86-64 JIT backend
+// source/jit/x86-64/pure/x86_64_match.c
+// Pattern-match and switch emitters (basic-tier feature, kept whole)
 // https://github.com/is-nobody/apex-lang
 // MIT license
 
 #include "x86_64_emit_internal.h"
-#include <string.h>
+#include "x86_64_emit_base_internal.h"
 
 // emits a match jump through the given jcc opcode, recording the fixup against st->d
 static void emit_match_jcc(X86FuncEmitState* st, uint8_t jcc) {
