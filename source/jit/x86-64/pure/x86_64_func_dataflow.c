@@ -347,8 +347,8 @@ void x86_func_flush_live(X86FuncEmitState* st) {
         return;
     }
     uint64_t keep = st->live_out_masks[st->pc - st->start];        // live-out at the site
-    if (st->basic_mode)                                            // basic tier: the exit walk may
-        keep |= st->cleanup_keep_mask;                              // still release not-live slots
+    if (st->needs_cleanup)                                         // exit walk may still release
+        keep |= st->cleanup_keep_mask;                             // not-live slots it can read
     x86_cache_flush_keep(st->cache, st->cb, keep);                 // store dirty & kept only
 }
 
@@ -435,6 +435,53 @@ static void pure_use_def_masks(Instruction* inst, uint64_t* use, uint64_t* def) 
             USE_BIT(d);
             break;
         case OP_CALL_BUILTIN: case OP_ASYNC_CALL_BUILTIN:        // writes d, stack args
+            DEF_BIT(d);
+            break;
+        // helper-lowered value ops
+        case OP_CONCAT:                                          // reads both, writes d
+            USE_BIT(a); USE_BIT(b); DEF_BIT(d);
+            break;
+        case OP_TABLE_GET: case OP_TABLE_GET_NUM:                // table + key, writes d
+            USE_BIT(a); USE_BIT(b); DEF_BIT(d);
+            break;
+        case OP_TABLE_SET: case OP_TABLE_SET_NUM:                // table + key + value:
+            USE_BIT(d); USE_BIT(a); USE_BIT(b);                   // d is read, not written
+            break;
+        case OP_TABLE_GET_INT:                                   // table in a, imm index
+            USE_BIT(a); DEF_BIT(d);
+            break;
+        case OP_TABLE_SET_INT: case OP_TABLE_SET_CONST:          // table in d, value in b:
+            USE_BIT(d); USE_BIT(b);                              // d is read, not written
+            break;
+        case OP_TABLE_GET_CONST:                                 // table in a, imm key
+            USE_BIT(a); DEF_BIT(d);
+            break;
+        case OP_TABLE_GET_KEY_STR: {                             // table and packed number
+            int num_reg = b & 0xFFFF;                             // packed number register
+            USE_BIT(a); USE_BIT(num_reg); DEF_BIT(d);
+            break;
+        }
+        case OP_TABLE_SET_KEY_STR: {                             // table, value, packed number
+            int num_reg = b & 0xFFFF;                             // packed number register
+            USE_BIT(d); USE_BIT(a); USE_BIT(num_reg);
+            break;
+        }
+        case OP_TABLE_APPEND:                                    // table + value regs
+            USE_BIT(d); USE_BIT(a);
+            break;
+        case OP_NEW_TABLE: case OP_LOAD_TABLE:                   // producers
+            DEF_BIT(d);
+            break;
+        case OP_LOAD_GLOBAL:                                     // reads none, writes d
+            DEF_BIT(d);
+            break;
+        case OP_STORE_GLOBAL:                                    // reads d (the source slot)
+            USE_BIT(d);
+            break;
+        case OP_TABLE_ITER_NEXT:                                 // var reg rewritten
+            USE_BIT(d); DEF_BIT(d);
+            break;
+        case OP_CALL: case OP_ASYNC_CALL:                        // coroutine calls: args staged
             DEF_BIT(d);
             break;
         case OP_JUMP:                                            // no operands
@@ -598,14 +645,16 @@ static void basic_use_def_masks(Instruction* inst, uint64_t* use, uint64_t* def)
             USE_BIT(a); USE_BIT(b); DEF_BIT(d);
             break;
         case OP_TABLE_GET: case OP_TABLE_GET_NUM:                // table + key, writes d
-        case OP_TABLE_SET: case OP_TABLE_SET_NUM:                 // table + key
             USE_BIT(a); USE_BIT(b); DEF_BIT(d);
+            break;
+        case OP_TABLE_SET: case OP_TABLE_SET_NUM:                 // table + key + value:
+            USE_BIT(d); USE_BIT(a); USE_BIT(b);                   // d is read, not written
             break;
         case OP_TABLE_GET_INT:                                   // table in a, imm index
             USE_BIT(a); DEF_BIT(d);
             break;
-        case OP_TABLE_SET_INT: case OP_TABLE_SET_CONST:          // table + value regs
-            USE_BIT(a); USE_BIT(b);
+        case OP_TABLE_SET_INT: case OP_TABLE_SET_CONST:          // table in d, value in b:
+            USE_BIT(d); USE_BIT(b);                              // d is read, not written
             break;
         case OP_TABLE_GET_CONST:                                 // table in a, imm key
             USE_BIT(a); DEF_BIT(d);

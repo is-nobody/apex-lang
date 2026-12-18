@@ -200,9 +200,10 @@ static bool function_is_initially_pure(JITContext* ctx, int func_idx) {
                 int idx = inst->operands[1];                     // constant pool index
                 if (idx < 0 || idx >= chunk->const_count) return false;        // out of range
                 ConstantType t = chunk->constants[idx].type;     // which kind of scalar?
-                if (t != CONST_NUMBER && t != CONST_BOOL &&      // numeric / bool / none are
-                    t != CONST_NONE   && t != CONST_STRING) {    // fine; anything else (tables,
-                    return false;                                // functions) is rejected
+                if (t != CONST_NUMBER && t != CONST_BOOL &&      // numeric / bool / none / string /
+                    t != CONST_NONE   && t != CONST_STRING &&    // function refs are plain bits;
+                    t != CONST_FUNCTION) {                       // anything else (tables) is
+                    return false;                                // rejected
                 }
                 break;
             }
@@ -278,8 +279,22 @@ static bool function_is_initially_pure(JITContext* ctx, int func_idx) {
             case OP_ASYNC_CALL_BUILTIN:                      // dispatch to async builtin handler
                 break;
 
+            // helper-lowered value ops
+            case OP_CONCAT:                                    // string building
+            case OP_NEW_TABLE: case OP_LOAD_TABLE:             // table construction
+            case OP_TABLE_GET: case OP_TABLE_GET_INT:          // table reads
+            case OP_TABLE_GET_NUM: case OP_TABLE_GET_CONST:
+            case OP_TABLE_GET_KEY_STR:
+            case OP_TABLE_SET: case OP_TABLE_SET_INT:          // table writes
+            case OP_TABLE_SET_NUM: case OP_TABLE_SET_CONST:
+            case OP_TABLE_SET_KEY_STR: case OP_TABLE_APPEND:
+            case OP_LOAD_GLOBAL: case OP_STORE_GLOBAL:        // globals
+            case OP_TABLE_ITER_NEXT:                          // table-iteration entry
+            case OP_CALL: case OP_ASYNC_CALL:                 // coroutine-driven calls
+                break;
+
             default:
-                return false;                                // any other op: reject
+                return false;                                // any other op: reject (await, halt...)
         }
     }
     return true;
@@ -407,6 +422,7 @@ static bool loop_prefix_op_writes_dest(Opcode op) {
         case OP_CALL_BUILTIN: case OP_ASYNC_CALL_BUILTIN:
         case OP_ASYNC_CALL: case OP_AWAIT:
         case OP_FOR_NEXT: case OP_FOR_NEXT_LOOP:
+        case OP_TABLE_ITER_NEXT:                         // loop var holds an element
             return true;                                         // destination is operands[0]
         default:
             return false;                                        // no frame destination
@@ -2049,7 +2065,8 @@ bool jit_analyze(JITContext* ctx) {
     for (int i = 1; i < n; i++) {                                // return-type detection
         if (!ctx->pure[i]) continue;                             // skip non-pure
         if (!infer_return_type(ctx, i, &ctx->return_type[i])) {
-            ctx->pure[i] = false;                                // mixed return -> reject
+            // mixed or unprovable returns are not a purity problem
+            ctx->return_type[i] = JIT_RET_ANY;                   // runtime tag check
         }
     }
 

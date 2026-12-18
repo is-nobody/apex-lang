@@ -206,6 +206,25 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
                     needs_cleanup = true;                            // strict callee: checked slow path bails
             } else if (op == OP_CALL_BUILTIN || op == OP_ASYNC_CALL_BUILTIN) {
                 needs_cleanup = true;                                // builtin results may be mortal
+            } else {
+                // helper-lowered value ops
+                switch (op) {
+                    case OP_CONCAT:                              // fresh string in a slot
+                    case OP_NEW_TABLE: case OP_LOAD_TABLE:       // fresh / materialized tables
+                    case OP_TABLE_GET: case OP_TABLE_GET_INT:    // increfed reads
+                    case OP_TABLE_GET_NUM: case OP_TABLE_GET_CONST:
+                    case OP_TABLE_GET_KEY_STR:
+                    case OP_TABLE_SET: case OP_TABLE_SET_INT:    // error paths stop the vm
+                    case OP_TABLE_SET_NUM: case OP_TABLE_SET_CONST:
+                    case OP_TABLE_SET_KEY_STR: case OP_TABLE_APPEND:
+                    case OP_LOAD_GLOBAL: case OP_STORE_GLOBAL:  // increfed global slots
+                    case OP_TABLE_ITER_NEXT:                     // element may be a mortal ref
+                    case OP_CALL: case OP_ASYNC_CALL:           // coroutine results / futures
+                        needs_cleanup = true;
+                        break;
+                    default:
+                        break;
+                }
             }
         }
         // numeric for / table-iter bookkeeping moves vm depths, and FOR_INIT /
@@ -286,11 +305,12 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
     }
     if (!func_dbl_ok) func_n_dbls = 0;                               // give up on pooling
 
-    // basic tier: distinct raw-bits literals (LOAD_NUM/LOAD_CONST/LOAD_BOOL/LOAD_NONE)
-    // get a pooled rip-relative movsd instead of a movabs rax + movq xmm pair
+    // basic tier + pure tier: distinct raw-bits literals (LOAD_NUM/LOAD_CONST/
+    // LOAD_BOOL/LOAD_NONE) get a pooled rip-relative movsd instead of a
+    // movabs rax + movq xmm pair
     uint64_t func_raws[16];                                          // pooled raw qwords
     int      func_n_raws = 0;                                        // distinct raws so far
-    if (basic_mode) {
+    if (basic_mode || pure_tier_fn) {
         for (int pc = start; pc < end; pc++) {
             Instruction* inst = &chunk->code[pc];                    // current instruction
             uint64_t bits;                                           // literal bit pattern
@@ -410,7 +430,7 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
     size_t mark = cb->len;                                           // rollback point
 
     // basic-tier NONREF + MUSTREF slot dataflows
-    if (basic_mode && nregs <= 64) {
+    if ((basic_mode || needs_cleanup) && nregs <= 64) {
         nonref_masks = compute_nonref_masks(chunk, start, end, arity, nregs,
                                            func_has_backward_jump);
         mustref_masks = compute_mustref_masks(chunk, start, end,
@@ -553,23 +573,29 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
 
     if (needs_init) {                                                // unassigned slots read as none
         // fill the walk-reachable frame slots with NONE
+        uint64_t pure_uninit = 0;                                    // read-before-write bits
+        if (!basic_mode && nregs <= 64)
+            for (int s = arity; s < nregs; s++)
+                if (slot_read_before_write(chunk, start, end, s))
+                    pure_uninit |= 1ULL << s;
         int lo = arity;                                              // first unassigned slot
         int hi = nregs;                                              // one past the last
-        if (basic_mode && nonref_masks) {
+        if (nonref_masks) {
             int wh = walk_ref_mask ? 63 - __builtin_clzll(walk_ref_mask) : -1;
-            if (wh + 1 < hi) hi = wh + 1;                            // above the walk: dead
+            int uh = pure_uninit ? 63 - __builtin_clzll(pure_uninit) : -1;
+            int cap = (wh > uh ? wh : uh) + 1;                       // top of either set
+            if (cap < hi) hi = cap;                                  // above both: dead
         }
         uint64_t sparse_mask = 0;                                    // exact set when sparse
         bool sparse = false;
-        if (basic_mode && nonref_masks) {                            // init exactly the walk bits:
-            sparse_mask = walk_ref_mask & ~((arity >= 64) ? ~0ULL : ((1ULL << arity) - 1ULL));
+        if (nonref_masks) {                                          // init exactly the needed
+            sparse_mask = (walk_ref_mask | pure_uninit)               // bits: walk-reachable slots
+                          & ~((arity >= 64) ? ~0ULL : ((1ULL << arity) - 1ULL));
             sparse = sparse_mask && hi - lo >= 2
                    && (int)__builtin_popcountll(sparse_mask) * 2 < (hi - lo);
         } else if (pure_tier_fn && nregs <= 64 && !needs_cleanup) {
             // pure tier without any cleanup-relevant body
-            for (int s = arity; s < nregs; s++)
-                if (slot_read_before_write(chunk, start, end, s))
-                    sparse_mask |= 1ULL << s;
+            sparse_mask = pure_uninit;
             sparse = true;                                          // exact set (may be empty)
         }
         if (sparse) {
@@ -665,10 +691,10 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
     st.mustref_masks = mustref_masks;                                // per-pc MUSTREF proofs
     st.live_out_masks = live_masks;                                  // per-pc LIVE-OUT (pure tier)
     st.cleanup_keep_mask = walk_ref_mask | exit_ref_mask;            // slots the exit walk reads
-    if (needs_cleanup && !basic_mode) {                              // pure tier: no dataflow masks,
+    if (needs_cleanup && !nonref_masks) {                            // no dataflow masks: the walk
         uint64_t slot_mask = (nregs >= 64) ? ~0ULL : ((1ULL << nregs) - 1ULL);
-        st.cleanup_keep_mask |= slot_mask;                           // so the walk may read ANY dirty
-    }                                                                // slot: publish them all
+        st.cleanup_keep_mask |= slot_mask;                           // may read ANY dirty slot:
+    }                                                                // publish them all
     st.ret_transfer_mask = ret_transfer_mask;                         // returned refs transferring to caller
     st.mask_reg = rbx_hoisted ? X86_RBX : -1;                       // qnan mask home
     st.tagmask_reg = (has_concat && needs_cleanup) ? X86_R12 : -1;  // concat tag mask

@@ -7,7 +7,7 @@
 #include "x86_64_emit_base_internal.h"
 
 bool func_emit_raw_pool_load(X86FuncEmitState* st, CodeBuf* cb, int x, uint64_t bits) {
-    if (!st->basic_mode) return false;                              // basic tier only
+    if (!st->basic_mode && st->is_pure) return false;                // strict tier keeps its shape
     for (int i = 0; i < st->func_n_raws; i++)                        // already pooled?
         if (st->func_raws[i] == bits) {
             size_t at = x86_emit_movsd_load_rip(cb, x);              // movsd x, [rip+pool]

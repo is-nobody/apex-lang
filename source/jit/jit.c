@@ -108,6 +108,60 @@ static JITContext* jit_fail(JITContext* ctx, jmp_buf* prev_bail) {
     return NULL;
 }
 
+// tears down one function's native entries after its own emit failed
+static void jit_drop_native_fn(JITContext* ctx, int func_idx) {
+    ctx->func_table[func_idx] = NULL;                             // general entry gone
+    ctx->many_table[func_idx] = NULL;                              // many-arg stub gone
+    ctx->has_native[func_idx] = false;                             // callers must re-check
+    ctx->compiled_count--;                                        // one fewer native fn
+}
+
+// post-emit safety: raw-path call sites assumed their callee would be emitted
+static void jit_drop_raw_callers(JITContext* ctx) {
+    BytecodeChunk* chunk = ctx->chunk;
+    int n = ctx->func_count;
+    bool dropped = true;                                           // fixpoint driver
+    while (dropped) {
+        dropped = false;
+        for (int i = 0; i < n; i++) {
+            if (!ctx->has_native[i]) continue;                     // already gone
+            bool basic_caller = !ctx->pure[i] && ctx->basic[i];    // checked-dispatch tier
+            for (int pc = ctx->range_start[i]; pc < ctx->range_end[i]; pc++) {
+                Instruction* inst = &chunk->code[pc];
+                if (inst->opcode != OP_CALL_0 &&                   // direct call sites
+                    inst->opcode != OP_CALL_1 &&
+                    inst->opcode != OP_CALL_2) continue;
+                int target = inst->operands[1];                    // callee function index
+                if (target < 0 || target >= n || ctx->has_native[target])
+                    continue;                                      // entry exists: fine
+                if (basic_caller &&                                 // basic tier checked its
+                    (ctx->strict_pure[target] ||                    // callees at emit time:
+                     (!ctx->pure[target] && !ctx->basic[target])))  // strict or interpreted
+                    continue;                                      // callees use the runtime path
+                jit_drop_native_fn(ctx, i);                        // raw path is broken: drop
+                dropped = true;
+                break;
+            }
+        }
+    }
+}
+
+// true when every direct call target inside the loop body kept its native entry
+static bool jit_loop_callees_native(JITContext* ctx, JitLoopInfo* info) {
+    BytecodeChunk* chunk = ctx->chunk;
+    int n = ctx->func_count;
+    for (int pc = info->entry_pc; pc <= info->back_edge_pc; pc++) {
+        Instruction* inst = &chunk->code[pc];
+        if (inst->opcode != OP_CALL_0 &&                           // loop bodies call raw
+            inst->opcode != OP_CALL_1 &&
+            inst->opcode != OP_CALL_2) continue;
+        int target = inst->operands[1];                            // callee function index
+        if (target < 0 || target >= n || !ctx->has_native[target])
+            return false;                                          // entry vanished post-analysis
+    }
+    return true;                                                   // every callee is in place
+}
+
 // compiles all numeric-pure functions and returns a jit context (or null)
 JITContext* jit_create(BytecodeChunk* chunk) {
     if (!chunk || chunk->func_count < 1) {
@@ -218,8 +272,19 @@ JITContext* jit_create(BytecodeChunk* chunk) {
         ctx->compiled_count++;                                   // count successful
     }
 
+    // a raw-path caller whose callee lost its emit would jump through a NULL
+    // entry: settle that now, before loops ask for the same callees
+    jit_drop_raw_callers(ctx);
+
     for (int i = 0; i < ctx->loop_count; i++) {                  // emit each loop body
         JitLoopInfo* info = &ctx->loops[i];
+        if (!jit_loop_callees_native(ctx, info)) {              // a body callee lost its
+            if (jit_trace_enabled())                              // native entry post-analysis
+                fprintf(stderr, "[jit] loop #%d pc=%d kind=%s not compiled: "
+                                "callee lost its native entry; using interpreter\n",
+                        i, info->entry_pc, jit_trace_loop_kind(info->kind));
+            continue;                                            // raw calls cannot run
+        }
         info->native_fn          = NULL;                         // clear before attempting
         info->native_fn_neg      = NULL;                         // clear before attempting
         info->native_fn_slow     = NULL;                         // clear slow-path entries too
