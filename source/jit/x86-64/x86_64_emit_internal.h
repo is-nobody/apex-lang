@@ -478,6 +478,7 @@ void x86_func_flush_live(X86FuncEmitState* st);
 void x86_loop_emit_move (X86LoopBodyState* st);                      // OP_MOVE, OP_LOAD_*, OP_LOAD/STORE_GLOBAL
 void x86_loop_emit_arith(X86LoopBodyState* st);                      // OP_ADD..OP_DEC
 void x86_loop_emit_cmp  (X86LoopBodyState* st);                      // OP_CMP_*
+void x86_loop_release_dst(X86LoopBodyState* st);                     // decref a maybe-ref slot before overwrite
 void x86_loop_emit_call (X86LoopBodyState* st);                      // OP_CALL_*
 void x86_loop_emit_table(X86LoopBodyState* st);                      // OP_TABLE_*
 void x86_loop_emit_basic(X86LoopBodyState* st);                      // standard-opcode tier helpers

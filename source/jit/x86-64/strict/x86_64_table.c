@@ -459,9 +459,11 @@ static void loop_table_set(X86LoopBodyState* st) {
     int key_reg   = st->a;                                           // key register slot
     int val_reg   = st->b;                                           // value register slot
 
-    // same soundness rule as TABLE_GET
+    // same soundness rule as TABLE_GET, plus the value must be provably plain
     if (key_reg == info->for_var_reg && table_reg == info->table.slot &&
-        !info->table.volatile_slot && !info->for_var_body_written) {  // counter-key + primary table
+        !info->table.volatile_slot && !info->for_var_body_written &&
+        val_reg >= 0 && val_reg < 64 &&
+        !((info->tagged_slots >> val_reg) & 1ULL)) {  // counter-key + primary table
         if (info->for_var_gpr >= 0) {                                // counter lives in gpr, already 0-based
             int xv = x86_cache_load_excl(cache, cb, val_reg, -1, -1);
             if (xv < 0) JIT_FATAL("cache full: TABLE_SET(gpr) val=%d (pc=%d)", val_reg, st->pc);
@@ -1017,6 +1019,34 @@ bool x86_func_emit_table_set_const_inline(X86FuncEmitState* st) {
 
 // loop body dispatch for the table category
 void x86_loop_emit_table(X86LoopBodyState* st) {
+    // literal-index stores share the raw-store hazard
+    if (st->op == OP_TABLE_SET_INT &&
+        (st->b < 0 || st->b >= 64 ||
+         ((st->info->tagged_slots >> st->b) & 1ULL))) {
+        CodeBuf* cb = st->cb;                                        // destination code buffer
+        if (st->save_slot < 0)
+            JIT_FATAL("no save slot for TABLE_SET_INT (pc=%d)", st->pc);
+        x86_cache_flush(st->cache, cb);                              // helper reads memory
+        x86_emit_store_r64_rbp(cb, st->abi->frame_reg,
+                              x86_slot_disp(st->save_slot));         // save frame_reg (arg reg)
+#if defined(_WIN32) || defined(_WIN64)
+        emit_load_vm_win(cb, st->ctx);                               // rcx = vm
+        x86_emit_load_r64_rbp(cb, X86_RDX, x86_slot_disp(st->d));   // rdx = table value
+        emit_u8(cb, 0x41); emit_u8(cb, 0xB8); emit_u32(cb, (uint32_t)st->a);  // r8d = 1-based idx
+        x86_emit_load_r64_rbp(cb, X86_R9, x86_slot_disp(st->b));    // r9 = value
+#else
+        emit_load_vm_sysv(cb, st->ctx);                              // rdi = vm
+        x86_emit_load_r64_rbp(cb, X86_RSI, x86_slot_disp(st->d));   // rsi = table value
+        emit_u8(cb, 0xBA); emit_u32(cb, (uint32_t)st->a);           // edx = 1-based idx
+        x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(st->b));   // rcx = value
+#endif
+        x86_pool_call_fn(cb, st->ctx,
+                         (uint64_t)(uintptr_t)&jit_op_table_set_int);
+        x86_emit_load_r64_rbp(cb, st->abi->frame_reg,
+                              x86_slot_disp(st->save_slot));         // restore frame_reg
+        x86_cache_clear(st->cache);                                  // call clobbered all xmm
+        return;
+    }
     switch (st->op) {
         case OP_TABLE_GET: case OP_TABLE_GET_NUM: loop_table_get(st);       break;
         case OP_TABLE_GET_INT:                    loop_table_get_int(st);   break;

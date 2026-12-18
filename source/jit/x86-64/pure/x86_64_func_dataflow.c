@@ -420,6 +420,17 @@ static void pure_use_def_masks(Instruction* inst, uint64_t* use, uint64_t* def) 
         case OP_CALL_2:                                          // args in b, b+1
             USE_BIT(b); USE_BIT(b + 1); DEF_BIT(d);
             break;
+        case OP_FOR_INIT:                                        // reads start/end/step slots
+            USE_BIT(d); USE_BIT(a); USE_BIT(b);
+            break;
+        case OP_FOR_NEXT: case OP_FOR_NEXT_LOOP:                 // counter slot rewritten
+            USE_BIT(d); DEF_BIT(d);
+            break;
+        case OP_TABLE_ITER_INIT:                                 // table reg read, no write
+            USE_BIT(d);
+            break;
+        case OP_POP_ITER: case OP_POP_TABLE_ITER:                // depth bookkeeping only
+            break;
         case OP_PUSH_ARG:                                        // pushes d
             USE_BIT(d);
             break;

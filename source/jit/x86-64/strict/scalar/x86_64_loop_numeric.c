@@ -401,10 +401,14 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
                     else if (a == info->for_var_reg) {
                         // counter-keyed store on the primary table indexes with
                         // for_var_gpr directly (movsd [rbx+gpr*8]): no frame read;
-                        // other tables take the guarded path, which loads frame[key]
+                        // other tables — or ref-valued stores, which route through
+                        // the refcount-aware helper paths reading frame[key] — take
+                        // the guarded path instead
                         bool raw = info->for_var_gpr >= 0 &&
                                    d == info->table.slot &&
-                                   !info->table.volatile_slot;
+                                   !info->table.volatile_slot &&
+                                   b >= 0 && b < 64 &&
+                                   !((info->tagged_slots >> b) & 1ULL);
                         if (!raw) safe = false;
                     }
                     break;
@@ -456,7 +460,10 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
                                      !info->table.volatile_slot);
                     for (int ci = 0; ci < info->n_cached_tables && !raw_path; ci++)
                         if (info->cached_table_slot[ci] == d) raw_path = true;
-                    if (!raw_path) unused = false;                  // guarded store reads frame[key]
+                    if (raw_path && (b < 0 || b >= 64 ||              // ref-valued stores route
+                                     ((info->tagged_slots >> b) & 1ULL)))
+                        raw_path = false;                             // through helper paths that
+                    if (!raw_path) unused = false;                  // read frame[key]: value use
                     break;
                 }
                 default:
@@ -797,10 +804,6 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
         }
     }
 
-    int loop_top = (int)cb->len;                                     // loop start address
-    XmmCache cache = cache_start;                                    // live cache state
-    XmmCache exit_cache;                                              // cache state after the loop guard, before the body
-
     // slow path: control slots (var, end, step) may be non-numeric in the failure case
     size_t slow_exit_patches[3];                                     // placeholder offsets, patched below
     int    n_slow_exit_patches = 0;
@@ -820,6 +823,10 @@ bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb
             emit_i32(cb, 0);
         }
     }
+
+    int loop_top = (int)cb->len;                                     // loop start address
+    XmmCache cache = cache_start;                                    // live cache state
+    XmmCache exit_cache;                                              // cache state after the loop guard, before the body
 
     info->n_bail_patches = 0;                                        // only the real pass records bail-outs
     size_t entry_patch = emit_loop_iteration(abi, ctx, cb, &cache, info, const_slot, save_slot, iter_in_xmm, step_sign, needs_helper, is_pure, &exit_cache);

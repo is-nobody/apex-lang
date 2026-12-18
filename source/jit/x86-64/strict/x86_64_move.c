@@ -15,6 +15,12 @@ void x86_func_emit_move(X86FuncEmitState* st) {
             int xa = x86_cache_load(cache, cb, st->a);               // find xmm for source
             if (xa < 0) JIT_FATAL("cache full: MOVE src=%d (func=%d pc=%d)",
                                   st->a, st->func_idx, st->pc);
+            // the relabel below unmaps the source slot
+            if (st->a != st->d && cache->slot_dirty[st->a] &&
+                x86_slot_live_after(st, st->pc, st->a)) {
+                x86_emit_movsd_store(cb, xa, x86_slot_disp(st->a));  // frame[a] = current value
+                cache->slot_dirty[st->a] = false;                    // memory copy is current
+            }
             x86_cache_put(cache, xa, st->d);                         // relabel xmm as dest
             break;
         }
@@ -129,6 +135,25 @@ void x86_func_emit_move(X86FuncEmitState* st) {
     }
 }
 
+// loop-tier pre-decref
+void x86_loop_release_dst(X86LoopBodyState* st) {
+    if (st->d < 0 || st->d >= 64 || !st->info) return;               // no tracked dest
+    if (!((st->info->tagged_slots >> st->d) & 1ULL)) return;         // never tagged: skip
+    CodeBuf* cb = st->cb;                                            // destination code buffer
+    x86_cache_flush(st->cache, cb);                                  // publish, clear mappings:
+    x86_emit_store_r64_rbp(cb, st->abi->frame_reg,                   // the decref call below
+                          x86_slot_disp(st->save_slot));             // clobbers both the cache
+    x86_pool_load_const(cb, st->ctx, X86_R11, X86_POOL_QNAN_MASK);  // and frame_reg (rdi)
+    x86_emit_load_r64_rbp(cb, X86_RDX, x86_slot_disp(st->d));        // rdx = old dst
+    x86_emit_and_r64(cb, X86_RDX, X86_R11);                          // destructive tagged test
+    x86_emit_cmp_r64(cb, X86_RDX, X86_R11);
+    size_t keep_at = emit_jcc32(cb, 0x85);                            // jne .keep (plain old)
+    x86_emit_load_r64_rbp(cb, X86_RDI, x86_slot_disp(st->d));        // arg0 = old dst (the test
+    x86_pool_call_fn(cb, st->ctx, (uint64_t)(uintptr_t)&value_decref);  // masked rdx, not rdi)
+    patch_jump_here(cb, keep_at);                                    // .keep: store follows
+    x86_emit_load_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));
+}
+
 // emits OP_MOVE / OP_LOAD_* / OP_LOAD_GLOBAL / OP_STORE_GLOBAL inside a loop body
 void x86_loop_emit_move(X86LoopBodyState* st) {
     CodeBuf* cb = st->cb;                                            // destination code buffer
@@ -144,6 +169,9 @@ void x86_loop_emit_move(X86LoopBodyState* st) {
         x86_loop_emit_basic(st);                                     // helper-based global access
         return;
     }
+
+    // the raw producers below store plain bits over the old slot content
+    if (st->op != OP_STORE_GLOBAL) x86_loop_release_dst(st);
 
     switch (st->op) {
         case OP_MOVE: {                                              // reg-to-reg copy

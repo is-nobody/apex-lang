@@ -1890,27 +1890,28 @@ vm_asm_x86_64_run:
     movabs $TAG_NONE_ENC, %r11
     cmp    %r11, %r12
     je     .Ltin_next_slot                     # skip hole
-    # publish into regs[op0]
+    # publish into regs[op0]: release the old value BEFORE the store — r8 is
+    # volatile across .Linc_ref, and a post-store re-read would decref the
+    # freshly published candidate instead of the value it replaced
     movl   4(%rbx), %ecx                       # var reg
     mov    (%r15,%rcx,8), %r8                  # old
-    mov    %r12, (%r15,%rcx,8)
+    mov    %rsi, %r11
+    mov    %r8, %r10
+    and    %r11, %r10
+    cmp    %r11, %r10
+    jne    1f
+    mov    %r8, %rdi
+    call   .Ldec_ref
+1:  movl   4(%rbx), %ecx                       # var reg reload after the call
+    mov    %r12, (%r15,%rcx,8)                 # slot = candidate value
     # val tagged? incref
     mov    %rsi, %r11
     mov    %r12, %r10
     and    %r11, %r10
     cmp    %r11, %r10
-    jne    1f
+    jne    2f
     mov    %r12, %rdi
     call   .Linc_ref
-1:  movl   4(%rbx), %ecx                      # var reg reload
-    mov    (%r15,%rcx,8), %r8                 # old (re-read)
-    mov    %rsi, %r11
-    mov    %r8, %r10
-    and    %r11, %r10
-    cmp    %r11, %r10
-    jne    2f
-    mov    %r8, %rdi
-    call   .Ldec_ref
 2:  NEXTI
 .Ltin_next_slot:
     # advance array_index past a hole: loop back to the array-part check
@@ -1933,24 +1934,23 @@ vm_asm_x86_64_run:
     cmp    %r11, %r12
     je     .Ltin_next_slot
     movl   4(%rbx), %ecx
-    mov    (%r15,%rcx,8), %r8
-    mov    %r12, (%r15,%rcx,8)
+    mov    (%r15,%rcx,8), %r8                  # old: release BEFORE the store
+    mov    %rsi, %r11                          # (a re-read after it would see
+    mov    %r8, %r10                           #  the new candidate instead)
+    and    %r11, %r10
+    cmp    %r11, %r10
+    jne    1f
+    mov    %r8, %rdi
+    call   .Ldec_ref
+1:  movl   4(%rbx), %ecx                       # var reg reload after the call
+    mov    %r12, (%r15,%rcx,8)                 # slot = candidate value
     mov    %rsi, %r11
     mov    %r12, %r10
     and    %r11, %r10
     cmp    %r11, %r10
-    jne    1f
+    jne    2f
     mov    %r12, %rdi
     call   .Linc_ref
-1:  movl   4(%rbx), %ecx
-    mov    (%r15,%rcx,8), %r8
-    mov    %rsi, %r11
-    mov    %r8, %r10
-    and    %r11, %r10
-    cmp    %r11, %r10
-    jne    2f
-    mov    %r8, %rdi
-    call   .Ldec_ref
 2:  NEXTI
 .Ltin_exit:
     # pop iterator frame and jump to exit_addr (op2)
@@ -1989,6 +1989,7 @@ vm_asm_x86_64_run:
     and    %r10, %rdi
     cmp    %r10, %rdi
     jne    1f                                  # plain value: no incref
+    mov    %r12, %rdi                          # the test clobbered rdi: reload
     call   .Linc_ref
 1:  movl   4(%rbx), %ecx                       # var reg
     mov    (%r15,%rcx,8), %r8                  # old
@@ -1997,6 +1998,7 @@ vm_asm_x86_64_run:
     and    %r10, %rdi
     cmp    %r10, %rdi
     jne    2f                                  # old plain: no decref
+    mov    %r8, %rdi                           # the test clobbered rdi: reload
     call   .Ldec_ref
     movl   4(%rbx), %ecx                       # var reg reload
 2:  mov    %r12, (%r15,%rcx,8)
@@ -2309,6 +2311,7 @@ vm_asm_x86_64_run:
     and    %r10, %rdi
     cmp    %r10, %rdi
     jne    1f
+    mov    %r11, %rdi                          # the test clobbered rdi: reload
     call   .Ldec_ref
     movl   4(%rbx), %r9d
 1:  mov    %r12, (%r15,%r9,8)
@@ -2414,6 +2417,7 @@ vm_asm_x86_64_run:
     cmp    %r10, %rdi
     jne    2f
     mov    %rax, %r12                          # the table pointer is dead here: use r12
+    mov    %rdx, %rdi                          # the test clobbered rdi: reload
     call   .Ldec_ref                           # to carry the value across the decref
     mov    %r12, %rax
 2:  mov    %rax, (%r15,%r9,8)
@@ -2427,6 +2431,7 @@ vm_asm_x86_64_run:
     and    %r10, %rdi
     cmp    %r10, %rdi
     jne    1f
+    mov    %rdx, %rdi                          # the test clobbered rdi: reload
     call   .Ldec_ref
     movl   4(%rbx), %r9d                       # dest reload after the call
 1:  movabs $TAG_NONE_ENC, %rax
@@ -2721,6 +2726,7 @@ vm_asm_x86_64_run:
     and    %rcx, %rdi
     cmp    %rcx, %rdi
     jne    1f
+    mov    %r12, %rdi                       # the test clobbered rdi: reload
     call   .Linc_ref                        # the caller owns a new reference
 1:  jmp    .Lgks_store
 .Lgks_store_none:
@@ -2977,6 +2983,7 @@ vm_asm_x86_64_run:
     jne    1f
     push   %rax
     push   %rcx
+    mov    %rax, %rdi                       # the test clobbered rdi: reload
     call   .Linc_ref
     pop    %rcx
     pop    %rax
@@ -2986,6 +2993,7 @@ vm_asm_x86_64_run:
     and    %r10, %rdi
     cmp    %r10, %rdi
     jne    2f
+    mov    %r9, %rdi                        # the test clobbered rdi: reload
     call   .Ldec_ref
 2:  NEXTI
 .Ltsc_miss:
@@ -4040,6 +4048,7 @@ vm_asm_x86_64_run:
     and    %rax, %rdi
     cmp    %rax, %rdi
     jne    .Lc76_next
+    mov    %r11, %rdi                          # the test clobbered rdi: reload
     call   .Ldec_ref                           # r9/r10/r12 all preserved
 .Lc76_next:
     inc    %r10
@@ -4219,8 +4228,19 @@ vm_asm_x86_64_run:
     movabs $TAG_NONE_ENC, %rax
     mov    %rax, (%r10)                         # !ok -> result = NONE
 .Lcb_ok:
-    mov    (%r10), %rax
+    # release the old dest value before the overwrite, mirroring the c vm
+    # and .Ltg_store: a builtin result landing in a slot that already owns
+    # a mortal ref (e.g. `t = string.split(...)` each loop round) must
+    # decref the previous value or it leaks with the slot's next reuse
     movl   4(%rbx), %r9d
+    mov    (%r15,%r9,8), %rdi                  # rdi = old regs[dest]
+    mov    %rdi, %rcx
+    and    %rsi, %rcx                          # tagged? (rsi = QNAN_BITS)
+    cmp    %rsi, %rcx
+    jne    1f                                  # plain number: nothing to release
+    call   .Ldec_ref                           # decref the old slot value
+    movl   4(%rbx), %r9d                       # reload dest after the call
+1:  mov    (%r10), %rax
     mov    %rax, (%r15,%r9,8)                   # regs[dest] = result
     # free frame
     movl   12(%rbx), %ecx
@@ -4396,12 +4416,14 @@ vm_asm_x86_64_run:
     and    %rax, %rdi
     cmp    %rax, %rdi
     jne    1f
+    mov    %r12, %rdi                          # the test clobbered rdi: reload
     call   .Linc_ref
 1:  mov    %rsi, %rax
     mov    %r8, %rdi
     and    %rax, %rdi
     cmp    %rax, %rdi
     jne    2f
+    mov    %r8, %rdi                           # the test clobbered rdi: reload
     call   .Ldec_ref
 2:  # r15 preserved by helpers (callee-saved contract)
 .Lcall_go:
@@ -4479,12 +4501,14 @@ vm_asm_x86_64_run:
     and    %rdx, %rdi
     cmp    %rdx, %rdi
     jne    1f
+    mov    %rax, %rdi                           # the test clobbered rdi: reload
     call   .Linc_ref
 1:  mov    %rsi, %rdx
     mov    %r8, %rdi
     and    %rdx, %rdi
     cmp    %rdx, %rdi
     jne    2f
+    mov    %r8, %rdi                            # the test clobbered rdi: reload
     call   .Ldec_ref
 2:  # regs[1] = arg1
     mov    8(%r15), %r8                          # old1
@@ -4494,12 +4518,14 @@ vm_asm_x86_64_run:
     and    %rdx, %rdi
     cmp    %rdx, %rdi
     jne    5f
+    mov    %r12, %rdi                           # the test clobbered rdi: reload
     call   .Linc_ref
 5:  mov    %rsi, %rdx
     mov    %r8, %rdi
     and    %rdx, %rdi
     cmp    %rdx, %rdi
     jne    6f
+    mov    %r8, %rdi                            # the test clobbered rdi: reload
     call   .Ldec_ref
 6:  jmp    .Lcall_go
 
@@ -4743,6 +4769,7 @@ vm_asm_x86_64_run:
     and    %r10, %rdi
     cmp    %r10, %rdi
     jne    1f
+    mov    %r11, %rdi                          # the test clobbered rdi: reload
     call   .Linc_ref
 1:  # decref old dest if tagged, store
     movl   4(%rbx), %r9d
@@ -4788,6 +4815,7 @@ vm_asm_x86_64_run:
     and    %rdx, %rdi
     cmp    %rdx, %rdi
     jne    2f
+    mov    %rax, %rdi                          # the test clobbered rdi: reload
     call   .Linc_ref
 2:  # cur->saved_iter_depth / table_iter_depth / call_depth
     movl   VM_iterator_depth(%r14), %ecx
@@ -4922,6 +4950,7 @@ vm_asm_x86_64_run:
     and    %r10, %rdi
     cmp    %r10, %rdi
     jne    1f
+    mov    %r11, %rdi                          # the test clobbered rdi: reload
     call   .Linc_ref
 1:  movl   4(%rbx), %r9d                      # dest
     mov    (%r15,%r9,8), %rdi
@@ -5194,6 +5223,7 @@ vm_asm_x86_64_run:
     jne    .Lac88_skip_inc
     push   %rdx
     push   %rax
+    mov    %rax, %rdi                          # the test clobbered rdi: reload
     call   .Linc_ref
     pop    %rax
     pop    %rdx
@@ -5252,6 +5282,7 @@ vm_asm_x86_64_run:
     and    %r11, %rdi
     cmp    %r11, %rdi
     jne    1f                                 # plain global: no incref
+    mov    %r12, %rdi                         # the test clobbered rdi: reload
     call   .Linc_ref                          # r12 survives the helper
 1:  movl   4(%rbx), %r9d                      # dest reg (r9 is volatile)
     mov    (%r15,%r9,8), %rdi                 # old value in the dest slot
@@ -5275,6 +5306,7 @@ vm_asm_x86_64_run:
     and    %r11, %rdi
     cmp    %r11, %rdi
     jne    1f
+    mov    %r12, %rdi                         # the test clobbered rdi: reload
     call   .Linc_ref                          # r12 survives the helper
 1:  movl   8(%rbx), %edx                      # idx (volatile: reload)
     mov    VM_globals(%r14), %rdi

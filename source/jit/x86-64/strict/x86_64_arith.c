@@ -833,7 +833,8 @@ void loop_emit_arith_base(X86LoopBodyState* st) {
         int xd = x86_cache_dest_reg(cache, cb, st->d, -1, -1);       // pick a destination xmm
         if (xd < 0) JIT_FATAL("cache full: loop base arith dest=%d (pc=%d)", st->d, st->pc);
         x86_emit_movq_xmm_rax(cb, xd);                               // xd = raw result bits
-        x86_cache_put(cache, xd, st->d);                             // xd now holds the result
+        x86_loop_release_dst(st);                                   // commit point: no bail past
+        x86_cache_put(cache, xd, st->d);                             // here, release the old dst
         (void)0;                                                       // NaN handled in-emitter now
         return;
     }
@@ -882,12 +883,16 @@ void loop_emit_arith_base(X86LoopBodyState* st) {
     if (is_one_arg || st->op == OP_NEG)
         LOOP_NAN_GUARD_ONE(cb, xd);                                  // single-operand tagging rule
 
-    x86_cache_put(cache, xd, st->d);                                 // xd now holds the result
+    x86_loop_release_dst(st);                                       // commit point: past every NaN
+    x86_cache_put(cache, xd, st->d);                                 // guard, safe to release old dst
     (void)0;                                                       // NaN handled in-emitter now
 }
 
 // loop body dispatch for the arithmetic category
 void x86_loop_emit_arith(X86LoopBodyState* st) {
+    // fast (checked-free) bodies never bail mid-op, so the old destination can be released up front
+    if (st->is_pure || st->op == OP_AND || st->op == OP_OR)
+        x86_loop_release_dst(st);
     if (st->op == OP_AND || st->op == OP_OR) {                       // bit-0 ops: no type check needed
         loop_emit_logical(st);
         return;

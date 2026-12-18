@@ -101,6 +101,8 @@ void x86_func_emit_cmp(X86FuncEmitState* st) {
 
 // base-path emit for a loop body comparison
 void x86_loop_emit_cmp(X86LoopBodyState* st) {
+    // compare results are boolean bits overwriting the old slot content
+    x86_loop_release_dst(st);
     if (!st->is_pure) {                                              // base path (checked comparison)
         loop_emit_cmp_base(st);
         return;

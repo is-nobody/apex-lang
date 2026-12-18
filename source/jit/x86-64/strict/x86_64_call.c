@@ -65,8 +65,9 @@ void spill_dirty_for_call(X86FuncEmitState* st) {
         if (!cache->slot_dirty[s]) continue;                         // clean slot, nothing to spill
         if (st->live_out_masks && s < 64 &&
             !x86_slot_live_after(st, st->pc, s) &&                   // dead past the call AND
-            !(st->basic_mode && ((st->cleanup_keep_mask >> s) & 1ULL)))
-            continue;                                               // walk never reads it: skip
+            !((st->basic_mode || st->needs_cleanup) &&                // walk may still read it:
+              ((st->cleanup_keep_mask >> s) & 1ULL)))
+            continue;                                               // cleanup-kept slots stay
         int g = (s < JIT_MAX_SLOTS) ? st->slot_pocket_gpr[s] : -1;   // pocket gpr index, or -1
         if (g >= 0) x86_emit_movq_gpr_xmm(cb, x86_gpr_pocket_regs[g], i);  // pocket store
         else        x86_emit_movsd_store(cb, i, x86_slot_disp(s));   // memory store
@@ -325,7 +326,7 @@ static void func_emit_call_1(X86FuncEmitState* st) {
 
     if (call_targets_strict(st, st->a)) {                            // strict callee wants plain doubles
         size_t slow_patch = emit_plain_number_test(st);                      // tagged arg -> checked dispatch
-        if (st->basic_mode && !x86_slot_proved_nonref(st, st->d)) { // plain path stores raw:
+        if ((st->basic_mode || st->needs_cleanup) && !x86_slot_proved_nonref(st, st->d)) { // plain path stores raw:
             x86_func_emit_pre_decref(st);                           // release old dst; the decref call
             x86_emit_movsd_load(cb, 0, x86_slot_disp(st->b));      // clobbers args, re-stage from memory
         }
@@ -340,7 +341,7 @@ static void func_emit_call_1(X86FuncEmitState* st) {
         func_emit_post_call_check_forced(st);                        // checked path may halt the vm
         patch_jump_here(cb, done_patch);                             // both paths converge
     } else {
-        if (st->basic_mode && !x86_slot_proved_nonref(st, st->d)) { // raw result store: the old
+        if ((st->basic_mode || st->needs_cleanup) && !x86_slot_proved_nonref(st, st->d)) { // raw result store: the old
             x86_func_emit_pre_decref(st);                           // dst is released here; the decref
             x86_emit_movsd_load(cb, 0, x86_slot_disp(st->b));      // clobbers args, re-stage from memory
             x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(st->b));  // rax = arg bits again
@@ -396,7 +397,7 @@ static void func_emit_call_2(X86FuncEmitState* st) {
         size_t slow_patch2;                                          // second test placeholder
         x86_emit_movq_rax_xmm(cb, 1);                                // rax = raw arg1 bits
         slow_patch2 = emit_plain_number_test(st);                             // tagged arg1 -> checked dispatch
-        if (st->basic_mode && !x86_slot_proved_nonref(st, st->d)) { // plain path stores raw:
+        if ((st->basic_mode || st->needs_cleanup) && !x86_slot_proved_nonref(st, st->d)) { // plain path stores raw:
             x86_func_emit_pre_decref(st);                           // release old dst; the decref call
             x86_emit_movsd_load(cb, 0, x86_slot_disp(st->b));      // clobbers args, re-stage both
             x86_emit_movsd_load(cb, 1, x86_slot_disp(st->b + 1));  // from memory (spilled above)
@@ -413,7 +414,7 @@ static void func_emit_call_2(X86FuncEmitState* st) {
         func_emit_post_call_check_forced(st);                        // checked path may halt the vm
         patch_jump_here(cb, done_patch);                             // both paths converge
     } else {
-        if (st->basic_mode && !x86_slot_proved_nonref(st, st->d)) { // raw result store: the old
+        if ((st->basic_mode || st->needs_cleanup) && !x86_slot_proved_nonref(st, st->d)) { // raw result store: the old
             x86_func_emit_pre_decref(st);                           // dst is released here; the decref
             x86_emit_movsd_load(cb, 0, x86_slot_disp(st->b));      // clobbers args, re-stage both
             x86_emit_movsd_load(cb, 1, x86_slot_disp(st->b + 1));  // from memory (spilled above)
@@ -444,8 +445,9 @@ static void func_emit_call_2(X86FuncEmitState* st) {
 // emits OP_CALL_0 for a function body instruction
 static void func_emit_call_0(X86FuncEmitState* st) {
     x86_func_flush_live(st);                                       // spill live slots before call
-    if (st->basic_mode && !x86_slot_proved_nonref(st, st->d))        // raw result store: the old
-        x86_func_emit_pre_decref(st);                               // dst is released here (no args)
+    if ((st->basic_mode || st->needs_cleanup) &&                    // raw result store: the old
+        !x86_slot_proved_nonref(st, st->d))                         // dst is released here (no args)
+        x86_func_emit_pre_decref(st);
     emit_call_or_self(st, st->a);   // direct self-call or via table
     x86_cache_put(st->cache, 0, st->d);                              // xmm0 = result
 }
@@ -1135,6 +1137,9 @@ void x86_loop_emit_call(X86LoopBodyState* st) {
         x86_emit_movsd_load(cb, 0, x86_slot_disp(st->b));            // xmm0 = raw arg bits
         x86_emit_movq_rax_xmm(cb, 0);                                // rax = raw arg bits
         size_t slow_patch = emit_plain_number_test_loop(cb, st->ctx);         // tagged arg -> checked
+        // plain path stores the raw result over the old slot
+        x86_loop_release_dst(st);                                   // decref clobbers the staged
+        x86_emit_movsd_load(cb, 0, x86_slot_disp(st->b));            // arg: re-stage from memory
         emit_call_func(cb, st->ctx, st->a);                          // plain number: raw call
         x86_emit_load_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));
         emit_u8(cb, 0xE9);                                           // jmp done
@@ -1158,6 +1163,10 @@ void x86_loop_emit_call(X86LoopBodyState* st) {
         size_t slow_patch = emit_plain_number_test_loop(cb, st->ctx);         // tagged arg0 -> checked
         x86_emit_movq_rax_xmm(cb, 1);                                // rax = raw arg1 bits
         size_t slow_patch2 = emit_plain_number_test_loop(cb, st->ctx);        // tagged arg1 -> checked
+        // plain path stores the raw result over the old slot
+        x86_loop_release_dst(st);                                   // decref clobbers the staged
+        x86_emit_movsd_load(cb, 0, x86_slot_disp(st->b));            // args: re-stage both
+        x86_emit_movsd_load(cb, 1, x86_slot_disp(st->b + 1));        // from frame memory
         emit_call_func(cb, st->ctx, st->a);                          // plain numbers: raw call
         x86_emit_load_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));
         emit_u8(cb, 0xE9);                                           // jmp done
@@ -1176,6 +1185,8 @@ void x86_loop_emit_call(X86LoopBodyState* st) {
         return;
     }
 
+    // raw callee results land straight in xmm0 and overwrite the old slot content
+    x86_loop_release_dst(st);
     if (st->op == OP_CALL_1 || st->op == OP_CALL_2)
         x86_emit_movsd_load(cb, 0, x86_slot_disp(st->b));
     if (st->op == OP_CALL_2)

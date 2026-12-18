@@ -96,9 +96,9 @@ static bool is_pure_loop_instr(JITContext* ctx, int pc) {
             return true;                                    // basic tier: helper lowering exists
         case OP_CALL_0: case OP_CALL_1: case OP_CALL_2: {    // calls allowed to compiled fns
             int target = inst->operands[1];                  // callee function index
-            return target >= 0 && target < ctx->func_count &&
-                   (ctx->pure[target] || ctx->basic[target]); // callee has a native entry
-        }
+            return target >= 0 && target < ctx->func_count;   // optimistic: the end-of-pipeline
+        }                                                      // pass drops loops whose callees
+                                                               // lost their native entry
         case OP_LOAD_NUM: {                                  // only numeric constants
             int idx = inst->operands[1];
             return idx >= 0 && idx < chunk->const_count &&
@@ -253,6 +253,22 @@ static bool function_is_initially_pure(JITContext* ctx, int func_idx) {
                 if (!switch_targets_in_range(chunk, idx, start, end)) return false;
                 break;
             }
+
+            // numeric for-loops and iterator bookkeeping
+            case OP_FOR_INIT:                                   // pushes a numeric iterator frame
+                break;                                          // reads bounds, no branch target
+            case OP_FOR_NEXT:                                   // numeric-for entry
+            case OP_FOR_NEXT_LOOP: {                            // loop-inverted back edge
+                int target = inst->operands[1];                 // exit address / body target
+                if (target < start || target > end) return false;   // must stay inside the body
+                if (inst->opcode == OP_FOR_NEXT_LOOP && target == end) return false;  // back edge needs a body
+                break;
+            }
+            case OP_POP_ITER:                                   // numeric iterator cleanup
+            case OP_POP_TABLE_ITER:                             // table iterator cleanup
+                break;                                          // depth bookkeeping only
+            case OP_TABLE_ITER_INIT:                            // pushes a table-iter frame; the
+                break;                                          // table pointer is borrowed
 
             case OP_CALL_0: case OP_CALL_1: case OP_CALL_2:  // call targets validated
                 break;                                       // by the fixpoint pass
@@ -526,6 +542,10 @@ static void type_flow_analyze(JITContext* ctx, int func_idx, bool params_numeric
         int a = inst->operands[1];                              // first source operand
         int b = inst->operands[2];                              // second source operand
 
+        bool   tf_for_edges = false;                            // FOR_NEXT: per-edge counter type
+        int    tf_for_d     = -1;                               // counter slot of that edge split
+        SPType tf_for_pre   = SP_UNK;                           // zero-trip exit keeps this type
+
         switch (inst->opcode) {
             case OP_MOVE:                                       // reg-to-reg copy keeps the type
                 tf_set(cur, d, tf_get(cur, a));
@@ -702,6 +722,21 @@ static void type_flow_analyze(JITContext* ctx, int func_idx, bool params_numeric
                 res->ret_kinds |= TF_RET_NONE;
                 break;
 
+            // numeric for-loop bookkeeping
+            case OP_FOR_INIT:                                   // reads the three bound slots
+            case OP_TABLE_ITER_INIT:                            // borrowed table pointer
+                break;
+
+            case OP_FOR_NEXT:                                   // numeric-for entry
+            case OP_FOR_NEXT_LOOP: {                             // loop-inverted back edge
+                // taken edge
+                tf_for_d   = d;                                 // slot whose type splits per edge
+                tf_for_pre = tf_get(cur, d);                     // zero-trip exit state
+                tf_set(cur, d, SP_NUM);                          // taken state: plain counter
+                tf_for_edges = true;                            // custom cfg edges below
+                break;
+            }
+
             default: {                                          // helper-lowered ops stay checked
                 if (loop_prefix_op_writes_dest(inst->opcode))   // only writers change a slot
                     tf_set(cur, d, SP_UNK);                      // helper results are unprovable
@@ -714,9 +749,7 @@ static void type_flow_analyze(JITContext* ctx, int func_idx, bool params_numeric
                     inst->opcode != OP_TABLE_SET_CONST &&
                     inst->opcode != OP_TABLE_APPEND &&
                     inst->opcode != OP_POP_ITER &&
-                    inst->opcode != OP_POP_TABLE_ITER &&
-                    inst->opcode != OP_FOR_INIT &&
-                    inst->opcode != OP_TABLE_ITER_INIT)
+                    inst->opcode != OP_POP_TABLE_ITER)
                     res->ok = false;                            // anything else: strict tier rejects
                 break;
             }
@@ -724,7 +757,15 @@ static void type_flow_analyze(JITContext* ctx, int func_idx, bool params_numeric
 
         // cfg edges out of this pc
         int target = branch_target_of(inst);                    // classic branch targets
-        if (target >= 0) {                                      // this is a branch
+        if (tf_for_edges) {                                     // FOR_NEXT splits its edges:
+            int body_tgt = (inst->opcode == OP_FOR_NEXT) ? pc + 1 : target;  // taken edge runs the body
+            int exit_tgt = (inst->opcode == OP_FOR_NEXT) ? target : pc + 1;  // miss edge leaves the loop
+            tf_edge(start, end, body_tgt, in, reached, in_wl, wl, &wl_top, cur);   // counter: number
+            SPType tf_for_post = tf_get(cur, tf_for_d);          // taken state of the counter
+            tf_set(cur, tf_for_d, tf_for_pre);                   // zero-trip keeps the old value
+            tf_edge(start, end, exit_tgt, in, reached, in_wl, wl, &wl_top, cur);  // pre-state
+            tf_set(cur, tf_for_d, tf_for_post);                  // edges consumed; restore for tidiness
+        } else if (target >= 0) {                               // this is a branch
             tf_edge(start, end, target, in, reached, in_wl, wl, &wl_top, cur);
             if (!tf_is_terminator(inst->opcode))                // conditional: fallthrough too
                 tf_edge(start, end, pc + 1, in, reached, in_wl, wl, &wl_top, cur);
@@ -1518,6 +1559,14 @@ static void analyze_loop_regs(JITContext* ctx, JitLoopInfo* info,
                     case OP_CALL_0: case OP_CALL_1: case OP_CALL_2:
                     case OP_CALL_BUILTIN: case OP_ASYNC_CALL_BUILTIN:
                     case OP_LOAD_BOOL: case OP_LOAD_NONE:          // tagged-bit producers
+                    case OP_CONCAT:                                // fresh string (a heap ref)
+                    case OP_TABLE_GET: case OP_TABLE_GET_NUM:      // elements may be refs
+                    case OP_TABLE_GET_INT: case OP_TABLE_GET_CONST:
+                    case OP_TABLE_GET_KEY_STR:
+                    case OP_NEW_TABLE: case OP_LOAD_TABLE:         // fresh table object
+                    case OP_TABLE_APPEND:                          // none / table result
+                    case OP_CALL: case OP_ASYNC_CALL:              // coroutine-driven results
+                    case OP_AWAIT:                                 // resolved future value
                         src_tagged = true;
                         break;
                     case OP_LOAD_CONST: {                           // number or tagged scalar
@@ -1962,8 +2011,18 @@ bool jit_analyze(JITContext* ctx) {
     for (int i = 0; i < n; i++)                                  // ranges for every function
         compute_function_range(chunk, i, &ctx->range_start[i], &ctx->range_end[i]);
 
+    // loop detection runs first
+    for (int i = 0; i < n; i++)                                  // loop detection, incl. entry fn
+        detect_loops_in_function(ctx, i);
+
     for (int i = 1; i < n; i++)                                  // fast tier, unchanged shape
         ctx->pure[i] = function_is_initially_pure(ctx, i);       // numeric op set (optimized tier)
+
+    // a detected native loop runs faster through the interpreter entry than
+    // through the pure tier's inline bookkeeping
+    for (int i = 1; i < n; i++)
+        if (ctx->pure[i] && function_has_native_loop(ctx, i))
+            ctx->pure[i] = false;                                // interpreter + native loop wins
 
     // purity fixpoint
     bool changed = true;                                         // purity fixpoint
@@ -2026,14 +2085,9 @@ bool jit_analyze(JITContext* ctx) {
     }
     free(numret);                                                 // contract scratch is done
 
-    // basic tier eligibility, computed before loop detection
+    // basic tier eligibility, computed after the tiers above are settled
     for (int i = 1; i < n; i++)
         ctx->basic[i] = function_is_basic_compilable(ctx, i);     // standard helpers (basic tier)
-
-    for (int i = 0; i < n; i++) {                                // loop detection, incl. entry fn
-        if (ctx->pure[i]) continue;                              // pure fns compile their own loops
-        detect_loops_in_function(ctx, i);
-    }
 
     // a function that owns a native loop keeps the interpreter driving it
     for (int i = 1; i < n; i++) {
@@ -2105,6 +2159,7 @@ bool jit_analyze(JITContext* ctx) {
     }
 
     int candidate_count = 0;                                     // anything to emit?
-    for (int i = 0; i < n; i++) if (ctx->pure[i] || ctx->basic[i]) candidate_count++;
+    for (int i = 0; i < n; i++)                                   // pure or basic: a candidate
+        if (ctx->pure[i] || ctx->basic[i]) candidate_count++;
     return candidate_count > 0 || ctx->loop_count > 0;
 }

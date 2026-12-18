@@ -14,7 +14,8 @@ static void x86_func_dispatch(X86FuncEmitState* st) {
         case OP_LOAD_BOOL:                                           // boolean literal
         case OP_LOAD_NONE:                                           // none literal
         case OP_LOAD_CONST:                                          // scalar constant incl. string
-            if (st->op == OP_MOVE && st->basic_mode) {              // basic tier owns MOVE
+            if (st->op == OP_MOVE &&
+                (st->basic_mode || st->needs_cleanup)) {        // ref-owning tiers move via
                 if (x86_slot_proved_nonref(st, st->d) && x86_slot_proved_nonref(st, st->a))
                     x86_func_emit_move_plain(st);                   // both ends non-ref: raw copy
                 else
@@ -207,6 +208,10 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
                 needs_cleanup = true;                                // builtin results may be mortal
             }
         }
+        // numeric for / table-iter bookkeeping moves vm depths, and FOR_INIT /
+        // TABLE_ITER_INIT can halt the vm on iterator overflow
+        if (body_has_loop_opcodes(chunk, start, end))
+            needs_cleanup = true;                                    // loop bookkeeping needs the tail
     }
     // the walk releases every slot, so it must never observe stale stack data
     bool needs_init = !ctx->strict_pure[func_idx] || needs_cleanup;   // uninit slots must read as none
@@ -660,6 +665,10 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
     st.mustref_masks = mustref_masks;                                // per-pc MUSTREF proofs
     st.live_out_masks = live_masks;                                  // per-pc LIVE-OUT (pure tier)
     st.cleanup_keep_mask = walk_ref_mask | exit_ref_mask;            // slots the exit walk reads
+    if (needs_cleanup && !basic_mode) {                              // pure tier: no dataflow masks,
+        uint64_t slot_mask = (nregs >= 64) ? ~0ULL : ((1ULL << nregs) - 1ULL);
+        st.cleanup_keep_mask |= slot_mask;                           // so the walk may read ANY dirty
+    }                                                                // slot: publish them all
     st.ret_transfer_mask = ret_transfer_mask;                         // returned refs transferring to caller
     st.mask_reg = rbx_hoisted ? X86_RBX : -1;                       // qnan mask home
     st.tagmask_reg = (has_concat && needs_cleanup) ? X86_R12 : -1;  // concat tag mask
@@ -721,7 +730,7 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
             continue;
         }
 
-        if (st.basic_mode && op_needs_pre_decref(st.op) &&            // interpreter decrefs
+        if (st.needs_cleanup && op_needs_pre_decref(st.op) &&          // interpreter decrefs
             !x86_slot_proved_nonref(&st, st.d))                           // unless provably no-op
             x86_func_emit_pre_decref(&st);                           // old dest before storing
 
