@@ -83,6 +83,12 @@ void x86_func_emit_cmp(X86FuncEmitState* st) {
         func_emit_cmp_base(st);
         return;
     }
+    // strict tier, but the type flow could not prove the operands plain
+    // numbers at this pc (globals, table reads, builtin results)
+    if (st->is_pure && x86_tf_needs_check(st, TF_CHK_A | TF_CHK_B)) {
+        func_emit_cmp_base(st);
+        return;
+    }
     CodeBuf* cb = st->cb;                                            // destination code buffer
     XmmCache* cache = st->cache;                                     // live register cache
     int xa = x86_cache_load(cache, cb, st->a);                       // load left operand

@@ -310,6 +310,22 @@ void emit_checked_dispatch(CodeBuf* cb, JITContext* ctx,
 static void func_emit_call_1(X86FuncEmitState* st) {
     CodeBuf* cb = st->cb;                                            // destination code buffer
     XmmCache* cache = st->cache;                                     // live register cache
+
+    // strict tier with an unproven argument
+    if (st->is_pure && x86_tf_needs_check(st, TF_CHK_B)) {
+        spill_dirty_for_call(st);                                    // publish every dirty slot
+        // no pre-decref here
+        x86_emit_movsd_load(cb, 0, x86_slot_disp(st->b));            // xmm0 = arg bits
+        x86_emit_movq_rax_xmm(cb, 0);                                // rax = raw arg bits
+        x86_cache_clear(cache);                                      // helper clobbers all xmm
+        emit_push_raw_arg(st, X86_RAX);                     // push the value (increfs)
+        emit_checked_dispatch(cb, st->ctx, st->a, 1, st->d, st->vm_slot);  // checked call
+        x86_emit_movsd_load(cb, 0, x86_slot_disp(st->d));            // xmm0 = boxed result bits
+        func_emit_post_call_check_forced(st);                        // checked path may halt the vm
+        x86_cache_put(cache, 0, st->d);                              // xmm0 = result
+        return;
+    }
+
     int arg_xmm = cache->slot_reg[st->b];                            // where arg lives now
     spill_dirty_for_call(st);                                        // publish every dirty slot
 
@@ -369,6 +385,20 @@ static void func_emit_call_1(X86FuncEmitState* st) {
 static void func_emit_call_2(X86FuncEmitState* st) {
     CodeBuf* cb = st->cb;                                            // destination code buffer
     XmmCache* cache = st->cache;                                     // live register cache
+
+    // strict tier with an unproven argument
+    if (st->is_pure && x86_tf_needs_check(st, TF_CHK_B)) {
+        spill_dirty_for_call(st);                                    // publish every dirty slot
+        // no pre-decref here
+        x86_cache_clear(cache);                                      // helper clobbers all xmm
+        emit_push_args_from_frame(st, st->b, 2);                     // push both args (increfed)
+        emit_checked_dispatch(cb, st->ctx, st->a, 2, st->d, st->vm_slot);  // checked call
+        x86_emit_movsd_load(cb, 0, x86_slot_disp(st->d));            // xmm0 = boxed result bits
+        func_emit_post_call_check_forced(st);                        // checked path may halt the vm
+        x86_cache_put(cache, 0, st->d);                              // xmm0 = result
+        return;
+    }
+
     int arg0_xmm = cache->slot_reg[st->b];                           // where arg0 lives
     int arg1_xmm = cache->slot_reg[st->b + 1];                       // where arg1 lives
     spill_dirty_for_call(st);                                        // publish every dirty slot

@@ -665,6 +665,7 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
     st.is_pure = ctx->strict_pure[func_idx];                         // pick optimized vs checked emit path
     st.basic_mode = basic_mode;                                      // standard-opcode tier
     st.needs_cleanup = needs_cleanup;                                // walk slots at exits
+    st.tf_checked = st.is_pure ? ctx->strict_checked[func_idx] : NULL;  // per-pc fallback marks
     st.ret_slot = ret_slot;  st.pair_slot = pair_slot;               // scratch slot indices
     st.vm_slot = vm_slot;                                             // hoisted vm slot, or -1
     st.iter_depth_slot = iter_depth_slot;  st.titer_depth_slot = titer_depth_slot;

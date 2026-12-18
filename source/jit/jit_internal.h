@@ -31,6 +31,13 @@ size_t x86_builtin_site_budget(BytecodeChunk* chunk, int start, int end);
 // upper bound on loop-invariant computed table keys hoisted out of the hot path
 #define JIT_MAX_HOISTED_KEYS 4
 
+// per-pc strict-tier fallback flags: when the cfg type flow cannot prove an
+// operand is a plain number at this pc, the strict emitter must take the
+// checked base path instead of the unchecked raw-double fast path
+#define TF_CHK_A 0x01  // operands[1] unproven: checked base path
+#define TF_CHK_B 0x02  // operands[2] unproven: checked base path
+#define TF_CHK_D 0x04  // operands[0] read unproven (INC/DEC in-place)
+
 // growable byte buffer used during code emission
 typedef struct {
     uint8_t* buf;  // destination buffer (mmap'd)
@@ -191,6 +198,7 @@ struct JITContext {
     bool*  pure;                      // per-function: fast op-set + call fixpoint (optimized tier)
     bool*  basic;                     // per-function: standard-opcode tier (helpers, always correct)
     bool*  strict_pure;               // per-function: strictly numeric-pure (verified via type flow)
+    uint8_t** strict_checked;         // per-function: per-pc TF_CHK_* flags (strict fallbacks)
     bool*  has_native;                // per-function: has native code emitted?
     bool*  can_suspend;               // per-function: transitive await reachability (jit_op_call gate)
     JitReturnType* return_type;       // per-function: JIT_RET_NUMBER / BOOL / NONE

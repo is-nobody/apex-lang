@@ -431,11 +431,12 @@ static bool loop_prefix_op_writes_dest(Opcode op) {
 
 // simple per-slot type for the cfg type-flow below
 typedef enum {
-    SP_NUM = 0,   // provably a plain number
-    SP_BOOL,      // provably a bool (from loads, cmp, logical ops)
-    SP_NONE,      // provably none (from loads)
-    SP_STR,       // provably a string (from loads or concat)
-    SP_UNK,       // unknown / mixed / tagged
+    SP_UNASSIGNED = 0,  // bottom: slot not written on this path yet
+    SP_NUM,             // provably a plain number
+    SP_BOOL,            // provably a bool (from loads, cmp, logical ops)
+    SP_NONE,            // provably none (from loads)
+    SP_STR,             // provably a string (from loads or concat)
+    SP_UNK,             // unknown / mixed / tagged
 } SPType;
 
 // return-kind bits observed while flowing through a function
@@ -453,7 +454,10 @@ typedef struct {
 
 // meets two slot types at a control-flow join
 static SPType sp_meet(SPType a, SPType b) {
-    return a == b ? a : SP_UNK;                               // agreeing types survive, mixes collapse
+    if (a == b) return a;                                    // agreeing types survive
+    if (a == SP_UNASSIGNED) return b;                        // unassigned is bottom
+    if (b == SP_UNASSIGNED) return a;                        // one path never wrote it
+    return SP_UNK;                                           // mixes collapse
 }
 
 // reads a slot's type, treating out-of-range slots as unknown
@@ -512,9 +516,48 @@ static void tf_edge(int start, int end, int target,
     }
 }
 
+// reads a slot for an any-type use (bit tests, stores, returns)
+static SPType tf_read_any(SPType* cur, int slot, TypeFlowResult* res) {
+    SPType t = tf_get(cur, slot);
+    if (t == SP_UNASSIGNED) {                                  // read before any write
+        res->ok = false;                                       // strict tier rejects
+        return SP_UNK;                                         // type it as unknown
+    }
+    return t;
+}
+
+// reads a slot for a strict-unchecked numeric use
+static SPType tf_read_num(SPType* cur, int slot, uint8_t* chk,
+                          TypeFlowResult* res, uint8_t bits) {
+    SPType t = tf_read_any(cur, slot, res);                    // unassigned rejects too
+    if (t != SP_NUM && chk) *chk |= bits;                      // unproven: checked base path
+    return t;
+}
+
+// notes a param read in a tagged context (table base, concat operand, ...)
+static void tf_param_tagged(SPType* cur, int slot, int arity, TypeFlowResult* res) {
+    (void)cur;
+    if (slot >= 0 && slot < arity) res->ok = false;            // param used non-numerically
+}
+
+// true when the PUSH_ARG at pc feeds a numeric math.* builtin call
+static bool tf_push_feeds_math_builtin(BytecodeChunk* chunk, int pc, int end) {
+    int q = pc + 1;                                            // first opcode after the push
+    while (q < end && chunk->code[q].opcode == OP_PUSH_ARG) q++;   // skip the arg run
+    if (q >= end) return false;                                // no call follows
+    Opcode op = chunk->code[q].opcode;
+    if (op != OP_CALL_BUILTIN && op != OP_ASYNC_CALL_BUILTIN) return false;  // not a builtin
+    int idx = chunk->code[q].operands[1];                      // name constant index
+    if (idx < 0 || idx >= chunk->const_count) return false;    // out of range
+    Constant* c = &chunk->constants[idx];
+    if (c->type != CONST_STRING || !c->string_value) return false;  // not a named builtin
+    return strncmp(c->string_value, "math.", 5) == 0;          // numeric builtin family
+}
+
 // runs the per-slot type dataflow over one function's cfg
 static void type_flow_analyze(JITContext* ctx, int func_idx, bool params_numeric,
-                              const bool* callee_numret, TypeFlowResult* res) {
+                              const bool* callee_numret, TypeFlowResult* res,
+                              uint8_t* checked) {
     BytecodeChunk* chunk = ctx->chunk;
     int start = ctx->range_start[func_idx];                     // first pc of this fn
     int end   = ctx->range_end[func_idx];                       // one past last pc
@@ -541,7 +584,10 @@ static void type_flow_analyze(JITContext* ctx, int func_idx, bool params_numeric
 
     int wl_top = 0;                                             // worklist is empty
     for (int s = 0; s < JIT_MAX_SLOTS; s++)
-        cur[s] = (params_numeric && s < arity) ? SP_NUM : SP_UNK;   // entry state: params per contract
+        if (s < arity)
+            cur[s] = params_numeric ? SP_NUM : SP_UNK;          // params per contract
+        else
+            cur[s] = SP_UNASSIGNED;                             // locals start unwritten
     memcpy(in, cur, JIT_MAX_SLOTS * sizeof(SPType));            // seed pc 0 (function entry)
     reached[0] = true;
     in_wl[0] = true;
@@ -552,6 +598,7 @@ static void type_flow_analyze(JITContext* ctx, int func_idx, bool params_numeric
         in_wl[pi] = false;                                      // no longer pending
         int pc = start + pi;                                    // absolute pc
         memcpy(cur, in + (size_t)pi * JIT_MAX_SLOTS, JIT_MAX_SLOTS * sizeof(SPType));  // load in-state
+        uint8_t* chk = checked ? &checked[pi] : NULL;           // per-pc fallback marks
 
         Instruction* inst = &chunk->code[pc];                   // current instruction
         int d = inst->operands[0];                              // destination operand
@@ -561,11 +608,16 @@ static void type_flow_analyze(JITContext* ctx, int func_idx, bool params_numeric
         bool   tf_for_edges = false;                            // FOR_NEXT: per-edge counter type
         int    tf_for_d     = -1;                               // counter slot of that edge split
         SPType tf_for_pre   = SP_UNK;                           // zero-trip exit keeps this type
+        bool   tf_iter_edges = false;                           // TABLE_ITER_NEXT: per-edge element
+        int    tf_iter_d     = -1;                              // element slot of that edge split
+        SPType tf_iter_pre   = SP_UNK;                          // exit edge keeps this type
 
         switch (inst->opcode) {
-            case OP_MOVE:                                       // reg-to-reg copy keeps the type
-                tf_set(cur, d, tf_get(cur, a));
+            case OP_MOVE: {                                     // reg-to-reg copy keeps the type
+                SPType t = tf_read_any(cur, a, res);            // source must be assigned
+                tf_set(cur, d, t);
                 break;
+            }
 
             case OP_LOAD_NUM_IMM:                               // small int literal
                 tf_set(cur, d, SP_NUM);
@@ -604,24 +656,23 @@ static void type_flow_analyze(JITContext* ctx, int func_idx, bool params_numeric
                 tf_set(cur, d, SP_NONE);
                 break;
 
-            case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_MOD:
-                if (tf_get(cur, a) != SP_NUM || tf_get(cur, b) != SP_NUM)
-                    res->ok = false;                            // unchecked emit needs numeric operands
-                tf_set(cur, d, tf_arith_type(tf_get(cur, a), tf_get(cur, b)));
+            case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_MOD: {
+                SPType ta = tf_read_num(cur, a, chk, res, TF_CHK_A);  // unproven: checked base path
+                SPType tb = tf_read_num(cur, b, chk, res, TF_CHK_B);
+                tf_set(cur, d, tf_arith_type(ta, tb));
                 break;
+            }
 
             case OP_ADD_IMM: case OP_SUB_IMM: case OP_MUL_IMM:
             case OP_DIV_IMM: case OP_MOD_IMM:
             case OP_NEG: {
-                SPType x = tf_get(cur, a);                      // the single value operand
-                if (x != SP_NUM) res->ok = false;               // unchecked emit needs numeric operands
+                SPType x = tf_read_num(cur, a, chk, res, TF_CHK_A);   // single value operand
                 tf_set(cur, d, tf_arith_type(x, SP_NUM));
                 break;
             }
 
             case OP_INC: case OP_DEC: {
-                SPType x = tf_get(cur, d);                      // in-place: dest is also the source
-                if (x != SP_NUM) res->ok = false;               // unchecked emit needs numeric operands
+                SPType x = tf_read_num(cur, d, chk, res, TF_CHK_D);   // in-place: dest is the source
                 tf_set(cur, d, tf_arith_type(x, SP_NUM));
                 break;
             }
@@ -629,14 +680,14 @@ static void type_flow_analyze(JITContext* ctx, int func_idx, bool params_numeric
             case OP_CMP_EQ: case OP_CMP_NEQ:                    // all comparisons
             case OP_CMP_EQ_NUM: case OP_CMP_NEQ_NUM:
             case OP_CMP_LT: case OP_CMP_GT: case OP_CMP_LTE: case OP_CMP_GTE:
-                if (tf_get(cur, a) != SP_NUM || tf_get(cur, b) != SP_NUM)
-                    res->ok = false;                            // ucomisd emit needs numeric operands
+                tf_read_num(cur, a, chk, res, TF_CHK_A);        // unproven: checked base path
+                tf_read_num(cur, b, chk, res, TF_CHK_B);
                 tf_set(cur, d, SP_BOOL);
                 break;
 
-            case OP_AND: case OP_OR:                             // bit-0 test works on any known type
-                if (tf_get(cur, a) == SP_UNK || tf_get(cur, b) == SP_UNK)
-                    res->ok = false;                            // never-assigned bits are garbage
+            case OP_AND: case OP_OR:                             // bit-0 test works on any assigned value
+                tf_read_any(cur, a, res);
+                tf_read_any(cur, b, res);
                 tf_set(cur, d, SP_BOOL);
                 break;
 
@@ -645,39 +696,38 @@ static void type_flow_analyze(JITContext* ctx, int func_idx, bool params_numeric
                 break;                                              // no operands to observe
 
             case OP_JUMP_IF_FALSE:                               // falsy-bit test
-                if (tf_get(cur, a) == SP_UNK) res->ok = false;  // never-assigned bits are garbage
+                tf_read_any(cur, a, res);                        // bit-0 works on any assigned value
                 break;
 
-            case OP_JUMP_IF_EQ: case OP_JUMP_IF_NEQ:            // ucomisd-based branches
+            case OP_JUMP_IF_EQ: case OP_JUMP_IF_NEQ:            // compare-based branches
             case OP_JUMP_IF_EQ_NUM: case OP_JUMP_IF_NEQ_NUM:
-                if (tf_get(cur, a) != SP_NUM || tf_get(cur, b) != SP_NUM)
-                    res->ok = false;                            // raw equality needs numeric operands
-                break;
-
-            case OP_JUMP_IF_LT: case OP_JUMP_IF_GT:             // raw double compares
+            case OP_JUMP_IF_LT: case OP_JUMP_IF_GT:
             case OP_JUMP_IF_LTE: case OP_JUMP_IF_GTE:
-                if (tf_get(cur, a) == SP_UNK || tf_get(cur, b) == SP_UNK)
-                    res->ok = false;                            // never-assigned bits are garbage
+                tf_read_num(cur, a, chk, res, TF_CHK_A);        // unproven: checked base path
+                tf_read_num(cur, b, chk, res, TF_CHK_B);
                 break;
 
             case OP_JUMP_IF_EQ_IMM: case OP_JUMP_IF_NEQ_IMM:    // immediate compares
             case OP_JUMP_IF_LT_IMM: case OP_JUMP_IF_GT_IMM:
             case OP_JUMP_IF_LTE_IMM: case OP_JUMP_IF_GTE_IMM:
+                tf_read_num(cur, a, chk, res, TF_CHK_A);        // raw compare: NaN guard when unproven
+                break;
+
             case OP_JUMP_IF_NONE: case OP_JUMP_IF_NOT_NONE:     // none-bit compares
-                if (tf_get(cur, a) == SP_UNK) res->ok = false;  // never-assigned bits are garbage
+                tf_read_any(cur, a, res);                       // bit compare works on any value
                 break;
 
             case OP_JUMP_MATCH_NUM: case OP_JUMP_MATCH_STR:     // match dispatch
             case OP_JUMP_MATCH_BOOL: case OP_JUMP_MATCH_NONE:
-                if (tf_get(cur, a) == SP_UNK) res->ok = false;  // never-assigned bits are garbage
-                break;
+                tf_read_any(cur, a, res);                       // subject is operands[1]; emitters
+                break;                                          // are type-dispatched already
 
             case OP_JUMP_TABLE:                                 // dense integer dispatch
-                if (tf_get(cur, d) == SP_UNK) res->ok = false;  // subject is operands[0] here
+                tf_read_any(cur, d, res);                       // subject is operands[0] here
                 break;
 
             case OP_SWITCH_STR: case OP_SWITCH_NUM:             // perfect-hash dispatch
-                if (tf_get(cur, d) == SP_UNK) res->ok = false;  // subject is operands[0] here
+                tf_read_any(cur, d, res);                       // subject is operands[0] here
                 break;
 
             case OP_CALL_0:                                     // calls
@@ -685,27 +735,34 @@ static void type_flow_analyze(JITContext* ctx, int func_idx, bool params_numeric
                                 callee_numret[a]) ? SP_NUM : SP_UNK);   // numeric callee contract
                 break;
 
-            case OP_CALL_1:
-                if (tf_get(cur, b) != SP_NUM) res->ok = false;   // raw arg must be a plain number
-                tf_set(cur, d, (callee_numret && a >= 0 && a < ctx->func_count &&
-                                callee_numret[a]) ? SP_NUM : SP_UNK);   // numeric callee contract
+            case OP_CALL_1: {
+                SPType targ = tf_read_num(cur, b, chk, res, TF_CHK_B);  // raw arg when proven
+                bool proven = (targ == SP_NUM);                 // checked dispatch otherwise
+                tf_set(cur, d, (proven && callee_numret && a >= 0 && a < ctx->func_count &&
+                                callee_numret[a]) ? SP_NUM : SP_UNK);   // contract needs proven args
                 break;
+            }
 
-            case OP_CALL_2:
-                if (tf_get(cur, b) != SP_NUM || tf_get(cur, b + 1) != SP_NUM)
-                    res->ok = false;                            // raw args must be plain numbers
-                tf_set(cur, d, (callee_numret && a >= 0 && a < ctx->func_count &&
-                                callee_numret[a]) ? SP_NUM : SP_UNK);   // numeric callee contract
+            case OP_CALL_2: {
+                SPType t0 = tf_read_num(cur, b, chk, res, TF_CHK_B);     // first raw arg
+                SPType t1 = tf_read_num(cur, b + 1, chk, res, TF_CHK_B); // second raw arg
+                bool proven = (t0 == SP_NUM && t1 == SP_NUM);    // checked dispatch otherwise
+                tf_set(cur, d, (proven && callee_numret && a >= 0 && a < ctx->func_count &&
+                                callee_numret[a]) ? SP_NUM : SP_UNK);   // contract needs proven args
                 break;
+            }
 
             case OP_CONCAT:                                     // string building
+                tf_read_any(cur, a, res);                       // both operands must be assigned
+                tf_read_any(cur, b, res);
+                tf_param_tagged(cur, a, arity, res);            // stringified params keep the
+                tf_param_tagged(cur, b, arity, res);            // checked entry
                 tf_set(cur, d, SP_STR);
-                res->ok = false;                                // helper-lowered: not strict
                 break;
 
             case OP_RETURN: {                                   // returns the slot's value
                 res->saw_return = true;
-                switch (tf_get(cur, d)) {
+                switch (tf_read_any(cur, d, res)) {
                     case SP_NUM:  res->ret_kinds |= TF_RET_NUM;  break;
                     case SP_BOOL: res->ret_kinds |= TF_RET_BOOL; break;
                     case SP_NONE: res->ret_kinds |= TF_RET_NONE; break;
@@ -717,7 +774,7 @@ static void type_flow_analyze(JITContext* ctx, int func_idx, bool params_numeric
             case OP_RETURN_NUM: {                                 // compiler-claimed numeric return
                 res->saw_return = true;
                 // the front end proves "number" from source-level arithmetic
-                if (tf_get(cur, d) == SP_NUM)
+                if (tf_read_any(cur, d, res) == SP_NUM)
                     res->ret_kinds |= TF_RET_NUM;
                 else
                     res->ret_kinds |= TF_RET_OTHER;
@@ -740,7 +797,11 @@ static void type_flow_analyze(JITContext* ctx, int func_idx, bool params_numeric
 
             // numeric for-loop bookkeeping
             case OP_FOR_INIT:                                   // reads the three bound slots
+                break;
+
             case OP_TABLE_ITER_INIT:                            // borrowed table pointer
+                tf_read_any(cur, d, res);                       // table slot must be assigned
+                tf_param_tagged(cur, d, arity, res);            // iterated param: checked entry
                 break;
 
             case OP_FOR_NEXT:                                   // numeric-for entry
@@ -748,25 +809,102 @@ static void type_flow_analyze(JITContext* ctx, int func_idx, bool params_numeric
                 // taken edge
                 tf_for_d   = d;                                 // slot whose type splits per edge
                 tf_for_pre = tf_get(cur, d);                     // zero-trip exit state
+                if (tf_for_pre == SP_UNASSIGNED) tf_for_pre = SP_UNK;  // never read unwritten
                 tf_set(cur, d, SP_NUM);                          // taken state: plain counter
                 tf_for_edges = true;                            // custom cfg edges below
                 break;
             }
 
-            default: {                                          // helper-lowered ops stay checked
-                if (loop_prefix_op_writes_dest(inst->opcode))   // only writers change a slot
-                    tf_set(cur, d, SP_UNK);                      // helper results are unprovable
-                if (inst->opcode != OP_PUSH_ARG &&              // arg pushes read, never write
-                    inst->opcode != OP_STORE_GLOBAL &&          // global writes read the value slot
-                    inst->opcode != OP_TABLE_SET &&
-                    inst->opcode != OP_TABLE_SET_NUM &&
-                    inst->opcode != OP_TABLE_SET_INT &&
-                    inst->opcode != OP_TABLE_SET_KEY_STR &&
-                    inst->opcode != OP_TABLE_SET_CONST &&
-                    inst->opcode != OP_TABLE_APPEND &&
-                    inst->opcode != OP_POP_ITER &&
-                    inst->opcode != OP_POP_TABLE_ITER)
-                    res->ok = false;                            // anything else: strict tier rejects
+            case OP_TABLE_ITER_NEXT: {                          // table-iteration entry
+                tf_iter_d   = d;                                // element slot splits per edge
+                tf_iter_pre = tf_get(cur, d);                   // exit edge keeps the old value
+                if (tf_iter_pre == SP_UNASSIGNED) tf_iter_pre = SP_UNK;
+                tf_set(cur, d, SP_UNK);                         // body edge: element is unprovable
+                tf_iter_edges = true;                           // custom cfg edges below
+                break;
+            }
+
+            case OP_POP_ITER:                                   // iterator frame cleanup
+            case OP_POP_TABLE_ITER:
+                break;                                          // depth bookkeeping only
+
+            case OP_LOAD_GLOBAL:                                // global read: unprovable type
+                tf_set(cur, d, SP_UNK);                         // tagged values need checked paths
+                break;
+
+            case OP_STORE_GLOBAL:                               // global write
+                tf_read_any(cur, d, res);                       // stored slot must be assigned
+                break;
+
+            case OP_NEW_TABLE:                                  // fresh empty table
+            case OP_LOAD_TABLE:                                 // materialized table literal
+                tf_set(cur, d, SP_UNK);                         // a table reference
+                break;
+
+            case OP_TABLE_GET:                                  // keyed table reads
+            case OP_TABLE_GET_INT:
+            case OP_TABLE_GET_NUM:
+            case OP_TABLE_GET_CONST:
+                tf_read_any(cur, a, res);                       // table slot must be assigned
+                tf_param_tagged(cur, a, arity, res);            // table param: checked entry
+                if (inst->opcode == OP_TABLE_GET ||
+                    inst->opcode == OP_TABLE_GET_NUM)           // generic and _NUM keys are
+                    tf_read_any(cur, b, res);                   // register slots; _INT/_CONST are
+                tf_set(cur, d, SP_UNK);                         // element type is unprovable
+                break;
+
+            case OP_TABLE_GET_KEY_STR: {                        // fused prefix+number read
+                tf_read_any(cur, a, res);                       // table slot
+                tf_param_tagged(cur, a, arity, res);            // table param: checked entry
+                tf_read_any(cur, b & 0xFFFF, res);              // packed number register
+                tf_set(cur, d, SP_UNK);
+                break;
+            }
+
+            case OP_TABLE_SET:                                  // keyed table writes
+            case OP_TABLE_SET_INT:
+            case OP_TABLE_SET_NUM:
+            case OP_TABLE_SET_CONST:
+                tf_read_any(cur, d, res);                       // table slot must be assigned
+                tf_param_tagged(cur, d, arity, res);            // table param: checked entry
+                if (inst->opcode == OP_TABLE_SET ||
+                    inst->opcode == OP_TABLE_SET_NUM)           // generic and _NUM keys are
+                    tf_read_any(cur, a, res);                   // register slots; _INT/_CONST are
+                tf_read_any(cur, b, res);                       // value slot
+                break;
+
+            case OP_TABLE_SET_KEY_STR: {                        // fused prefix+number write
+                tf_read_any(cur, d, res);                       // table slot
+                tf_param_tagged(cur, d, arity, res);            // table param: checked entry
+                tf_read_any(cur, a, res);                       // value slot
+                tf_read_any(cur, b & 0xFFFF, res);              // packed number register
+                break;
+            }
+
+            case OP_TABLE_APPEND:                               // positional append
+                tf_read_any(cur, d, res);                       // table slot
+                tf_param_tagged(cur, d, arity, res);            // table param: checked entry
+                tf_read_any(cur, a, res);                       // value slot
+                break;
+
+            case OP_PUSH_ARG:                                   // arg push onto the vm stack
+                tf_read_any(cur, d, res);                       // pushed slot must be assigned
+                if (!tf_push_feeds_math_builtin(chunk, pc, end))   // math.* takes plain numbers,
+                    tf_param_tagged(cur, d, arity, res);           // other builtins may not
+                break;
+
+            case OP_CALL_BUILTIN:                               // builtin dispatch
+            case OP_ASYNC_CALL_BUILTIN:
+                tf_set(cur, d, SP_UNK);                         // builtin results are unprovable
+                break;
+
+            case OP_CALL:                                       // many-arg coroutine call
+            case OP_ASYNC_CALL:                                 // pending future capture
+                tf_set(cur, d, SP_UNK);                         // result is unprovable
+                break;
+
+            default: {                                          // anything else: strict tier rejects
+                res->ok = false;
                 break;
             }
         }
@@ -781,6 +919,12 @@ static void type_flow_analyze(JITContext* ctx, int func_idx, bool params_numeric
             tf_set(cur, tf_for_d, tf_for_pre);                   // zero-trip keeps the old value
             tf_edge(start, end, exit_tgt, in, reached, in_wl, wl, &wl_top, cur);  // pre-state
             tf_set(cur, tf_for_d, tf_for_post);                  // edges consumed; restore for tidiness
+        } else if (tf_iter_edges) {                             // TABLE_ITER_NEXT splits its edges:
+            tf_edge(start, end, pc + 1, in, reached, in_wl, wl, &wl_top, cur);    // body: element in d
+            SPType tf_iter_post = tf_get(cur, tf_iter_d);        // body state of the element
+            tf_set(cur, tf_iter_d, tf_iter_pre);                 // exit keeps the previous value
+            tf_edge(start, end, target, in, reached, in_wl, wl, &wl_top, cur);    // exhausted edge
+            tf_set(cur, tf_iter_d, tf_iter_post);                // edges consumed; restore
         } else if (target >= 0) {                               // this is a branch
             tf_edge(start, end, target, in, reached, in_wl, wl, &wl_top, cur);
             if (!tf_is_terminator(inst->opcode))                // conditional: fallthrough too
@@ -838,7 +982,7 @@ static void type_flow_analyze(JITContext* ctx, int func_idx, bool params_numeric
 // infers how a function returns its value; false on mixed or missing kinds
 static bool infer_return_type(JITContext* ctx, int func_idx, JitReturnType* out) {
     TypeFlowResult res;
-    type_flow_analyze(ctx, func_idx, false, NULL, &res);        // params unproven, callees unknown
+    type_flow_analyze(ctx, func_idx, false, NULL, &res, NULL);  // params unproven, callees unknown
     if (!res.saw_return) return false;                          // no return reached at all
     if (res.ret_kinds & TF_RET_OTHER) {                         // unprovable value: runtime check
         *out = JIT_RET_ANY;
@@ -2081,7 +2225,7 @@ bool jit_analyze(JITContext* ctx) {
         for (int i = 1; i < n; i++) {
             if (!ctx->pure[i]) continue;                         // only pure fns hold the contract
             TypeFlowResult res;
-            type_flow_analyze(ctx, i, true, numret, &res);       // numeric-args contract
+            type_flow_analyze(ctx, i, true, numret, &res, NULL); // numeric-args contract
             bool now = res.saw_return && res.ret_kinds == TF_RET_NUM;   // every return is numeric
             if (now != numret[i]) {
                 numret[i] = now;                                 // contract verdict changed
@@ -2092,8 +2236,16 @@ bool jit_analyze(JITContext* ctx) {
     for (int i = 0; i < n; i++) {
         if (!ctx->pure[i]) { ctx->strict_pure[i] = false; continue; }
         TypeFlowResult res;
-        type_flow_analyze(ctx, i, true, numret, &res);           // final verdict with stable callees
+        int range = ctx->range_end[i] - ctx->range_start[i];     // pcs in this body
+        uint8_t* chk = NULL;                                     // per-pc fallback marks
+        if (range > 0) chk = (uint8_t*)calloc((size_t)range, 1);// strict verdict records them
+        type_flow_analyze(ctx, i, true, numret, &res, chk);      // final verdict with stable callees
         ctx->strict_pure[i] = res.ok;
+        if (ctx->strict_pure[i]) {
+            ctx->strict_checked[i] = chk;                        // emitter consumes the marks
+        } else {
+            free(chk);                                           // not strict: no marks needed
+        }
         if (ctx->strict_pure[i] && ctx->return_type[i] == JIT_RET_ANY) {
             if      (res.ret_kinds == TF_RET_NUM)  ctx->return_type[i] = JIT_RET_NUMBER;  // numeric return proven
             else if (res.ret_kinds == TF_RET_BOOL) ctx->return_type[i] = JIT_RET_BOOL;   // bool return proven

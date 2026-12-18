@@ -187,6 +187,7 @@ JITContext* jit_create(BytecodeChunk* chunk) {
     ctx->pure         = (bool*)calloc(n, sizeof(bool));          // per-fn fast-tier flag
     ctx->basic        = (bool*)calloc(n, sizeof(bool));          // per-fn basic-tier flag
     ctx->strict_pure  = (bool*)calloc(n, sizeof(bool));          // per-fn strict numeric purity
+    ctx->strict_checked = (uint8_t**)calloc(n, sizeof(uint8_t*)); // per-fn strict fallback marks
     ctx->has_native   = (bool*)calloc(n, sizeof(bool));          // per-fn: code emitted?
     ctx->can_suspend  = (bool*)calloc(n, sizeof(bool));           // per-fn: may await transitively
     ctx->range_start  = (int*) calloc(n, sizeof(int));           // per-fn first pc
@@ -196,6 +197,7 @@ JITContext* jit_create(BytecodeChunk* chunk) {
     ctx->return_type  = (JitReturnType*)calloc(n, sizeof(JitReturnType));  // per-fn return kind
 
     if (!ctx->pure || !ctx->basic || !ctx->strict_pure ||        // verify allocations
+        !ctx->strict_checked ||
         !ctx->has_native || !ctx->can_suspend ||
         !ctx->range_start || !ctx->range_end || !ctx->func_table ||
         !ctx->many_table || !ctx->return_type) {
@@ -490,6 +492,9 @@ void jit_destroy(JITContext* ctx) {
     }
     free(ctx->pure);                                             // free fast-tier flags
     free(ctx->basic);                                            // free basic-tier flags
+    if (ctx->strict_checked)                                      // free per-fn fallback marks
+        for (int i = 0; i < ctx->func_count; i++) free(ctx->strict_checked[i]);
+    free(ctx->strict_checked);                                    // free the mark table itself
     free(ctx->strict_pure);                                      // free strict-purity flags
     free(ctx->has_native);                                       // free native flags
     free(ctx->can_suspend);                                      // free await-reachability flags

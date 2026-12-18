@@ -227,6 +227,7 @@ typedef struct X86FuncEmitState {
     bool             is_pure;                                        // true: strictly numeric (optimized emit); false: use checked base path
     bool             basic_mode;                                     // true: standard-opcode tier (refcounted slot stores)
     bool             needs_cleanup;                                  // slots can hold mortal refs at exits
+    const uint8_t*   tf_checked;                                     // per-pc TF_CHK_* marks (strict fallbacks), or NULL
     int              ret_slot;                                       // frame slot staging the return value
     int              pair_slot;                                      // frame slot pair for fused set args
     int              vm_slot;                                        // hoisted ctx->vm frame slot, or -1
@@ -312,6 +313,13 @@ typedef struct X86FuncEmitState {
     bool             did_flush;                                      // handler already flushed / snapped the cache
     bool             prefer_xmm0;                                    // next op returns into this dest (xmm0 hint)
 } X86FuncEmitState;
+
+// true when the cfg type flow could not prove this pc's operands are plain
+// numbers: the strict tier must emit the checked base path for this instruction
+static inline bool x86_tf_needs_check(const X86FuncEmitState* st, uint8_t bits) {
+    return st->is_pure && st->tf_checked != NULL &&
+           (st->tf_checked[st->pc - st->start] & bits) != 0;
+}
 
 // per-instruction loop body emit state, shared by every loop category handler
 typedef struct X86LoopBodyState {

@@ -81,10 +81,22 @@ static uint32_t hash_value_key(Value key) {
     return 0;                                                 // fallback for unhashable types
 }
 
+// a raw double NaN that escaped MAKE_NUMBER canonicalization: QNAN bits are
+// set, the tag field is empty, and it is not the canonical none value; the
+// jit strict tier can produce such bits in frame slots (raw divsd results)
+#define RAW_NAN_KEY(v) ((((v) & QNAN) == QNAN) &&               \
+                        ((v) != MAKE_QNAN(TAG_NONE)) &&         \
+                        (((v) >> TAG_SHIFT) & TAG_MASK) == TAG_NONE)
+
 // compare two values for key equality
 bool key_equal(Value a, Value b) {
     if (IS_NAN(a) && IS_NAN(b)) return false;                  // nan never equals nan for keys
     if (IS_NAN(a) || IS_NAN(b)) return false;                  // one is nan, not equal
+    // raw uncanonicalized NaN doubles (QNAN bits set, empty tag field, not
+    // none): the jit strict tier keeps division results as raw divsd doubles
+    // and table keys can carry those bits; they must never match as keys,
+    // exactly like canonical TAG_NAN values, or NaN-keyed tables compare equal
+    if (RAW_NAN_KEY(a) || RAW_NAN_KEY(b)) return false;        // raw nan key: never equal
     if (IS_STRING(a) && IS_STRING(b)) {
         StringObject* sa = AS_STRING(a);                       // unwrap first string
         StringObject* sb = AS_STRING(b);                       // unwrap second string

@@ -358,7 +358,8 @@ void x86_func_emit_arith(X86FuncEmitState* st) {
         func_emit_logical(st);
         return;
     }
-    if (!st->is_pure) {                                              // non-strict-pure: checked base path
+    if (!st->is_pure ||                                              // non-strict-pure: checked base path
+        x86_tf_needs_check(st, TF_CHK_A | TF_CHK_B | TF_CHK_D)) {    // unproven operand: same fallback
         func_emit_arith_base(st);
         return;
     }
