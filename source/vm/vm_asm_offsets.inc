@@ -55,10 +55,10 @@
     .equ CF_caller_regs,    24
     .equ CF_SIZE,            32
 
-    # FunctionInfo (40 bytes)
+    # FunctionInfo
     .equ FN_address,        8      # re-probed round 9
     .equ FN_max_registers, 20
-    .equ FN_SIZE,           40
+    .equ FN_SIZE,           64
 
     # StringObject
     .equ STR_hash,          8
@@ -129,6 +129,12 @@
     .equ TIC_SIZE,            32
 
     .equ VM_builtin_async,   0x8274
+    # asm-kernel loop-index cache flags (byte; vm.h VM.asm_for_flags)
+# ifdef APEX_JIT_ENABLED
+    .equ VM_asm_for_flags,  91136
+# else
+    .equ VM_asm_for_flags,  91128
+# endif
 # constant mirror and builtin caches (appended vm fields)
     .equ VM_const_value_cache,  91064
     .equ VM_const_str_cache,    91072

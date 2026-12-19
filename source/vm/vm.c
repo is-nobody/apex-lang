@@ -172,6 +172,10 @@ bool vm_execute(VM* vm, BytecodeChunk* chunk) {
             if (vm->jit) jit_set_vm(vm->jit, vm);         // back-pointer for numeric-for reseed
         }
 #endif
+#if APEX_JIT_ENABLED && APEX_ASM_MATH_KERNEL
+        // align the asm dispatcher with the new jit state
+        vm_asm_set_jit_gates(vm->jit != NULL);
+#endif
 
         int needed_regs = chunk->functions[0].max_registers;  // registers needed by main function
         if (needed_regs < REGISTER_INITIAL_SIZE) {
@@ -259,6 +263,7 @@ bool vm_execute(VM* vm, BytecodeChunk* chunk) {
 
 // the plain c interpreter: the classic computed-goto dispatch loop
 static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
+
     static void* dispatch_table[] = {
         [OP_MOVE]               = &&OP_MOVE_LABEL,
         [OP_LOAD_CONST]         = &&OP_LOAD_CONST_LABEL,

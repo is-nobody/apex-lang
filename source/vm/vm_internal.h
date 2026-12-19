@@ -113,6 +113,11 @@ bool vm_asm_jit_call_2(VM* vm, int func_idx, int dest_reg, Value a1, Value a2);
 bool vm_asm_jit_call_many(VM* vm, int func_idx, int dest_reg, int arg_count);
 #endif
 
+#if APEX_JIT_ENABLED && APEX_ASM_MATH_KERNEL
+// swaps the asm dispatcher's gate-affected opcode slots
+void vm_asm_set_jit_gates(bool jit_active);
+#endif
+
 // builds the per-chunk boxed-constant and interned-string mirrors (see vm.h)
 void vm_fill_const_caches(VM* vm, BytecodeChunk* chunk);
 

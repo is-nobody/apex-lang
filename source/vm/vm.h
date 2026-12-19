@@ -177,6 +177,9 @@ struct VM {
 
     // always &iterator_stack[iterator_depth]
     ForIter* iterator_top;
+
+    // asm-kernel loop-index cache state
+    uint8_t asm_for_flags;
 };
 
 // recompute the cached active-loop pointer after any iterator_depth change

@@ -215,7 +215,13 @@ typedef struct {
     int max_registers;           // max registers used
     char** local_names;          // local variable names for debugging (debug info)
     bool is_async;               // true when declared with 'async function'
+    char stride_pad[24];         // pads the record to 64 bytes: the asm kernel
+                                 // scales function indexes with a single shift
+                                 // instead of an imul on the call hot path
 } FunctionInfo;
+
+// the asm kernel's FN_SIZE constant must track this padding
+_Static_assert(sizeof(FunctionInfo) == 64, "asm vm FN_SIZE expects 64-byte records");
 
 // hash table entry for fast string interning lookup
 typedef struct StringHashEntry {

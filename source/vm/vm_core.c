@@ -56,6 +56,22 @@ void vm_tls_restore(VM* prev) {
     tls_cycle_vm = prev;
 }
 
+#if APEX_ASM_MATH_KERNEL && APEX_JIT_ENABLED
+// live dispatch table and gate pair list exported by the asm kernel
+extern unsigned long vm_asm_opcode_table[];
+extern const long vm_asm_gate_pairs[];   // {opcode, gated, ungated}, -1 terminated
+
+// points the asm dispatcher's gate-affected opcode slots
+void vm_asm_set_jit_gates(bool jit_active) {
+    for (int i = 0; vm_asm_gate_pairs[3 * i] >= 0; i++) {
+        long op = vm_asm_gate_pairs[3 * i];
+        vm_asm_opcode_table[op] = jit_active
+            ? (unsigned long)vm_asm_gate_pairs[3 * i + 1]
+            : (unsigned long)vm_asm_gate_pairs[3 * i + 2];
+    }
+}
+#endif
+
 // forward decl for the recursive table-literal materializer
 Table* const_table_materialize(BytecodeChunk* chunk, Constant* c);
 
