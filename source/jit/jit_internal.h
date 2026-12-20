@@ -59,6 +59,41 @@ typedef enum {
     JIT_LOOP_COND_ENTER  = 3,  // arbitrary entry pc; body exits via JUMP_IF_FALSE past back edge
 } JitLoopKind;
 
+// gpr integer-loop plan: a straight-line, table-free, call-free loop body whose
+// arithmetic is provably integer-only, lowered entirely into general-purpose
+// registers (no xmm mixing). the runtime gate (jit_gpr_loop_gate) replays this
+// plan on the live register values to prove the whole execution stays inside
+// the exactly-representable integer range before the variant is entered.
+#define JIT_GPR_MAX_OPS   24    // max recorded body value ops
+#define JIT_GPR_MAX_SLOTS 6     // max pocket-mapped slots (incl. counter/bound)
+#define JIT_GPR_BAD_IDX   0xFF  // "no slot" marker inside plan tables
+#define JIT_GPR_MIN_TRIPS 4096  // below this trip count the gate costs more than it saves
+
+typedef struct JitGprLoopOp {
+    uint8_t op;       // opcode of the body instruction
+    uint8_t d;        // plan-slot index of operands[0], or JIT_GPR_BAD_IDX
+    uint8_t a;        // plan-slot index of operands[1], or JIT_GPR_BAD_IDX
+    uint8_t b;        // plan-slot index of operands[2], or JIT_GPR_BAD_IDX
+    int32_t imm;      // immediate operand (loads / imm arithmetic)
+} JitGprLoopOp;
+
+typedef struct JitGprLoopPlan {
+    uint8_t built;      // plan successfully built (emitter succeeded once)
+    uint8_t kind;       // 0: numeric-for, 1: condition reg-reg, 2: condition imm
+    uint8_t n_slots;    // participating slots below
+    uint8_t n_ops;      // recorded body ops (after dead-store elimination)
+    uint8_t counter_idx;  // plan-slot index of the numeric-for counter, or BAD_IDX
+    uint8_t bound_idx;    // plan-slot index of the bound slot, or BAD_IDX (imm)
+    uint8_t walker_idx;   // plan-slot index of the condition walker, or BAD_IDX
+    uint8_t entry_op;     // entry compare opcode (condition kinds)
+    int32_t step_imm;     // numeric-for literal step (0: none)
+    int32_t bound_imm;    // immediate bound (condition imm kind)
+    int16_t slope;        // condition walker's constant per-iteration stride (0: numeric-for)
+    uint8_t slots[JIT_GPR_MAX_SLOTS];   // bytecode slot ids, pocket order
+    uint8_t live_in[JIT_GPR_MAX_SLOTS]; // 1: slot is loop live-in (gate-checked + seeded)
+    JitGprLoopOp ops[JIT_GPR_MAX_OPS];  // body ops in pc order
+} JitGprLoopPlan;
+
 // how a live-in slot is validated before the native loop runs
 typedef enum {
     JIT_SLOT_NUM = 0,       // must satisfy IS_NUMBER at loop entry
@@ -168,6 +203,12 @@ typedef struct {
     int   vec_src_n;                                  // number of simd source tables
     void (*native_fn_slow)(uint64_t*, uint64_t*);     // slow-path entry (base arith), NULL if not emitted
     void (*native_fn_slow_neg)(uint64_t*, uint64_t*); // slow-path entry for negative step
+
+    // gpr integer variant: all-integer straight-line bodies running in gprs;
+    // selected by jit_gpr_loop_gate only after the simd variant declined
+    JitGprLoopPlan gpr;                                // static plan shared by gate + emitter
+    void (*native_fn_gpr)(uint64_t*, uint64_t*);       // gpr entry (positive literal step / condition)
+    void (*native_fn_gpr_neg)(uint64_t*, uint64_t*);   // gpr entry for negative literal step
 } JitLoopInfo;
 
 // backend interface, declared before JITContext so the context can hold a pointer back to it
@@ -182,6 +223,8 @@ typedef struct JitBackend {
                            int step_sign, void** out_fn);                               // optional slow-path loop emitter (NULL if unsupported)
     bool (*emit_loop_vec)(JITContext* ctx, CodeBuf* cb, JitLoopInfo* info,
                           void** out_fn);                                                // optional simd vectorization emitter (NULL if unsupported)
+    bool (*emit_loop_gpr)(JITContext* ctx, CodeBuf* cb, JitLoopInfo* info,
+                          int step_sign, void** out_fn);                                  // optional gpr integer-loop emitter (NULL if unsupported)
 
     void* (*alloc_exec)(size_t size);          // os executable-memory allocation (mmap / VirtualAlloc)
     void  (*free_exec)(void* p, size_t size);  // release a region returned by alloc_exec
@@ -237,6 +280,7 @@ extern const JitBackend jit_backend_x86_64;
 
 // runs the full analysis pipeline on the chunk: function ranges, purity fixpoint, return kinds, loop candidates
 bool jit_analyze(JITContext* ctx);
+
 
 // appends one byte to the code buffer
 static inline void emit_u8 (CodeBuf* b, uint8_t  v) { b->buf[b->len++] = v; }

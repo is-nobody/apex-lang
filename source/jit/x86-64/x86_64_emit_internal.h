@@ -506,6 +506,9 @@ void x86_loop_stage_consts(JITContext* ctx, JitLoopInfo* info, int body_start,
                            int body_end, const int* extra_reserved, int n_extra);
 bool x86_64_emit_numeric_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
                               JitLoopInfo* info, int step_sign, bool is_pure, void** out_fn);
+// gpr integer-loop variant (values live in gprs end to end; gate-checked at entry)
+bool x86_64_emit_numeric_loop_gpr(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
+                                  JitLoopInfo* info, int step_sign, void** out_fn);
 bool x86_64_emit_loop_slow(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
                            JitLoopInfo* info, int step_sign, void** out_fn);
 bool x86_64_emit_table_iter_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,

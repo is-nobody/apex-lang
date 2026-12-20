@@ -292,6 +292,8 @@ JITContext* jit_create(BytecodeChunk* chunk) {
         info->native_fn_slow     = NULL;                         // clear slow-path entries too
         info->native_fn_slow_neg = NULL;
         info->native_fn_vec      = NULL;                         // simd variant, if any
+        info->native_fn_gpr      = NULL;                         // gpr integer variant, if any
+        info->native_fn_gpr_neg  = NULL;
         info->vec_entries        = 0;                            // runtime selection counters
         info->vec_bails          = 0;
         info->vec_dst_tbl         = -1;
@@ -419,6 +421,50 @@ JITContext* jit_create(BytecodeChunk* chunk) {
             }
         }
 
+        // gpr integer variant: straight-line integer bodies lowered fully into general-purpose registers
+        if (be->emit_loop_gpr && !info->vec_only &&
+            (info->kind == JIT_LOOP_NUMERIC_FOR || info->kind == JIT_LOOP_CONDITION)) {
+            bool gpr_want_pos = (info->kind == JIT_LOOP_CONDITION) || info->step_sign > 0;
+            bool gpr_want_neg = info->kind == JIT_LOOP_NUMERIC_FOR && info->step_sign < 0;
+            void* gpr_pos = NULL;
+            void* gpr_neg = NULL;
+            if (gpr_want_pos && be->emit_loop_gpr(ctx, &cb, info, +1, &gpr_pos)) {
+                info->native_fn_gpr = (void (*)(uint64_t*, uint64_t*))gpr_pos;
+                any = true;
+                if (jit_trace_enabled())
+                    fprintf(stderr, "[jit] loop #%d pc=%d gpr integer variant compiled (step=%+d)\n",
+                            i, info->entry_pc,
+                            info->kind == JIT_LOOP_CONDITION ? 0 : +1);
+#if defined(APEX_JIT_TRACE_BUILD) && APEX_JIT_TRACE_BUILD
+                if (jit_trace_enabled()) {
+                    char lbl[96];
+                    snprintf(lbl, sizeof(lbl),
+                             "; === loop %d @pc=%d kind=%s GPR integer variant ===",
+                             i, info->entry_pc, jit_trace_loop_kind(info->kind));
+                    size_t off = (size_t)((uint8_t*)info->native_fn_gpr - ctx->code);
+                    jit_disasm_dump(lbl, ctx->code + off, cb.len - off);
+                }
+#endif
+            }
+            if (gpr_want_neg && be->emit_loop_gpr(ctx, &cb, info, -1, &gpr_neg)) {
+                info->native_fn_gpr_neg = (void (*)(uint64_t*, uint64_t*))gpr_neg;
+                any = true;
+                if (jit_trace_enabled())
+                    fprintf(stderr, "[jit] loop #%d pc=%d gpr integer variant compiled (step=%+d)\n",
+                            i, info->entry_pc, -1);
+#if defined(APEX_JIT_TRACE_BUILD) && APEX_JIT_TRACE_BUILD
+                if (jit_trace_enabled()) {
+                    char lbl[96];
+                    snprintf(lbl, sizeof(lbl),
+                             "; === loop %d @pc=%d kind=%s GPR integer variant (neg step) ===",
+                             i, info->entry_pc, jit_trace_loop_kind(info->kind));
+                    size_t off = (size_t)((uint8_t*)info->native_fn_gpr_neg - ctx->code);
+                    jit_disasm_dump(lbl, ctx->code + off, cb.len - off);
+                }
+#endif
+            }
+        }
+
         if (!any) continue;                                      // emit failed, mark unusable
         ctx->compiled_count++;                                   // count successful
     }
@@ -434,7 +480,8 @@ JITContext* jit_create(BytecodeChunk* chunk) {
         int native_loops = 0;
         for (int i = 0; i < ctx->loop_count; i++)
             if (ctx->loops[i].native_fn || ctx->loops[i].native_fn_neg ||
-                ctx->loops[i].native_fn_vec) native_loops++;
+                ctx->loops[i].native_fn_vec || ctx->loops[i].native_fn_gpr ||
+                ctx->loops[i].native_fn_gpr_neg) native_loops++;
         fprintf(stderr, "[jit] ready: %d native function(s), %d native loop(s)\n",
                 ctx->compiled_count - native_loops, native_loops);
     }
@@ -446,7 +493,8 @@ JITContext* jit_create(BytecodeChunk* chunk) {
             for (int i = 0; i < chunk->code_count; i++) ctx->pc_to_loop[i] = -1;  // default: not a loop
             for (int i = 0; i < ctx->loop_count; i++) {
                 if (!ctx->loops[i].native_fn && !ctx->loops[i].native_fn_neg &&
-                    !ctx->loops[i].native_fn_vec) continue;       // skip failed emits
+                    !ctx->loops[i].native_fn_vec && !ctx->loops[i].native_fn_gpr &&
+                    !ctx->loops[i].native_fn_gpr_neg) continue;       // skip failed emits
                 ctx->pc_to_loop[ctx->loops[i].entry_pc] = i;     // entry pc -> loop index
                 if (ctx->loops[i].kind == JIT_LOOP_COND_ENTER) {
                     ctx->pc_to_loop[ctx->loops[i].back_edge_pc] = i;
@@ -774,7 +822,152 @@ Table* jit_vec_jam_build_row(Table* base, int64_t j0, int64_t k_start0,
     return row;
 }
 
-// runs a compiled loop natively if its entry pc matches and all guards pass
+// runs a compiled loop natively if its entry pc matches
+#define JIT_GPR_INT_LIMIT 9007199254740992.0                     // 2^53
+
+// true when the raw value is a number holding an integer in [-2^53, 2^53]
+static bool jit_gpr_int_value(uint64_t raw, int64_t* out) {
+    Value v = raw;
+    if (!IS_NUMBER(v)) return false;                              // tagged / none / nan-boxed
+    double d = AS_NUMBER(v);
+    if (!(d >= -JIT_GPR_INT_LIMIT && d <= JIT_GPR_INT_LIMIT)) return false;  // rejects nan/inf too
+    int64_t i = (int64_t)d;
+    if ((double)i != d) return false;                             // fractional: not an integer
+    *out = i;
+    return true;
+}
+
+// runtime gate for the gpr integer-loop variant
+static bool jit_gpr_loop_gate(JitLoopInfo* info, uint64_t* regs,
+                              int frame_size, int* out_sign) {
+    const JitGprLoopPlan* p = &info->gpr;
+    if (!p->built) return false;
+    *out_sign = 1;
+
+    int64_t vals[JIT_GPR_MAX_SLOTS];
+    for (int i = 0; i < p->n_slots; i++) {                        // (a) live-in integrality
+        if (!p->live_in[i]) { vals[i] = 0; continue; }
+        int s = p->slots[i];
+        if (s < 0 || s >= frame_size) return false;
+        if (!jit_gpr_int_value(regs[s], &vals[i])) return false;
+    }
+
+    int64_t T;                                                    // (b) exact trip count
+    if (p->kind == 0) {                                           // numeric-for
+        int64_t start = vals[p->counter_idx];
+        int64_t end   = vals[p->bound_idx];
+        int64_t step  = 0;
+        if (info->for_step_reg < 0 || info->for_step_reg >= frame_size) return false;
+        if (!jit_gpr_int_value(regs[info->for_step_reg], &step)) return false;
+        if (step == 0 || step != (int64_t)p->step_imm) return false;  // runtime step must match
+        *out_sign = (step > 0) ? 1 : -1;                          // the emitted literal
+        if (step > 0) {
+            if (end < start) return false;                        // zero trips: double tier runs it
+            T = (end - start) / step + 1;
+        } else {
+            if (end > start) return false;
+            T = (start - end) / (-step) + 1;
+        }
+    } else {                                                      // condition loop
+        int64_t w0    = vals[p->walker_idx];
+        int64_t bound = (p->kind == 1) ? vals[p->bound_idx] : (int64_t)p->bound_imm;
+        int64_t s     = p->slope;
+        if (s == 0) return false;
+        switch ((Opcode)p->entry_op) {
+            case OP_JUMP_IF_GTE: case OP_JUMP_IF_GTE_IMM:         // run while w <  bound
+                if (s < 0) return false;                          // walker runs away: unbounded
+                if (w0 >= bound) return false;                    // zero trips
+                T = (bound - w0 + s - 1) / s;                     // ceil((bound - w0) / s)
+                break;
+            case OP_JUMP_IF_GT: case OP_JUMP_IF_GT_IMM:           // run while w <= bound
+                if (s < 0) return false;
+                if (w0 > bound) return false;
+                T = (bound - w0) / s + 1;
+                break;
+            case OP_JUMP_IF_LTE: case OP_JUMP_IF_LTE_IMM:         // run while w >  bound
+                if (s > 0) return false;
+                if (w0 <= bound) return false;
+                T = (w0 - bound - 1) / (-s) + 1;
+                break;
+            case OP_JUMP_IF_LT: case OP_JUMP_IF_LT_IMM:           // run while w >= bound
+                if (s > 0) return false;
+                if (w0 < bound) return false;
+                T = (w0 - bound) / (-s) + 1;
+                break;
+            default:
+                return false;
+        }
+    }
+    if (T < JIT_GPR_MIN_TRIPS) return false;                      // short loop: not worth the gate
+
+    // (c) whole-run range proof
+    {
+        __int128 series[6][JIT_GPR_MAX_SLOTS];
+        int n = p->n_slots;
+        for (int i = 0; i < n; i++) series[0][i] = vals[i];        // pass 0 starts at the live-ins
+        for (int k = 0; k < 6; k++) {
+            __int128 cur[JIT_GPR_MAX_SLOTS];
+            for (int i = 0; i < n; i++) cur[i] = (k == 0) ? vals[i] : series[k - 1][i];
+            if (p->kind == 0)                                     // counter = start + k*step
+                cur[p->counter_idx] = (__int128)vals[p->counter_idx] +
+                                      (__int128)k * p->step_imm;
+            for (int j = 0; j < p->n_ops; j++) {                  // replay one iteration
+                const JitGprLoopOp* o = &p->ops[j];
+                __int128* vd = &cur[o->d];
+                __int128 va = (o->a != JIT_GPR_BAD_IDX) ? cur[o->a] : 0;
+                __int128 vb = (o->b != JIT_GPR_BAD_IDX) ? cur[o->b] : 0;
+                switch ((Opcode)o->op) {
+                    case OP_LOAD_NUM_IMM: case OP_LOAD_NUM: case OP_LOAD_CONST:
+                        *vd = o->imm; break;
+                    case OP_MOVE: *vd = va; break;
+                    case OP_NEG:  *vd = -va; break;
+                    case OP_ADD:  *vd = va + vb; break;
+                    case OP_SUB:  *vd = va - vb; break;
+                    case OP_ADD_IMM: *vd = va + o->imm; break;
+                    case OP_SUB_IMM: *vd = va - o->imm; break;
+                    case OP_INC: *vd = *vd + 1; break;
+                    case OP_DEC: *vd = *vd - 1; break;
+                    default: return false;
+                }
+            }
+            for (int i = 0; i < n; i++) series[k][i] = cur[i];
+        }
+
+        __int128 limit = (__int128)1 << 53;                       // exact-representable bound
+        for (int i = 0; i < n; i++) {                             // newton differences at k = 0
+            __int128 d0 = series[0][i];
+            __int128 d1 = series[1][i] - series[0][i];
+            __int128 d2 = series[2][i] - 2 * series[1][i] + series[0][i];
+            __int128 d3 = series[3][i] - 3 * series[2][i] + 3 * series[1][i] - series[0][i];
+            __int128 d4 = series[4][i] - 4 * series[3][i] + 6 * series[2][i]
+                        - 4 * series[1][i] + series[0][i];
+            if (d4 != 0) return false;                            // not degree <= 3: reject
+            __int128 ad[4] = { (d0 < 0) ? -d0 : d0, (d1 < 0) ? -d1 : d1,
+                               (d2 < 0) ? -d2 : d2, (d3 < 0) ? -d3 : d3 };
+            // bound = sum_j C(T, j) * |d_j| must stay <= 2^53; k <= T covers
+            // every value the loop materializes (condition walkers included)
+            __int128 bound = 0;
+            for (int j = 0; j < 4; j++) {
+                if (ad[j] == 0) continue;
+                __int128 binom;                                   // C(T, j)
+                if (j == 0)      binom = 1;
+                else if (j == 1) binom = T;
+                else if (j == 2) binom = ((__int128)T * (T - 1)) / 2;
+                else {                                            // C(T,3): detect overflow first
+                    __int128 c2 = ((__int128)T * (T - 1)) / 2;
+                    if (c2 > (((__int128)1 << 120) / (T < 3 ? 1 : T - 2)))
+                        return false;                             // binomial overflows: bound blows up
+                    binom = c2 * (T < 3 ? 0 : T - 2) / 3;
+                }
+                if (binom > limit / ad[j]) return false;          // term alone exceeds the limit
+                bound += binom * ad[j];                           // term <= limit: no overflow
+                if (bound > limit) return false;
+            }
+        }
+    }
+    return true;
+}
+
 JitLoopResult jit_try_native_loop(JITContext* ctx, int pc, uint64_t* regs,
                                   int frame_size, int* exit_pc) {
     if (!ctx || !ctx->pc_to_loop) return JIT_LOOP_NOT_APPLICABLE;   // no jit, no loops
@@ -1008,6 +1201,28 @@ JitLoopResult jit_try_native_loop(JITContext* ctx, int pc, uint64_t* regs,
         }
     }
 
+    // gpr integer variant: tried after simd declined and before the scalar double entries
+    if (info->native_fn_gpr || info->native_fn_gpr_neg) {
+        static int gpr_env_state = -1;                          // lazy env lookup, once per process
+        if (gpr_env_state < 0) {
+            const char* gpr_env = getenv("APEX_GPR");
+            gpr_env_state = (gpr_env && gpr_env[0] == '0' && gpr_env[1] == '\0') ? 0 : 1;
+        }
+        int gpr_sign = 1;
+        if (gpr_env_state && jit_gpr_loop_gate(info, regs, frame_size, &gpr_sign)) {
+            void* gfn = (info->kind == JIT_LOOP_NUMERIC_FOR)
+                      ? ((gpr_sign > 0) ? (void*)info->native_fn_gpr
+                                        : (void*)info->native_fn_gpr_neg)
+                      : (void*)info->native_fn_gpr;
+            if (gfn) {
+                chosen_fn = (void (*)(uint64_t*, uint64_t*))gfn;
+                if (jit_trace_enabled())
+                    fprintf(stderr, "[jit] gpr pc=%d kind=%s integer gate passed (sign=%+d)\n",
+                            pc, jit_trace_loop_kind(info->kind), gpr_sign);
+            }
+        }
+    }
+
     uint64_t* globals_base = ctx->vm ? (uint64_t*)((VM*)ctx->vm)->globals : NULL;  // vm globals array
     chosen_fn(regs, globals_base);                                  // run the compiled loop
     *exit_pc = info->exit_pc;
@@ -1040,5 +1255,6 @@ bool jit_loop_at(JITContext* ctx, int pc) {
     if (li < 0) return false;                                     // pc is not a loop entry
     JitLoopInfo* info = &ctx->loops[li];
     return info->native_fn != NULL || info->native_fn_neg != NULL ||  // has native code
-           info->native_fn_vec != NULL;                              // simd-only loop counts
+           info->native_fn_vec != NULL ||                             // simd-only loop counts
+           info->native_fn_gpr != NULL || info->native_fn_gpr_neg != NULL;  // gpr-only loops count
 }

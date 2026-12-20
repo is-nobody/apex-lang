@@ -474,8 +474,7 @@ static inline void x86_emit_mov_r64_imm32(CodeBuf* b, int dst, uint64_t v) {
 // mov r64, imm32: shortest form for the value
 static inline void x86_emit_mov_r64_imm_short(CodeBuf* b, int dst, int64_t v) {
     if (v == 0) {                                             // zero: xor reg, reg (2-3 bytes)
-        uint8_t rex = ((dst >= 8) ? 0x41 : 0);                // rex.b for r8-r15
-        if (rex) emit_u8(b, rex);
+        if (dst >= 8) emit_u8(b, 0x45);                       // rex.r + rex.b: both fields
         emit_u8(b, 0x31);                                     // xor r32, r32
         emit_u8(b, 0xC0 | ((dst & 7) << 3) | (dst & 7));
         return;

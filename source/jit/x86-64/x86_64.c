@@ -52,6 +52,14 @@ static bool backend_emit_loop_vec(JITContext* ctx, CodeBuf* cb, JitLoopInfo* inf
     return x86_64_emit_vectorized_loop(APEX_X86_64_ABI, ctx, cb, info, out_fn);  // pool before loops
 }
 
+// adapter: forwards to the gpr integer-loop emitter
+static bool backend_emit_loop_gpr(JITContext* ctx, CodeBuf* cb, JitLoopInfo* info,
+                                  int step_sign, void** out_fn) {
+    if (ctx->pool_nslots == 0)
+        x86_pool_emit(ctx, cb);                                      // no functions emitted:
+    return x86_64_emit_numeric_loop_gpr(APEX_X86_64_ABI, ctx, cb, info, step_sign, out_fn);  // pool before loops
+}
+
 // adapter: allocates executable memory through the active abi
 static void* backend_alloc_exec(size_t size) {
     return APEX_X86_64_ABI->os_alloc_exec(size);
@@ -75,6 +83,7 @@ const JitBackend jit_backend_x86_64 = {
     .emit_loop = backend_emit_loop,
     .emit_loop_slow = backend_emit_loop_slow,
     .emit_loop_vec  = backend_emit_loop_vec,
+    .emit_loop_gpr  = backend_emit_loop_gpr,
     .alloc_exec = backend_alloc_exec,
     .free_exec = backend_free_exec,
     .make_exec = backend_make_exec,

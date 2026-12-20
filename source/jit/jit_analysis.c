@@ -2125,9 +2125,25 @@ static void detect_loops_in_function(JITContext* ctx, int func_idx) {
 
             for (int p = fi - 1; p >= start && p >= fi - 8; p--) {
                 Instruction* ip = &chunk->code[p];
-                if (ip->opcode != OP_LOAD_NUM_IMM) continue;   // skip interleaved loads
                 if (ip->operands[0] != for_step_reg) continue; // not a write to step
-                int lit = ip->operands[1];
+                int lit = 0;
+                bool have_lit = false;
+                if (ip->opcode == OP_LOAD_NUM_IMM) {           // inline small integer
+                    lit = ip->operands[1];
+                    have_lit = true;
+                } else if (ip->opcode == OP_LOAD_NUM) {        // constant-pool number:
+                    int cidx = ip->operands[1];                // accept exact integers too
+                    if (cidx >= 0 && cidx < chunk->const_count &&
+                        chunk->constants[cidx].type == CONST_NUMBER) {
+                        double d = chunk->constants[cidx].number_value;
+                        if (d != 0.0 && d >= -2147483648.0 &&
+                            d <= 2147483647.0 && d == (double)(int64_t)d) {
+                            lit = (int)(int64_t)d;
+                            have_lit = true;
+                        }
+                    }
+                }
+                if (!have_lit) continue;                       // skip interleaved loads
                 if (lit > 0) step_sign = +1;
                 else if (lit < 0) step_sign = -1;
                 step_value = lit;                              // remember exact literal
