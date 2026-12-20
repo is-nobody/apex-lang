@@ -1468,12 +1468,12 @@ vm_asm_x86_64_run:
     movl   12(%rbx), %edx
     imul   $48, %edx, %edx
     add    %rdx, %rdi                          # &constants[op1]
-    mov    %rdi, %r13                          # r13 = c
-    movl   8(%r13), %r9d                       # mask
-    movl   12(%r13), %r11d                     # addend
+    mov    %rdi, %r10                          # r10 = c (r13 = dispatch table: keep)
+    movl   8(%r10), %r9d                       # mask
+    movl   12(%r10), %r11d                     # addend
     xor    %r11d, %r8d
     and    %r9d, %r8d                         # idx
-    mov    24(%r13), %rdi                      # entries
+    mov    24(%r10), %rdi                      # entries
     mov    %r8d, %eax
     imul   $12, %eax, %eax                     # idx * 12 (sign-extended below)
     movslq %eax, %rax
@@ -1484,20 +1484,20 @@ vm_asm_x86_64_run:
     movl   STR_hash(%r12), %r11d               # h again
     cmpl   %r9d, %r11d
     jne    .Lsws_default                       # hash differs
+    movslq 4(%rdi), %rdx                       # rdx = e->target, saved before idx math
     # cs = constants[e->case_const_idx].cached_str (rax/rcx/rdx scratch)
-    movslq 8(%rdi), %rdx                       # case_const_idx
+    movslq 8(%rdi), %rax                       # case_const_idx (rdx now holds target)
     mov    VM_chunk(%r14), %rcx
     mov    CHUNK_constants(%rcx), %rcx
-    imul   $48, %rdx, %rdx
-    add    %rdx, %rcx                          # &constants[case_idx]
-    mov    40(%rcx), %r13                      # r13 = cs
-    cmp    %r13, %r12
+    imul   $48, %rax, %rax
+    add    %rax, %rcx                          # &constants[case_idx]
+    mov    40(%rcx), %r11                      # r11 = cs
+    cmp    %r11, %r12
     je     .Lsws_match                         # identity
-    movl   STR_length(%r13), %r9d
+    movl   STR_length(%r11), %r9d
     cmpl   STR_length(%r12), %r9d
     jne    .Lsws_default                       # length differs
     # content compare in qword chunks (e->target saved in rdx)
-    movslq 4(%rdi), %rdx                       # save e->target in rdx
     movl   STR_length(%r12), %ecx              # len (r9d already held it)
     test   %ecx, %ecx
     jz     .Lsws_match                         # both empty: match
@@ -1505,7 +1505,7 @@ vm_asm_x86_64_run:
     ja     3f
     # 1..8: one qword, garbage tail masked away
     mov    STR_chars(%r12), %rax               # subject's first 8 bytes
-    xor    STR_chars(%r13), %rax               # diff; garbage in low bytes
+    xor    STR_chars(%r11), %rax               # diff; garbage in low bytes
     shl    $3, %ecx                            # 8*len
     neg    %ecx
     add    $64, %ecx                           # cl = 64 - 8*len
@@ -1516,19 +1516,19 @@ vm_asm_x86_64_run:
     ja     4f
     # 9..16: first and last qword, both fully in bounds
     mov    STR_chars(%r12), %rax
-    cmp    STR_chars(%r13), %rax
+    cmp    STR_chars(%r11), %rax
     jne    .Lsws_default
     mov    (STR_CHARS-8)(%r12,%rcx), %rax      # last qword of subject
-    cmp    (STR_CHARS-8)(%r13,%rcx), %rax      # last qword of case
+    cmp    (STR_CHARS-8)(%r11,%rcx), %rax      # last qword of case
     jne    .Lsws_default
     jmp    .Lsws_match
 4:  # longer: memcmp with the live scratch registers spilled
     push   %r12
-    push   %r13
+    push   %r10
     push   %rdx                                # e->target
     sub    $8, %rsp                            # align the libc call
     lea    STR_chars(%r12), %rdi
-    lea    STR_chars(%r13), %rsi
+    lea    STR_chars(%r11), %rsi
     movl   STR_length(%r12), %edx
     vzeroupper
     call   .Lfor_flush              # drop the loop cache before c code
@@ -1536,7 +1536,7 @@ vm_asm_x86_64_run:
     movabs $QNAN_BITS, %rsi                    # rsi is clobbered by the c call above
     add    $8, %rsp
     pop    %rdx
-    pop    %r13
+    pop    %r10
     pop    %r12
     movabs $QNAN_BITS, %rsi                    # restore the kernel constant
     test   %eax, %eax
@@ -1549,8 +1549,13 @@ vm_asm_x86_64_run:
     mov    (%rbx), %eax
     jmp    *(%r13,%rax,8)
 .Lsws_default:
-    # jump to c->str_switch.default_pc; r13 = c
-    movslq 16(%r13), %rdx                      # default_pc
+    # jump to c->str_switch.default_pc; reload c (r10 dead on early bails / after memcmp)
+    mov    VM_chunk(%r14), %rdi
+    mov    CHUNK_constants(%rdi), %rdi
+    movl   12(%rbx), %edx
+    imul   $48, %edx, %edx
+    add    %rdx, %rdi                          # c
+    movslq 16(%rdi), %rdx                      # default_pc
     shl    $4, %rdx
     lea    (%rbp,%rdx), %rbx  # code base cached in rbp
     mov    (%rbx), %eax
