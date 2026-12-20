@@ -196,11 +196,8 @@ vm_asm_x86_64_run:
     mov    %rbx, %rcx
     sub    %rbp, %rcx
     sar    $4, %rcx                           # pc
-    mov    %rcx, %rdx
-    shr    $6, %rdx                           # word index
-    mov    (%rax,%rdx,8), %rdx                # bitmap word
-    bt     %rcx, %rdx                         # CF = bit[pc & 63]
-    jnc    .Lop_\NAME\()_ngate                # not a loop entry: skip the call
+    bt     %rcx, (%rax)                       # memory bit-string form: the
+    jnc    .Lop_\NAME\()_ngate                # word fetch folds into the bt; not a loop entry: skip the call
     sub    $16, %rsp                          # keep the c stack 16-aligned
     mov    %rsi, (%rsp)                       # home the QNAN constant
     vzeroupper
@@ -427,8 +424,7 @@ vm_asm_x86_64_run:
     TRY_JIT_LOOP \NAME
     movl   4(%rbx), %r9d                  # var_reg
     cmpb   $1, VM_asm_for_flags(%r14)
-    jb     .Lreload_\NAME                 # cache empty: refill and classify
-    ja     .Lsplit_\NAME                  # cached, negative or dead step
+    jne    .Lsplit_\NAME                  # cold: not the plain s > 0 case
     # hot: flags == 1 — s > 0, in bounds while c <= e. the reversed
     # compare(e, c) lets one branch catch both the bounds exit and NaN
     vucomisd %xmm8, %xmm9                 # compare(e, c)
@@ -437,6 +433,9 @@ vm_asm_x86_64_run:
     vaddsd %xmm10, %xmm8, %xmm8           # c += s, stays cached
     \ONPASS
 .Lsplit_\NAME:
+    cmpb   $0, VM_asm_for_flags(%r14)
+    je     .Lreload_\NAME                 # cache empty: refill and classify
+    # flags == 2 or 3: negative, zero or nan step
     cmpb   $2, VM_asm_for_flags(%r14)
     jne    .Lfail_\NAME                   # zero/nan step: exit immediately
     # s < 0: in bounds while c >= e; compare(c, e) with jb catches c < e
@@ -484,24 +483,21 @@ vm_asm_x86_64_run:
 # OP_MOVE (0): regs[dst] = regs[src] with refcount transfer
     .p2align 4
 .Lop_move:
-    movl   4(%rbx), %r9d        # dst
-    movl   8(%rbx), %ecx        # src
-    mov    (%r15,%rcx,8), %r10  # sv
-    lea    (%r15,%r9,8), %rdi
-    mov    (%rdi), %rdi         # old
-    mov    %rsi, %rax
+    movl   4(%rbx), %r9d         # dst
+    movl   8(%rbx), %ecx         # src
+    mov    (%r15,%rcx,8), %r10   # sv
+    mov    (%r15,%r9,8), %rdi    # old
     mov    %rdi, %rcx
-    and    %rax, %rcx
-    cmp    %rax, %rcx
+    and    %rsi, %rcx            # tagged <=> (old & QNAN) == QNAN; rsi holds
+    cmp    %rsi, %rcx            # the mask, no rax mask copy needed
     jne    .Lmove_store          # old plain -> skip decref
     call   .Ldec_ref
 .Lmove_store:
     mov    %r10, (%r15,%r9,8)    # store sv
     mov    %r10, %rdx
-    mov    %rsi, %rax            # dec_ref's future path calls into c and
-    and    %rax, %rdx            # leaves garbage in rax: rebuild the mask
-    cmp    %rax, %rdx
-    jne    .Lmove_done           # sv plain -> no incref
+    and    %rsi, %rdx            # dec_ref's future path calls into c and
+    cmp    %rsi, %rdx            # leaves garbage in rax: rsi is preserved,
+    jne    .Lmove_done           # so no rax mask copy is rebuilt here
     mov    %r10, %rcx            # extract tag (tagged values only)
     shr    $48, %rcx
     and    $7, %ecx
@@ -637,19 +633,16 @@ vm_asm_x86_64_run:
 .Lop_load_num_imm:
     movl   4(%rbx), %r9d           # dst
     movl   8(%rbx), %r8d           # imm (r8: not clobbered by ladder)
-    lea    (%r15,%r9,8), %rdi
-    mov    (%rdi), %rdi
-    mov    %rsi, %rax
+    mov    (%r15,%r9,8), %rdi      # old
     mov    %rdi, %rcx
-    and    %rax, %rcx
-    cmp    %rax, %rcx
+    and    %rsi, %rcx              # tagged <=> (old & QNAN) == QNAN; rsi is
+    cmp    %rsi, %rcx              # preserved across dec_ref: no mask copy
     jne    .Lldni_skip             # old plain -> skip decref
     call   .Ldec_ref
 .Lldni_skip:
     vxorpd %xmm2, %xmm2, %xmm2     # break the convert's false dependence
     vcvtsi2sdl %r8d, %xmm2, %xmm2  # (double)imm
-    vmovq  %xmm2, %rcx
-    mov    %rcx, (%r15,%r9,8)
+    vmovsd %xmm2, (%r15,%r9,8)     # store straight from xmm: no gpr detour
     NEXTI
 
 # OP_LOAD_NUM (3)
@@ -2350,15 +2343,13 @@ vm_asm_x86_64_run:
 .Ltg_store:
     # dest reg (r9d may be clobbered by helpers): reload
     movl   4(%rbx), %r9d
-    mov    (%r15,%r9,8), %r11                   # old
-    mov    %rsi, %r10
-    mov    %r11, %rdi
-    and    %r10, %rdi
-    cmp    %r10, %rdi
-    jne    1f
-    mov    %r11, %rdi                          # the test clobbered rdi: reload
+    mov    (%r15,%r9,8), %rdi                   # old — kept intact for dec_ref
+    mov    %rdi, %r10                           # scratch: r10 is dead here
+    and    %rsi, %r10                           # rsi = the mask itself: no copy
+    cmp    %rsi, %r10
+    jne    1f                                   # (old & QNAN) != QNAN: plain, skip
     call   .Ldec_ref
-    movl   4(%rbx), %r9d
+    movl   4(%rbx), %r9d                        # dest: reload after the call
 1:  mov    %r12, (%r15,%r9,8)
     NEXTI
 
