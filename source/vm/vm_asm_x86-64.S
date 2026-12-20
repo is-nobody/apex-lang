@@ -2555,44 +2555,39 @@ vm_asm_x86_64_run:
     movl   8(%rbx), %edx                      # table reg
     movl   12(%rbx), %r8d                     # key reg
     mov    (%r15,%rdx,8), %rax                # table_val
-    mov    %rsi, %r11
-    mov    %rax, %r10
-    and    %r11, %r10
-    cmp    %r11, %r10
-    jne    .Ltcgn_bail
-    mov    %rax, %rdx                         # tag extraction through a dead scratch
+    # one-shot table test: every TAG_TABLE value has top16 == 0x7FFC.
+    # narrower than c's IS_TABLE only for sign-bit-set patterns, and those
+    # bail to c below — never a false positive.
+    mov    %rax, %rdx
     shr    $48, %rdx
-    and    $7, %edx
-    cmp    $4, %edx
+    cmpl   $0x7FFC, %edx                      # QNAN | TAG_TABLE(4)<<48
     jne    .Ltcgn_bail
     movabs $PTR_MASK, %r10
     and    %r10, %rax                         # t
     vmovq  (%r15,%r8,8), %xmm0                # num
-    cvttsd2si %xmm0, %r9d                     # (int)num
-    vxorpd %xmm1, %xmm1, %xmm1                 # break the convert's merge dep
+    vcvttsd2si %xmm0, %r9d                    # (int)num, VEX form
+    vxorpd %xmm1, %xmm1, %xmm1                # break the convert's merge dep
     vcvtsi2sdl %r9d, %xmm1, %xmm1             # (double)(int)num
     vucomisd %xmm1, %xmm0
     jne    .Ltcgn_bail                        # not whole: C
     subl   $1, %r9d                           # idx
     cmpl   TBL_array_count(%rax), %r9d
     jae    .Ltcgn_bail
-    cmpq   $0, TBL_array_part(%rax)
-    je     .Ltcgn_bail
-    mov    TBL_array_part(%rax), %rdi
+    mov    TBL_array_part(%rax), %rdi         # one load, not load + reload
+    test   %rdi, %rdi
+    jz     .Ltcgn_bail
     mov    (%rdi,%r9,8), %r12                 # val
-    mov    %rsi, %r11
     mov    %r12, %r10
-    and    %r11, %r10
-    cmp    %r11, %r10
+    and    %rsi, %r10                         # rsi is the mask itself
+    cmp    %rsi, %r10
     jne    1f
     mov    %r12, %rdi
     call   .Linc_ref
 1:  movl   4(%rbx), %ecx                      # dest reload
     mov    (%r15,%rcx,8), %r8                 # old dest
-    mov    %rsi, %r11
     mov    %r8, %r10
-    and    %r11, %r10
-    cmp    %r11, %r10
+    and    %rsi, %r10
+    cmp    %rsi, %r10
     jne    2f
     mov    %r8, %rdi
     call   .Ldec_ref
@@ -3089,32 +3084,26 @@ vm_asm_x86_64_run:
     movl   8(%rbx), %edx                      # key reg
     movl   12(%rbx), %r8d                     # val reg
     mov    (%r15,%rcx,8), %rax                # table_val
-    mov    %rsi, %r11
-    mov    %rax, %r10
-    and    %r11, %r10
-    cmp    %r11, %r10
-    jne    .Ltcsn_bail
-    mov    %rax, %rcx                         # tag extraction through a dead scratch
+    mov    %rax, %rcx                         # top16 == 0x7FFC <=> TAG_TABLE
     shr    $48, %rcx
-    and    $7, %ecx
-    cmp    $4, %ecx
+    cmpl   $0x7FFC, %ecx
     jne    .Ltcsn_bail
     movabs $PTR_MASK, %r10
-    and    %r10, %rax                         # t
+    and    %r10, %rax                         #  t
     vmovq  (%r15,%rdx,8), %xmm0               # num
-    cvttsd2si %xmm0, %r9d                     # (int)num
-    vmovq  %r9, %xmm1
-    cvtsi2sd %r9d, %xmm1
+    vcvttsd2si %xmm0, %r9d                    # (int)num, VEX form
+    vxorpd %xmm1, %xmm1, %xmm1                # zero-idiom: no gpr->xmm move
+    vcvtsi2sdl %r9d, %xmm1, %xmm1             # VEX 3-operand: no merge dep
     vucomisd %xmm1, %xmm0
     jne    .Ltcsn_hashset                     # fractional: hash insert via the c writer
     subl   $1, %r9d                           # idx
     testl  %r9d, %r9d
-    js     .Ltcsn_hashset                     # key < 1: hash insert via the c writer
+    js     .Ltcsn_hashset                     # key  < 1: hash insert via the c writer
     cmpl   TBL_array_capacity(%rax), %r9d
     jae    .Ltcsn_grow                        # growth: c writer, kernel stays live
-    cmpq   $0, TBL_array_part(%rax)
-    je     .Ltcsn_grow
-    mov    TBL_array_part(%rax), %rdi
+    mov    TBL_array_part(%rax), %rdi         # one load, not load + reload
+    test   %rdi, %rdi
+    jz     .Ltcsn_grow
     mov    (%rdi,%r9,8), %r12                 # old in r12: survives the helpers
     mov    (%r15,%r8,8), %r10                 # val
     mov    %r10, (%rdi,%r9,8)                 # store
@@ -4458,17 +4447,15 @@ vm_asm_x86_64_run:
     # regs[0] = _arg with incref/decref
     mov    (%r15), %r8                         # old slot value
     mov    %r12, (%r15)                        # regs[0] = _arg
-    mov    %rsi, %rax
     mov    %r12, %rdi
-    and    %rax, %rdi
-    cmp    %rax, %rdi
+    and    %rsi, %rdi                          # rsi is the mask itself: no copy
+    cmp    %rsi, %rdi
     jne    1f
     mov    %r12, %rdi                          # the test clobbered rdi: reload
     call   .Linc_ref
-1:  mov    %rsi, %rax
-    mov    %r8, %rdi
-    and    %rax, %rdi
-    cmp    %rax, %rdi
+1:  mov    %r8, %rdi
+    and    %rsi, %rdi
+    cmp    %rsi, %rdi
     jne    2f
     mov    %r8, %rdi                           # the test clobbered rdi: reload
     call   .Ldec_ref
@@ -4642,12 +4629,10 @@ vm_asm_x86_64_run:
     jmp    .Ldone
 
 .Lret_common:
-    movb   $0, VM_asm_for_flags(%r14)      # callee loop cache dies on return
-    # RETURN: incref ret_val if tagged
-    mov    %rsi, %r11
+    # RETURN: incref ret_val if tagged (flags clear happens at .Lret_store_path)
     mov    %r12, %r10
-    and    %r11, %r10
-    cmp    %r11, %r10
+    and    %rsi, %r10                      # rsi is the mask itself: no copy
+    cmp    %rsi, %r10
     jne    .Lret_store_path
     mov    %r12, %rdi
     call   .Linc_ref
