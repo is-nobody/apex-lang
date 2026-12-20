@@ -1,6 +1,6 @@
 <div align="center">
   <picture>
-    <img alt="Apex" src="resources/logo.png" width="75%">
+    <img alt="Apex" src="resources/apex-lang-logo.svg" width="75%">
   </picture>
 </div>
 
