@@ -338,74 +338,96 @@ vm_asm_x86_64_run:
     .endm
 
 # cjump \NAME \CMP \NANJUMP — register compares
-    .macro CJUMP NAME, CMP, NANJUMP
+    .macro CJUMP NAME, CMP, NANJ, SWAP
 .Lop_\NAME:
     TRY_JIT_LOOP \NAME
     movl   8(%rbx), %ecx        # a reg
     movl   12(%rbx), %edx       # b reg
+    .if \SWAP
+    vmovq  (%r15,%rdx,8), %xmm0
+    vucomisd (%r15,%rcx,8), %xmm0   # b : a  (lt/lte via ja/jae, NaN falls through)
+    .else
     vmovq  (%r15,%rcx,8), %xmm0
-    vucomisd (%r15,%rdx,8), %xmm0   # compare a vs b — b loads inside the op
-    jp     \NANJUMP             # unordered: != true, others false
+    vucomisd (%r15,%rdx,8), %xmm0   # a : b
+    .endif
+    .ifnb \NANJ
+    jp     \NANJ                # only eq/neq need the PF guard
+    .endif
     \CMP   .Ljump_\NAME
+.Lfall_\NAME:
     NEXTI
 .Ljump_\NAME:
-    movl   4(%rbx), %r9d        # target — loaded only on the taken path
-    shl    $4, %r9              # target * 16
-    lea    (%rbp,%r9), %rbx  # code base cached in rbp
+    movl   4(%rbx), %r9d
+    shl    $4, %r9
+    lea    (%rbp,%r9), %rbx
     mov    (%rbx), %eax
     jmp    *(%r13,%rax,8)
     .endm
 
 # cji \NAME \CMP \NANJUMP — immediate compares
-    .macro CJI NAME, CMP, NANJUMP
+    .macro CJI NAME, CMP, NANJ, SWAP
 .Lop_\NAME:
     TRY_JIT_LOOP \NAME
     movl   8(%rbx), %ecx        # a reg
     movl   12(%rbx), %edx       # imm 0..65535
-    vmovq  (%r15,%rcx,8), %xmm0
-    vxorpd %xmm1, %xmm1, %xmm1  # break the convert's false dependence
+    vxorpd %xmm1, %xmm1, %xmm1
     vcvtsi2sdl %edx, %xmm1, %xmm1   # (double)imm
-    vucomisd %xmm1, %xmm0       # compare a vs imm
-    jp     \NANJUMP
+    vmovq  (%r15,%rcx,8), %xmm0
+    .if \SWAP
+    vucomisd %xmm0, %xmm1       # imm : a  (lt/lte via ja/jae)
+    .else
+    vucomisd %xmm1, %xmm0       # a : imm
+    .endif
+    .ifnb \NANJ
+    jp     \NANJ
+    .endif
     \CMP   .Ljump_\NAME
+.Lfall_\NAME:
     NEXTI
 .Ljump_\NAME:
-    movl   4(%rbx), %r9d        # target — loaded only on the taken path
-    shl    $4, %r9              # target * 16
-    lea    (%rbp,%r9), %rbx  # code base cached in rbp
+    movl   4(%rbx), %r9d
+    shl    $4, %r9
+    lea    (%rbp,%r9), %rbx
     mov    (%rbx), %eax
     jmp    *(%r13,%rax,8)
     .endm
 
-# CMP \NAME \CMP \NANTRUE — the a/b register indexes stay live in ecx/edx on the hot path
-    .macro CMPV NAME, CMP, NANTRUE
+# ordered compares: NaN sets CF=1, so setcc yields false with no jp
+    .macro CMPV NAME, SETCC, SWAP
 .Lop_\NAME:
     movl   4(%rbx), %r9d        # dst
     movl   8(%rbx), %ecx        # a reg
     movl   12(%rbx), %edx       # b reg
-    mov    (%r15,%r9,8), %rdi   # old value
-    mov    %rsi, %rax
-    mov    %rdi, %r10
-    and    %rax, %r10
-    cmp    %rax, %r10
-    jne    .Lcmpv_hot_\NAME
-    # cold: old dst was tagged — park a/b indexes across the release
-    movl   %ecx, %r10d
-    movl   %edx, %r11d
-    push   %rbx
-    call   .Ldec_ref            # rdi still holds the tagged old value
-    pop    %rbx
-    movl   %r10d, %ecx          # a reg
-    movl   %r11d, %edx          # b reg
-.Lcmpv_hot_\NAME:
+    xor    %r10d, %r10d         # zero-idiom; before the compare so flags survive
+    .if \SWAP
+    vmovq  (%r15,%rdx,8), %xmm0
+    vucomisd (%r15,%rcx,8), %xmm0   # b : a
+    .else
     vmovq  (%r15,%rcx,8), %xmm0
-    movabs $TAG_BOOL_ENC, %rax  # false
-    vucomisd (%r15,%rdx,8), %xmm0   # compare a vs b — b loads inside the op
-    jp     \NANTRUE             # unordered: != true, others false
-    \CMP   2f
-    jmp    3f
-2:  or     $1, %rax             # true
-3:  mov    %rax, (%r15,%r9,8)
+    vucomisd (%r15,%rdx,8), %xmm0   # a : b
+    .endif
+    \SETCC %r10b
+    movabs $TAG_BOOL_ENC, %rax
+    or     %r10, %rax
+    mov    %rax, (%r15,%r9,8)
+    NEXTI
+    .endm
+
+# eq/neq: unordered sets ZF=1, so fold PF in with a second setcc (still branchless)
+    .macro CMPV_NAN NAME, SETCC, SETPF, COMBINE
+.Lop_\NAME:
+    movl   4(%rbx), %r9d
+    movl   8(%rbx), %ecx
+    movl   12(%rbx), %edx
+    vmovq  (%r15,%rcx,8), %xmm0
+    vucomisd (%r15,%rdx,8), %xmm0
+    \SETCC %r10b
+    \SETPF %r11b
+    \COMBINE %r11b, %r10b
+    movzbl %r10b, %r10d
+    movabs $TAG_BOOL_ENC, %rax
+    or     %r10, %rax
+    mov    %rax, (%r15,%r9,8)
     NEXTI
     .endm
 
@@ -488,16 +510,20 @@ vm_asm_x86_64_run:
     mov    (%r15,%rcx,8), %r10   # sv
     mov    (%r15,%r9,8), %rdi    # old
     mov    %rdi, %rcx
-    and    %rsi, %rcx            # tagged <=> (old & QNAN) == QNAN; rsi holds
-    cmp    %rsi, %rcx            # the mask, no rax mask copy needed
-    jne    .Lmove_store          # old plain -> skip decref
-    call   .Ldec_ref
+    and    %rsi, %rcx
+    cmp    %rsi, %rcx
+    je     .Lmove_decold         # rare: old tagged -> release (not-taken when plain)
 .Lmove_store:
     mov    %r10, (%r15,%r9,8)    # store sv
     mov    %r10, %rdx
-    and    %rsi, %rdx            # dec_ref's future path calls into c and
-    cmp    %rsi, %rdx            # leaves garbage in rax: rsi is preserved,
-    jne    .Lmove_done           # so no rax mask copy is rebuilt here
+    and    %rsi, %rdx
+    cmp    %rsi, %rdx
+    je     .Lmove_incnew         # rare: sv tagged -> incref (not-taken when plain)
+    NEXTI
+.Lmove_decold:
+    call   .Ldec_ref
+    jmp    .Lmove_store
+.Lmove_incnew:
     mov    %r10, %rcx            # extract tag (tagged values only)
     shr    $48, %rcx
     and    $7, %ecx
@@ -626,24 +652,24 @@ vm_asm_x86_64_run:
     call   .Ldec_ref
 1:  NEXTI
 
-# OP_LOAD_NUM_IMM (2) — the zero-merge before the convert breaks its false
-# dependence on the previous execution's xmm2; without it every immediate
-# load in a loop chains through the converter's latency
+# OP_LOAD_NUM_IMM (2)
     .p2align 4
 .Lop_load_num_imm:
     movl   4(%rbx), %r9d           # dst
-    movl   8(%rbx), %r8d           # imm (r8: not clobbered by ladder)
+    movl   8(%rbx), %r8d           # imm (r8: preserved by dec_ref)
     mov    (%r15,%r9,8), %rdi      # old
     mov    %rdi, %rcx
-    and    %rsi, %rcx              # tagged <=> (old & QNAN) == QNAN; rsi is
-    cmp    %rsi, %rcx              # preserved across dec_ref: no mask copy
-    jne    .Lldni_skip             # old plain -> skip decref
-    call   .Ldec_ref
+    and    %rsi, %rcx
+    cmp    %rsi, %rcx
+    je     .Lldni_decold           # rare: old tagged (not-taken when plain)
 .Lldni_skip:
-    vxorpd %xmm2, %xmm2, %xmm2     # break the convert's false dependence
-    vcvtsi2sdl %r8d, %xmm2, %xmm2  # (double)imm
-    vmovsd %xmm2, (%r15,%r9,8)     # store straight from xmm: no gpr detour
+    vxorpd %xmm2, %xmm2, %xmm2
+    vcvtsi2sdl %r8d, %xmm2, %xmm2
+    vmovsd %xmm2, (%r15,%r9,8)
     NEXTI
+.Lldni_decold:
+    call   .Ldec_ref
+    jmp    .Lldni_skip
 
 # OP_LOAD_NUM (3)
     .p2align 4
@@ -936,19 +962,19 @@ vm_asm_x86_64_run:
     jmp    *(%r13,%rax,8)
 
 # OP_JUMP_IF_FALSE (20)
-    .p2align 4
+.p2align 4
 .Lop_jump_if_false:
     movl   8(%rbx), %ecx        # cond reg
     mov    (%r15,%rcx,8), %rdx
     testq  $1, %rdx             # AS_BOOL: (v & 1)
-    jnz    .Ljif_false_next
-    movl   4(%rbx), %eax
-    shl    $4, %eax             # target * 16
-    lea    (%rbp,%rax), %rbx    # code base cached in rbp
+    jz     .Ljif_take           # rare: condition false -> jump to target
+    add    $16, %rbx            # common: fall through, not-taken
     mov    (%rbx), %eax
     jmp    *(%r13,%rax,8)
-.Ljif_false_next:
-    add    $16, %rbx
+.Ljif_take:
+    movl   4(%rbx), %eax
+    shl    $4, %eax
+    lea    (%rbp,%rax), %rbx
     mov    (%rbx), %eax
     jmp    *(%r13,%rax,8)
 
@@ -1118,19 +1144,19 @@ vm_asm_x86_64_run:
     mov    (%rbx), %eax
     jmp    *(%r13,%rax,8)
 
-    CJUMP eq_num,  je, 1f
-    CJUMP neq_num, jne, .Ljump_neq_num
-    CJUMP lt_num,  jb, 1f
-    CJUMP gt_num,  ja, 1f
-    CJUMP lte_num, jbe, 1f
-    CJUMP gte_num, jae, 1f
+    CJUMP eq_num,  je,  .Lfall_eq_num,  0
+    CJUMP neq_num, jne, .Ljump_neq_num, 0
+    CJUMP lt_num,  ja,  , 1
+    CJUMP gt_num,  ja,  , 0
+    CJUMP lte_num, jae, , 1
+    CJUMP gte_num, jae, , 0
 
-    CJI eq_imm,  je, 1f
-    CJI neq_imm, jne, .Ljump_neq_imm
-    CJI lt_imm,  jb, 1f
-    CJI gt_imm,  ja, 1f
-    CJI lte_imm, jbe, 1f
-    CJI gte_imm, jae, 1f
+    CJI eq_imm,  je,  .Lfall_eq_imm,  0
+    CJI neq_imm, jne, .Ljump_neq_imm, 0
+    CJI lt_imm,  ja,  , 1
+    CJI gt_imm,  ja,  , 0
+    CJI lte_imm, jae, , 1
+    CJI gte_imm, jae, , 0
 
 # OP_JUMP_IF_NONE (35)
     .p2align 4
@@ -1784,12 +1810,12 @@ vm_asm_x86_64_run:
     mov    (%rbx), %eax
     jmp    *(%r13,%rax,8)
 
-    CMPV cmp_eq_num,  je, 3f
-    CMPV cmp_neq_num, jne, 2f
-    CMPV cmp_lt,  jb, 3f
-    CMPV cmp_gt,  ja, 3f
-    CMPV cmp_lte, jbe, 3f
-    CMPV cmp_gte, jae, 3f
+    CMPV_NAN cmp_eq_num,  sete,  setnp, and   # equal && ordered
+    CMPV_NAN cmp_neq_num, setne, setp,  or    # neq || unordered
+    CMPV cmp_lt,  seta,  1
+    CMPV cmp_gt,  seta,  0
+    CMPV cmp_lte, setae, 1
+    CMPV cmp_gte, setae, 0
 
 # OP_FOR_INIT (52)
     .p2align 4
