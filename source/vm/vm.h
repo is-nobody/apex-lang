@@ -183,7 +183,7 @@ struct VM {
 };
 
 // recompute the cached active-loop pointer after any iterator_depth change
-#if APEX_ASM_MATH_KERNEL
+#if APEX_ASM_VM
 #define VM_SYNC_ITER_TOP(vm) \
     ((vm)->iterator_top = &(vm)->iterator_stack[(vm)->iterator_depth])
 #else

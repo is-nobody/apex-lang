@@ -30,12 +30,12 @@ extern __thread VM* apex_tls_cycle_vm;
 #define tls_cycle_vm apex_tls_cycle_vm
 
 // two mutually exclusive interpreters selected at build time
-#if defined(__x86_64__) || defined(_M_X64)
-#ifndef APEX_ASM_MATH_KERNEL
-#define APEX_ASM_MATH_KERNEL 1           // build-time toggle: 0 = C-only
-#endif
+#if !defined(APEX_ASM_VM)
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_WIN32)
+#define APEX_ASM_VM 1
 #else
-#define APEX_ASM_MATH_KERNEL 0           // non-x86-64 hosts: C interpreter
+#define APEX_ASM_VM 0           // non-x86-64 / win64 without shims
+#endif
 #endif
 
 // vm_value.c
@@ -103,7 +103,7 @@ void wait_for_next_timer(VM* vm);
 Value jit_box_return(struct JITContext* jit, int func_idx, double r);
 #endif
 
-#if APEX_JIT_ENABLED && APEX_ASM_MATH_KERNEL
+#if APEX_JIT_ENABLED && APEX_ASM_VM
 // asm-vm jit bridges: the pure-asm dispatcher runs compiled code through
 // these small C helpers instead of parking the whole program back to the c loop
 Instruction* vm_asm_jit_loop_bridge(VM* vm, Instruction* ip);
@@ -113,7 +113,7 @@ bool vm_asm_jit_call_2(VM* vm, int func_idx, int dest_reg, Value a1, Value a2);
 bool vm_asm_jit_call_many(VM* vm, int func_idx, int dest_reg, int arg_count);
 #endif
 
-#if APEX_JIT_ENABLED && APEX_ASM_MATH_KERNEL
+#if APEX_JIT_ENABLED && APEX_ASM_VM
 // swaps the asm dispatcher's gate-affected opcode slots
 void vm_asm_set_jit_gates(bool jit_active);
 #endif

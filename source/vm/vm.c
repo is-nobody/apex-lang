@@ -19,7 +19,7 @@
 // union for reinterpret double bits as uint64
 typedef union { uint64_t u; double d; } du64;
 
-#if APEX_ASM_MATH_KERNEL
+#if APEX_ASM_VM
 // the asm vm entry point
 Instruction* vm_asm_x86_64_run(VM* vm, Instruction* ip);
 #endif
@@ -172,7 +172,7 @@ bool vm_execute(VM* vm, BytecodeChunk* chunk) {
             if (vm->jit) jit_set_vm(vm->jit, vm);         // back-pointer for numeric-for reseed
         }
 #endif
-#if APEX_JIT_ENABLED && APEX_ASM_MATH_KERNEL
+#if APEX_JIT_ENABLED && APEX_ASM_VM
         // align the asm dispatcher with the new jit state
         vm_asm_set_jit_gates(vm->jit != NULL);
 #endif
@@ -199,7 +199,7 @@ bool vm_execute(VM* vm, BytecodeChunk* chunk) {
     
     register Instruction* ip = top_level ? vm->code : &vm->code[vm->current_task->saved_ip];  // resume point or entry
     VM* prev_tls_vm = vm_tls_swap(vm);     // scope the tls tracker to this vm for the duration of the run
-#if APEX_ASM_MATH_KERNEL
+#if APEX_ASM_VM
     // pure-asm vm with c-interpreter fallback
     while (vm->running) {
         Instruction* parked = vm_asm_x86_64_run(vm, ip);

@@ -5,10 +5,19 @@
 
 #include "table_arena.h"
 
-#include <pthread.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <pthread.h>
 #include <sys/mman.h>
+#endif
 
 #define TARENA_SLAB_SIZE   ((size_t)2 << 20)    // 2 MiB, hugepage-sized
 #define TARENA_STRIDE      ((sizeof(Table) + 63) & ~(size_t)63)  // 64B lines
@@ -23,7 +32,33 @@ typedef struct TSlab {
     size_t    used;                             // bump offset inside slab
 } TSlab;
 
+#ifdef _WIN32
+static CRITICAL_SECTION g_lock;
+static volatile LONG g_lock_init = 0;
+
+static void tarena_lock(void) {
+    if (!g_lock_init) {
+        InitializeCriticalSection(&g_lock);
+        InterlockedExchange(&g_lock_init, 1);
+    }
+    EnterCriticalSection(&g_lock);
+}
+
+static void tarena_unlock(void) {
+    LeaveCriticalSection(&g_lock);
+}
+#else
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void tarena_lock(void) {
+    pthread_mutex_lock(&g_lock);
+}
+
+static void tarena_unlock(void) {
+    pthread_mutex_unlock(&g_lock);
+}
+#endif
+
 static TSlab   g_slabs[TARENA_MAX_SLABS];       // every arena slab (static:
 static int      g_nslabs;                       //   freed headers are only
 static Table*   g_free;                         //   ever linked through the
@@ -37,6 +72,16 @@ static __thread int    t_mag_count;
 // maps one 2 MiB-aligned slab and advises it hugepage-backed
 static uint8_t* table_slab_new(void) {
     const size_t a = TARENA_SLAB_SIZE;
+#ifdef _WIN32
+    uint8_t* raw = (uint8_t*)VirtualAlloc(NULL, a * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (raw == NULL) return NULL;
+    uintptr_t start = ((uintptr_t)raw + a - 1) & ~(uintptr_t)(a - 1);
+    if ((void*)start != (void*)raw)
+        VirtualFree(raw, (SIZE_T)((uintptr_t)start - (uintptr_t)raw), MEM_DECOMMIT);
+    uintptr_t end = start + a;
+    VirtualFree((void*)end, (SIZE_T)((uintptr_t)(raw + a * 2) - end), MEM_DECOMMIT);
+    return (uint8_t*)start;
+#else
     uint8_t* raw = (uint8_t*)mmap(NULL, a * 2, PROT_READ | PROT_WRITE,
                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (raw == MAP_FAILED) return NULL;
@@ -47,6 +92,7 @@ static uint8_t* table_slab_new(void) {
     munmap((void*)end, (size_t)((uintptr_t)(raw + a * 2) - end));
     madvise((void*)start, a, MADV_HUGEPAGE);
     return (uint8_t*)start;
+#endif
 }
 
 // is this pointer inside one of our slabs? (malloc fallback blocks are not)
@@ -65,7 +111,7 @@ static void tmag_refill(void) {
     Table* tail = NULL;
     Table* t = NULL;
     int n = 0;
-    pthread_mutex_lock(&g_lock);
+    tarena_lock();
     while (n < TMAG_CAP) {
         if (g_free != NULL) {                   // cached header: recycle
             t = g_free;
@@ -80,7 +126,13 @@ static void tmag_refill(void) {
         } else {
             uint8_t* b = table_slab_new();      // every slab full: new one
             if (b == NULL || g_nslabs >= TARENA_MAX_SLABS) {
-                if (b != NULL) munmap(b, TARENA_SLAB_SIZE);   // unused mapping
+                if (b != NULL) {
+#ifdef _WIN32
+                    VirtualFree(b, 0, MEM_RELEASE);
+#else
+                    munmap(b, TARENA_SLAB_SIZE);   // unused mapping
+#endif
+                }
                 break;
             }
             g_slabs[g_nslabs].base = b;         // register, then bump
@@ -93,7 +145,7 @@ static void tmag_refill(void) {
         if (tail == NULL) tail = t;
         n++;
     }
-    pthread_mutex_unlock(&g_lock);
+    tarena_unlock();
     t_mag_head = head;
     t_mag_count = n;
 }
@@ -118,9 +170,9 @@ void apex_table_free(Table* table) {
         t_mag_count++;
         return;
     }
-    pthread_mutex_lock(&g_lock);                // magazine full: park one
+    tarena_lock();                              // magazine full: park one
     if (!table_slab_member(table)) {            // malloc fallback block
-        pthread_mutex_unlock(&g_lock);
+        tarena_unlock();
         free(table);                            // release to the system
         return;
     }
@@ -129,9 +181,9 @@ void apex_table_free(Table* table) {
         *g_free_tail = table;                   // FIFO push at the tail
         g_free_tail = (Table**)table;
         g_cached += TARENA_STRIDE;
-        pthread_mutex_unlock(&g_lock);
+        tarena_unlock();
         return;
     }
-    pthread_mutex_unlock(&g_lock);
+    tarena_unlock();
     // cache full: drop; its slab stays mapped for future bumps
 }

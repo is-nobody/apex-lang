@@ -54,7 +54,7 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           if [ "${{ runner.os }}" == "macOS" ]; then
-            export CFLAGS="-arch ${{ matrix.arch }}"
+            export CMAKE_OSX_ARCHITECTURES="${{ matrix.arch }}"
           fi
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build --parallel

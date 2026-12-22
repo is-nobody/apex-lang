@@ -16,7 +16,7 @@ Value jit_box_return(struct JITContext* jit, int func_idx, double r) {
 }
 #endif
 
-#if APEX_JIT_ENABLED && APEX_ASM_MATH_KERNEL
+#if APEX_JIT_ENABLED && APEX_ASM_VM
 // asm-vm jit bridges: the pure-asm dispatcher runs compiled code through
 // these small C helpers instead of parking the whole program back to the c loop
 Instruction* vm_asm_jit_loop_bridge(VM* vm, Instruction* ip) {

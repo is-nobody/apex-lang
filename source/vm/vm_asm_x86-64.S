@@ -3,13 +3,35 @@
 # https://github.com/is-nobody/apex-lang
 # MIT license
 
+# cross-platform layer, resolved by the C preprocessor on every host:
+#   EXT(name)  exported symbol: Mach-O prefixes C symbols with _
+#   CC(name)   call target: Windows routes through the sysv_abi shims in
+#              vm_asm_glue.c so the kernel keeps the System V convention;
+#              Linux and macOS call the C function directly (the bare call
+#              relaxes to a PLT32 relocation on ELF, so no @PLT suffix)
+#   CJ(name)   jump-table spelling of CC (same expansion today)
+#ifdef __APPLE__
+#define EXT(n) _##n
+#else
+#define EXT(n) n
+#endif
+#ifdef _WIN32
+#define CC(n) apex_asm_##n
+#define CJ(n) apex_asm_##n
+#else
+#define CC(n) n
+#define CJ(n) n
+#endif
+
 # struct offsets shared by the dispatcher, handlers, and helpers
 #include "vm_asm_offsets.inc"
 
-# bool vm_math_amd64_handles(int opcode) — ownership query for the c side
-    .globl  vm_math_amd64_handles
-    .type   vm_math_amd64_handles, @function
-vm_math_amd64_handles:
+# bool vm_asm_x86_64_handles(int opcode) — ownership query for the c side
+    .globl  EXT(vm_asm_x86_64_handles)
+#if defined(__ELF__)
+    .type   vm_asm_x86_64_handles, @function
+#endif
+EXT(vm_asm_x86_64_handles):
     mov    %edi, %ecx
     xor    %eax, %eax
     # 6..18 (arith) and 23..36 (jumps) and 46..54 (cmp+for) as ranges
@@ -125,12 +147,16 @@ vm_math_amd64_handles:
     ret              # not ours -> eax = 0
 8:  mov    $1, %eax
     ret
-    .size   vm_math_amd64_handles, .-vm_math_amd64_handles
+#if defined(__ELF__)
+    .size EXT(vm_asm_x86_64_handles), .-vm_asm_x86_64_handles
+#endif
 
 # vm_asm_x86_64_run(vm, ip): consumes instructions until halt/bail/suspend
-    .globl  vm_asm_x86_64_run
+    .globl  EXT(vm_asm_x86_64_run)
+#if defined(__ELF__)
     .type   vm_asm_x86_64_run, @function
-vm_asm_x86_64_run:
+#endif
+EXT(vm_asm_x86_64_run):
     push   %rbx
     push   %rbp                        # the kernel caches the code base in rbp
     push   %r12
@@ -144,14 +170,14 @@ vm_asm_x86_64_run:
     mov    VM_registers(%r14), %r15
     mov    VM_code(%r14), %rbp         # code base: reused by every jump target
     movabs $QNAN_BITS, %rsi            # constants cached in volatile regs
-    lea    .Lopcode_table(%rip), %r13  # r13 = dispatch table
+    lea    EXT(vm_asm_opcode_table)(%rip), %r13  # r13 = dispatch table
     movb   $0, VM_asm_for_flags(%r14)  # loop cache starts each slice cold
 .Ldispatch:
     # entry point only: per-slice, not per-instruction, so the shared site
     # costs nothing here
     mov    (%rbx), %eax                # opcode
     jmp    *(%r13,%rax,8)
-.Ldone:
+asm_kernel_done:
     # publish the cached loop index before parking
     cmpb   $0, VM_asm_for_flags(%r14)
     je     1f
@@ -167,7 +193,9 @@ vm_asm_x86_64_run:
     pop    %rbp                        # restore the caller's rbp
     pop    %rbx
     ret
-    .size   vm_asm_x86_64_run, .-vm_asm_x86_64_run
+#if defined(__ELF__)
+    .size EXT(vm_asm_x86_64_run), .-vm_asm_x86_64_run
+#endif
 
 # dispatch — decode and jump to the next handler. replicated at every call
 # site instead of shared: each instantiation gets its own indirect jump and
@@ -204,7 +232,7 @@ vm_asm_x86_64_run:
     mov    %r14, %rdi                         # vm
     mov    %rbx, %rsi                         # ip
     call   .Lfor_flush                        # drop the loop cache before c code
-    call   vm_asm_jit_loop_bridge@PLT
+    call   CC(vm_asm_jit_loop_bridge)
     movabs $QNAN_BITS, %rsi                   # rsi is clobbered by the c call above
     mov    (%rsp), %rsi                       # restore the kernel constant
     add    $16, %rsp
@@ -213,7 +241,7 @@ vm_asm_x86_64_run:
     mov    %rax, %rbx                         # rbx = resume ip
     mov    VM_registers(%r14), %r15           # reload regs (pool may move)
     cmpb   $0, VM_running(%r14)
-    je     .Ldone                             # the native loop stopped the vm
+    je     asm_kernel_done                             # the native loop stopped the vm
     mov    (%rbx), %eax                       # dispatch from the jump target
     jmp    *(%r13,%rax,8)
 .Lop_\NAME\()_ngate:
@@ -549,7 +577,7 @@ vm_asm_x86_64_run:
     addl   $1, (%r10)            # ++header.ref_count
     jmp    .Lmove_done
 .Lmove_ifut:
-    # FUTURE: call the C value_incref
+    # FUTURE: call the C CC(value_incref)
     mov    (%r15,%r9,8), %rdi
     push   %rbx
     push   %r12
@@ -559,7 +587,7 @@ vm_asm_x86_64_run:
     sub    $8, %rsp  # align the c call (five pushes leave rsp off by eight)
     vzeroupper
     call   .Lfor_flush              # drop the loop cache before c code
-    call   value_incref@PLT
+    call   CC(value_incref)
     movabs $QNAN_BITS, %rsi         # rsi is clobbered by the c call above
     add    $8, %rsp
     pop    %r15
@@ -1293,7 +1321,7 @@ vm_asm_x86_64_run:
     cmp    (STR_CHARS-8)(%r11,%rcx), %rax     # last qword of b
     jne    1f
     jmp    .Ljms_match
-3:  # longer: memcmp
+3:  # longer: CC(memcmp)
     push   %r8
     push   %r11
     push   %r12
@@ -1303,7 +1331,7 @@ vm_asm_x86_64_run:
     movl   STR_length(%r12), %edx
     vzeroupper
     call   .Lfor_flush              # drop the loop cache before c code
-    call   memcmp@PLT
+    call   CC(memcmp)
     movabs $QNAN_BITS, %rsi                    # rsi is clobbered by the c call above
     add    $8, %rsp
     pop    %r12
@@ -1522,7 +1550,7 @@ vm_asm_x86_64_run:
     cmp    (STR_CHARS-8)(%r11,%rcx), %rax      # last qword of case
     jne    .Lsws_default
     jmp    .Lsws_match
-4:  # longer: memcmp with the live scratch registers spilled
+4:  # longer: CC(memcmp) with the live scratch registers spilled
     push   %r12
     push   %r10
     push   %rdx                                # e->target
@@ -1532,7 +1560,7 @@ vm_asm_x86_64_run:
     movl   STR_length(%r12), %edx
     vzeroupper
     call   .Lfor_flush              # drop the loop cache before c code
-    call   memcmp@PLT
+    call   CC(memcmp)
     movabs $QNAN_BITS, %rsi                    # rsi is clobbered by the c call above
     add    $8, %rsp
     pop    %rdx
@@ -1549,7 +1577,7 @@ vm_asm_x86_64_run:
     mov    (%rbx), %eax
     jmp    *(%r13,%rax,8)
 .Lsws_default:
-    # jump to c->str_switch.default_pc; reload c (r10 dead on early bails / after memcmp)
+    # jump to c->str_switch.default_pc; reload c (r10 dead on early bails / after CC(memcmp))
     mov    VM_chunk(%r14), %rdi
     mov    CHUNK_constants(%rdi), %rdi
     movl   12(%rbx), %edx
@@ -1873,7 +1901,7 @@ vm_asm_x86_64_run:
 .Lfor_init_overflow:
     subl   $1, VM_iterator_depth(%r14)
     subq   $24, VM_iterator_top(%r14)      # keep the cached frame in step
-    jmp    .Ldone
+    jmp    asm_kernel_done
 
 # FOR_NEXT (53)
     FORCOND for_next, NEXTI, jump_op1
@@ -1928,7 +1956,7 @@ vm_asm_x86_64_run:
     movq   $0, TI_current_entry(%rdi)
     NEXTI
 .Ltin_bail:
-    jmp    .Ldone
+    jmp    asm_kernel_done
 
     .p2align 4
 .Lop_table_iter_next:
@@ -2291,7 +2319,7 @@ vm_asm_x86_64_run:
     movl   STR_length(%r8), %ecx
     cmpl   %ecx, STR_length(%rdx)
     jne    .Ltg_next                            # len differ
-    # key compare: qword chunks inline, memcmp only for long keys
+    # key compare: qword chunks inline, CC(memcmp) only for long keys
     test   %ecx, %ecx
     jz     .Ltg_hit                             # both empty keys: equal
     cmp    $8, %ecx
@@ -2306,7 +2334,7 @@ vm_asm_x86_64_run:
     jne    .Ltg_next                            # differs somewhere in [0,len)
     jmp    .Ltg_hit
 1:  cmp    $16, %ecx
-    ja     .Ltg_scmp_long                       # > 16: memcmp
+    ja     .Ltg_scmp_long                       # > 16: CC(memcmp)
     # 9..16: first and last qword, both fully in bounds
     mov    STR_chars(%r8), %rax
     cmp    STR_chars(%rdx), %rax
@@ -2341,7 +2369,7 @@ vm_asm_x86_64_run:
     mov    %ecx, %edx                             # len
     vzeroupper
     call   .Lfor_flush              # drop the loop cache before c code
-    call   memcmp@PLT
+    call   CC(memcmp)
     movabs $QNAN_BITS, %rsi            # rsi is clobbered by the c call above
     mov    0(%rsp), %r9
     mov    8(%rsp), %r10
@@ -2471,7 +2499,7 @@ vm_asm_x86_64_run:
     mov    %r9, %rcx                           # ic (null when out of range)
     vzeroupper
     call   .Lfor_flush              # drop the loop cache before c code
-    call   vm_asm_ic_get_slow@PLT
+    call   CC(vm_asm_ic_get_slow)
     movabs $QNAN_BITS, %rsi            # rsi is clobbered by the c call above
     mov    (%rsp), %rsi                        # restore the kernel constant
     add    $16, %rsp
@@ -2517,11 +2545,11 @@ vm_asm_x86_64_run:
     mov    %rdi, %rcx
     and    %rax, %rcx
     cmp    %rax, %rcx
-    jne    .Ldone                             # plain value: C handles it
+    jne    asm_kernel_done                             # plain value: C handles it
     shr    $48, %rdi
     and    $7, %edi
     cmpl   $4, %edi                           # defensive tag check: a non-table
-    jne    .Ldone                             # tagged value must go to C
+    jne    asm_kernel_done                             # tagged value must go to C
     movl   8(%rbx), %ecx                      # reload table reg
     mov    (%r15,%rcx,8), %rdi                # table value (fresh)
     movabs $PTR_MASK, %rax
@@ -2600,7 +2628,7 @@ vm_asm_x86_64_run:
 2:  mov    %r12, (%r15,%rcx,8)
     NEXTI
 .Ltcgn_bail:
-    jmp    .Ldone
+    jmp    asm_kernel_done
 
 # OP_TABLE_GET_KEY_STR (63)
     .p2align 4
@@ -2833,7 +2861,7 @@ vm_asm_x86_64_run:
     lea    80(%rsp), %r8                    # &out
     vzeroupper
     call   .Lfor_flush              # drop the loop cache before c code
-    call   table_get_concat_key@PLT
+    call   CC(table_get_concat_key)
     movabs $QNAN_BITS, %rsi
     mov    80(%rsp), %r12
     movl   4(%rbx), %eax                    # dest
@@ -2851,7 +2879,7 @@ vm_asm_x86_64_run:
 
 .Lgks_bail:
     add    $112, %rsp
-    jmp    .Ldone
+    jmp    asm_kernel_done
 
 # OP_TABLE_SET (64)
     .p2align 4
@@ -2920,7 +2948,7 @@ vm_asm_x86_64_run:
     call   .Ldec_ref
 2:  NEXTI
 .Lts_bail:
-    jmp    .Ldone
+    jmp    asm_kernel_done
 
 # OP_TABLE_SET_INT (64x shared)
     .p2align 4
@@ -2933,11 +2961,11 @@ vm_asm_x86_64_run:
     mov    %rdi, %rcx
     and    %rax, %rcx
     cmp    %rax, %rcx
-    jne    .Ldone                             # plain value: C handles it
+    jne    asm_kernel_done                             # plain value: C handles it
     shr    $48, %rdi
     and    $7, %edi
     cmpl   $4, %edi                           # defensive tag check: a non-table
-    jne    .Ldone                             # tagged value must go to C
+    jne    asm_kernel_done                             # tagged value must go to C
     movl   4(%rbx), %ecx                      # reload table reg
     mov    (%r15,%rcx,8), %rdi                # table value (fresh)
     movabs $PTR_MASK, %rax
@@ -2945,7 +2973,7 @@ vm_asm_x86_64_run:
     mov    TBL_array_capacity(%rdi), %eax
     leal   -1(%r8), %r11d                     # idx0
     cmpl   %eax, %r11d
-    jae    .Ldone                             # beyond capacity: C grows
+    jae    asm_kernel_done                             # beyond capacity: C grows
     mov    (%r15,%rdx,8), %r10                # val
     mov    TBL_array_part(%rdi), %rdi         # array_part base
     mov    (%rdi,%r11,8), %r8                 # old
@@ -3073,7 +3101,7 @@ vm_asm_x86_64_run:
     mov    %r9, %rcx                           # ic (null when out of range)
     vzeroupper
     call   .Lfor_flush              # drop the loop cache before c code
-    call   vm_asm_ic_set_slow@PLT
+    call   CC(vm_asm_ic_set_slow)
     movabs $QNAN_BITS, %rsi            # rsi is clobbered by the c call above
     mov    (%rsp), %rsi                        # restore the kernel constant
     add    $16, %rsp
@@ -3139,7 +3167,7 @@ vm_asm_x86_64_run:
     call   .Ldec_ref
 3:  NEXTI
 .Ltcsn_bail:
-    jmp    .Ldone
+    jmp    asm_kernel_done
 .Ltcsn_grow:
     # index beyond the array part
     sub    $16, %rsp
@@ -3149,7 +3177,7 @@ vm_asm_x86_64_run:
     mov    (%r15,%r8,8), %rdx                  # val
     vzeroupper
     call   .Lfor_flush              # drop the loop cache before c code
-    call   table_set_int@PLT
+    call   CC(table_set_int)
     movabs $QNAN_BITS, %rsi            # rsi is clobbered by the c call above
     mov    (%rsp), %rsi                        # restore the kernel constant
     add    $16, %rsp
@@ -3163,7 +3191,7 @@ vm_asm_x86_64_run:
     mov    %rax, %rdi                          # t
     vzeroupper
     call   .Lfor_flush              # drop the loop cache before c code
-    call   table_set@PLT
+    call   CC(table_set)
     movabs $QNAN_BITS, %rsi            # rsi is clobbered by the c call above
     mov    (%rsp), %rsi                        # restore the kernel constant
     add    $16, %rsp
@@ -3366,16 +3394,16 @@ vm_asm_x86_64_run:
     add    $112, %rsp
     NEXTI
 
-# miss: fused allocation — the key string and its entry share one malloc block
+# miss: fused allocation — the key string and its entry share one CC(malloc) block
 .Lskss_insert:
     mov    96(%rsp), %rax                   # t
-    mov    %r8, 72(%rsp)                    # h stash (malloc clobbers r8)
+    mov    %r8, 72(%rsp)                    # h stash (CC(malloc) clobbers r8)
     mov    %r9, 104(%rsp)                   # total stash
     lea    28(%r9), %rdi                    # 20 (string header) + total + 1 + 7
     and    $-8, %rdi                        # padded key block
     add    $40, %rdi                        # + sizeof(TableEntry) (40)
     call   .Lfor_flush              # drop the loop cache before c code
-    call   malloc@PLT
+    call   CC(malloc)
     movabs $QNAN_BITS, %rsi                 # rsi is clobbered by the c call above
     test   %rax, %rax
     jz     .Lskss_lost                      # allocation failed: drop like the c helper
@@ -3461,14 +3489,14 @@ vm_asm_x86_64_run:
     mov    %rax, %rdi                       # t
     vzeroupper
     call   .Lfor_flush              # drop the loop cache before c code
-    call   table_set_concat_key@PLT
+    call   CC(table_set_concat_key)
     movabs $QNAN_BITS, %rsi
     add    $112, %rsp
     NEXTI
 
 .Lskss_bail:
     add    $112, %rsp
-    jmp    .Ldone
+    jmp    asm_kernel_done
 
 # OP_TABLE_APPEND (69)
     .p2align 4
@@ -3511,21 +3539,21 @@ vm_asm_x86_64_run:
     addl   $1, TBL_array_count(%rdi)
     NEXTI
 .Lta_bail:
-    jmp    .Ldone
+    jmp    asm_kernel_done
 
 # OP_NEW_TABLE (70)
     .p2align 4
 .Lop_new_table:
     movl   4(%rbx), %ecx                     # dest reg
-    # r12 is callee-saved and survives the table_create call: stash old value
+    # r12 is callee-saved and survives the CC(table_create) call: stash old value
     mov    (%r15,%rcx,8), %r12               # old value
     mov    $8, %edi                          # table_create(8)
     call   .Lfor_flush              # drop the loop cache before c code
-    call   table_create@PLT
-    movabs $QNAN_BITS, %rsi                  # table_create clobbers rsi (caller-saved)
+    call   CC(table_create)
+    movabs $QNAN_BITS, %rsi                  # CC(table_create) clobbers rsi (caller-saved)
     movabs $0x7FFC000000000000, %r10         # QNAN | TAG_TABLE(4)<<48
     or     %rax, %r10                        # tagged table value (r10: preserved by dec)
-    movl   4(%rbx), %ecx                     # dest reload: table_create clobbers ecx
+    movl   4(%rbx), %ecx                     # dest reload: CC(table_create) clobbers ecx
     mov    %rsi, %r11
     mov    %r12, %r9
     and    %r11, %r9
@@ -3557,7 +3585,7 @@ vm_asm_x86_64_run:
     mov    %rdi, %rdi                      # chunk arg
     mov    %r8, %rsi                       # constant* arg
     call   .Lfor_flush              # drop the loop cache before c code
-    call   vm_materialize_const_table@PLT
+    call   CC(vm_materialize_const_table)
     movabs $QNAN_BITS, %rsi                # rsi is clobbered by the c call above
     pop    %rdi
     pop    %r8
@@ -3642,7 +3670,7 @@ vm_asm_x86_64_run:
     sub    $8, %rsp                            # align the c call
     vzeroupper
     call   .Lfor_flush              # drop the loop cache before c code
-    call   realloc@PLT
+    call   CC(realloc)
     movabs $QNAN_BITS, %rsi                    # rsi is clobbered by the c call above
     add    $8, %rsp
     pop    %r8                                 # [lb]
@@ -3654,7 +3682,7 @@ vm_asm_x86_64_run:
     pop    %rbx
     movabs $QNAN_BITS, %rsi
     test   %rax, %rax
-    je     .Lcon_bail                          # realloc failed: C retries
+    je     .Lcon_bail                          # CC(realloc) failed: C retries
     # out in rax; append b at out->chars + la; r10=la, r8=lb, r12=b restored
     push   %rax                                # [out]
     push   %r10                                # [la]
@@ -3699,7 +3727,7 @@ vm_asm_x86_64_run:
     push   %r8                                 # [lb]
     vzeroupper
     call   .Lfor_flush              # drop the loop cache before c code
-    call   malloc@PLT
+    call   CC(malloc)
     movabs $QNAN_BITS, %rsi                    # rsi is clobbered by the c call above
     pop    %r8                                 # [lb]
     pop    %r10                                # [la]
@@ -3711,7 +3739,7 @@ vm_asm_x86_64_run:
     pop    %rbx
     movabs $QNAN_BITS, %rsi
     test   %rax, %rax
-    je     .Lcon_bail                          # malloc fail: C handles
+    je     .Lcon_bail                          # CC(malloc) fail: C handles
     # init header (r11=a, r12=b, r10=la, r8=lb restored)
     movl   $1, 0(%rax)                         # ref_count = 1
     movl   $1, 4(%rax)                         # type = VAL_STRING
@@ -3816,7 +3844,7 @@ vm_asm_x86_64_run:
     sub    $8, %rsp                            # align the c call
     vzeroupper
     call   .Lfor_flush              # drop the loop cache before c code
-    call   malloc@PLT
+    call   CC(malloc)
     movabs $QNAN_BITS, %rsi                    # rsi is clobbered by the c call above
     add    $8, %rsp
     pop    %r8                                 # [nlen]
@@ -3895,7 +3923,7 @@ vm_asm_x86_64_run:
     mov    (%r15,%rcx,8), %rsi                # right Value
     vzeroupper
     call   .Lfor_flush              # drop the loop cache before c code
-    call   vm_concat_values@PLT
+    call   CC(vm_concat_values)
     movabs $QNAN_BITS, %rsi                   # rsi is clobbered by the c call above
     mov    0(%rsp), %rbx
     mov    8(%rsp), %rsi
@@ -3918,7 +3946,7 @@ vm_asm_x86_64_run:
     NEXTI
 
 .Lcon_bail:
-    jmp    .Ldone
+    jmp    asm_kernel_done
 
     .p2align 4
 .Lop_and:
@@ -3969,7 +3997,7 @@ vm_asm_x86_64_run:
 .Lop_push_arg:
     mov    VM_args_top(%r14), %ecx
     cmpl   $VM_MAX_ARGS_STACK, %ecx
-    jae    .Ldone                            # overflow: C prints + halts
+    jae    asm_kernel_done                            # overflow: C prints + halts
     movl   4(%rbx), %edx                     # arg reg
     mov    (%r15,%rdx,8), %rdi               # src value
     mov    %rdi, VM_args_stack(%r14,%rcx,8)  # args_stack[args_top] = src
@@ -3988,7 +4016,7 @@ vm_asm_x86_64_run:
 .Lop_call:
     movl   VM_call_depth(%r14), %eax
     cmpl   $(1024 - 1), %eax
-    jae    .Ldone                              # overflow: c prints error
+    jae    asm_kernel_done                              # overflow: c prints error
     call   .Lfor_flush               # callee loops must not read this cache
 # ifdef APEX_JIT_ENABLED
     mov    VM_jit(%r14), %rax
@@ -4003,14 +4031,14 @@ vm_asm_x86_64_run:
     movl   4(%rbx), %edx                       # dest_reg
     movl   12(%rbx), %ecx                      # arg_count
     call   .Lfor_flush              # drop the loop cache before c code
-    call   vm_asm_jit_call_many@PLT
+    call   CC(vm_asm_jit_call_many)
     movabs $QNAN_BITS, %rsi                    # rsi is clobbered by the c call above
     mov    (%rsp), %rsi                        # restore the kernel constant
     add    $32, %rsp
     testb  %al, %al
     jz     .Lop_call_ngate                     # not native: regular call
     cmpb   $0, VM_running(%r14)
-    je     .Ldone                              # callee stopped the vm
+    je     asm_kernel_done                              # callee stopped the vm
     NEXTI
 .Lop_call_ngate:
 # endif
@@ -4028,16 +4056,16 @@ vm_asm_x86_64_run:
 1:  # capacity: current_task frames or 1024
     mov    VM_current_task(%r14), %r10
     test   %r10, %r10
-    jnz    .Ldone                               # coroutine frames: C
+    jnz    asm_kernel_done                               # coroutine frames: C
     movl   VM_current_frame(%r14), %edi
     leal   1(%rdi), %r9d                        # next frame idx
     cmpl   $1024, %r9d
-    jae    .Ldone
+    jae    asm_kernel_done
     mov    VM_frame_capacity(%r14), %r10
     mov    (%r10,%r9,4), %eax                   # cap[next]
     cmp    %r8d, %eax
     jg     .Lcall76_green
-    # grow path: call the shared C helper (may realloc the pool), then retry
+    # grow path: call the shared C helper (may CC(realloc) the pool), then retry
     push   %rbx
     push   %rsi
     push   %r8
@@ -4053,7 +4081,7 @@ vm_asm_x86_64_run:
     mov    %r14, %rdi
     vzeroupper
     call   .Lfor_flush              # drop the loop cache before c code
-    call   vm_ensure_frame_capacity@PLT
+    call   CC(vm_ensure_frame_capacity)
     movabs $QNAN_BITS, %rsi              # rsi is clobbered by the c call above
     testb  %al, %al
     pop    %r15
@@ -4066,7 +4094,7 @@ vm_asm_x86_64_run:
     pop    %r8
     pop    %rsi
     pop    %rbx
-    jz     .Ldone                    # growth failed: halt
+    jz     asm_kernel_done                    # growth failed: halt
     mov    VM_registers(%r14), %r15  # reload regs (pool may move)
     jmp    .Lop_call                 # retry with grown capacity
 .Lcall76_green:
@@ -4204,7 +4232,20 @@ vm_asm_x86_64_run:
     push   %r10
     push   %rax                                  # alignment pad
     call   .Lfor_flush              # drop the loop cache before c code
+#ifdef _WIN32
+    # native-abi fn pointer: reshuffle the SysV layout into the shim's
+    # (fn, vm, name, argc, args, result) argument order
+    mov    %r9, %rax
+    mov    %r8, %r9
+    mov    %rcx, %r8
+    mov    %rdx, %rcx
+    mov    %rsi, %rdx
+    mov    %rdi, %rsi
+    mov    %rax, %rdi
+    call   CC(builtin_indirect)
+#else
     call   *%r9
+#endif
     movzbl %al, %eax                             # ok
     add    $8, %rsp                              # drop pad
     pop    %r10
@@ -4220,7 +4261,7 @@ vm_asm_x86_64_run:
     push   %r10
     push   %rax                                 # alignment pad
     call   .Lfor_flush              # drop the loop cache before c code
-    call   vm_asm_builtin_slow@PLT
+    call   CC(vm_asm_builtin_slow)
     movabs $QNAN_BITS, %rsi            # rsi is clobbered by the c call above
     movzbl %al, %eax                            # ok
     add    $8, %rsp                             # drop pad
@@ -4236,7 +4277,7 @@ vm_asm_x86_64_run:
     push   %r10
     push   %rax                                 # alignment pad
     call   .Lfor_flush              # drop the loop cache before c code
-    call   vm_call_builtin@PLT
+    call   CC(vm_call_builtin)
     movabs $QNAN_BITS, %rsi                     # rsi is clobbered by the c call above
     movzbl %al, %eax                            # ok
     add    $8, %rsp                             # drop pad
@@ -4317,7 +4358,7 @@ vm_asm_x86_64_run:
     movl   4(%rbx), %r9d                       # reload dest after the call
 1:  mov    (%r10), %rax
     mov    %rax, (%r15,%r9,8)                   # regs[dest] = result
-    # free frame
+    # CC(free) frame
     movl   12(%rbx), %ecx
     shl    $3, %rcx
     add    $72, %rcx
@@ -4355,15 +4396,15 @@ vm_asm_x86_64_run:
     .endif
     .if \ARGC == 0
     call   .Lfor_flush                        # drop the loop cache before c code
-    call   vm_asm_jit_call_0@PLT
+    call   CC(vm_asm_jit_call_0)
     .endif
     .if \ARGC == 1
     call   .Lfor_flush                        # drop the loop cache before c code
-    call   vm_asm_jit_call_1@PLT
+    call   CC(vm_asm_jit_call_1)
     .endif
     .if \ARGC == 2
     call   .Lfor_flush                        # drop the loop cache before c code
-    call   vm_asm_jit_call_2@PLT
+    call   CC(vm_asm_jit_call_2)
     .endif
     movabs $QNAN_BITS, %rsi                   # rsi is clobbered by the c call above
     mov    (%rsp), %rsi
@@ -4371,7 +4412,7 @@ vm_asm_x86_64_run:
     testb  %al, %al
     jz     .Lop_\NAME\()_njit                 # not native (or tagged arg): regular
     cmpb   $0, VM_running(%r14)
-    je     .Ldone                             # callee stopped the vm
+    je     asm_kernel_done                             # callee stopped the vm
     NEXTI
 .Lop_\NAME\()_njit:
 # endif
@@ -4516,7 +4557,7 @@ vm_asm_x86_64_run:
 
 .Lcall2_bail_pop2:
     add    $16, %rsp                            # drop the two arg snapshots
-    jmp    .Ldone
+    jmp    asm_kernel_done
 
 # frame capacity insufficient — entered with rax = &functions[func_idx]
 .Lcall2_grow_pop2:
@@ -4530,7 +4571,7 @@ vm_asm_x86_64_run:
     movl   FN_max_registers(%rax), %edx         # needed
     vzeroupper
     call   .Lfor_flush              # drop the loop cache before c code
-    call   vm_ensure_frame_capacity@PLT
+    call   CC(vm_ensure_frame_capacity)
     mov    (%rsp), %rsi                         # restore the kernel constant
     add    $16, %rsp
     testb  %al, %al
@@ -4539,7 +4580,7 @@ vm_asm_x86_64_run:
     mov    (%rbx), %eax                         # re-dispatch this call
     jmp    *(%r13,%rax,8)
 .Lcall_bail:
-    jmp    .Ldone
+    jmp    asm_kernel_done
 
 # RETURN family (81..85)
     .p2align 4
@@ -4614,7 +4655,7 @@ vm_asm_x86_64_run:
     sub    $8, %rsp                    # align the resolve call
     vzeroupper
     call   .Lfor_flush                 # drop the loop cache before c code
-    call   future_resolve@PLT
+    call   CC(future_resolve)
     movabs $QNAN_BITS, %rsi            # rsi is clobbered by the c call above
     add    $8, %rsp
     pop    %r15
@@ -4631,7 +4672,7 @@ vm_asm_x86_64_run:
     movl   $0, VM_current_task(%r14)  # leave coroutine mode
     movb   $0, VM_running(%r14)       # stop this slice
     mov    %rbx, %rax                 # return current ip
-    jmp    .Ldone
+    jmp    asm_kernel_done
 
 .Lret_common:
     # RETURN: incref ret_val if tagged (flags clear happens at .Lret_store_path)
@@ -4710,7 +4751,7 @@ vm_asm_x86_64_run:
     mov    (%rbx), %eax                     # dispatch from the jump target
     jmp    *(%r13,%rax,8)
 .Lret_bail:
-    jmp    .Ldone
+    jmp    asm_kernel_done
 
 # OP_AWAIT (86)
     .p2align 4
@@ -4722,11 +4763,11 @@ vm_asm_x86_64_run:
     mov    %rax, %r8
     and    %r10, %r8
     cmp    %r10, %r8
-    jne    .Ldone                              # plain value: C
+    jne    asm_kernel_done                              # plain value: C
     shr    $48, %rax
     and    $7, %rax
     cmp    $7, %rax
-    jne    .Ldone                              # not future: C
+    jne    asm_kernel_done                              # not future: C
     movl   8(%rbx), %ecx
     mov    (%r15,%rcx,8), %rax
     movabs $PTR_MASK, %r10
@@ -4825,7 +4866,7 @@ vm_asm_x86_64_run:
     shl    $3, %rsi                            # 8 * cap
     vzeroupper
     call   .Lfor_flush              # drop the loop cache before c code
-    call   realloc@PLT                         # rax = new array
+    call   CC(realloc)                         # rax = new array
     movabs $QNAN_BITS, %rsi                    # rsi is clobbered by the c call above
     pop    %rax                                # drop pad
     pop    %rsi                                # [cap] (unused now)
@@ -4871,7 +4912,7 @@ vm_asm_x86_64_run:
     sub    $8, %rsp                            # align the c call
     vzeroupper
     call   .Lfor_flush              # drop the loop cache before c code
-    call   future_start@PLT
+    call   CC(future_start)
     movabs $QNAN_BITS, %rsi                    # rsi is clobbered by the c call above
     add    $8, %rsp
     pop    %r15
@@ -4888,7 +4929,7 @@ vm_asm_x86_64_run:
     movl   $0, VM_current_task(%r14)  # leave coroutine mode
     movb   $0, VM_running(%r14)       # stop this slice
     mov    %rbx, %rax                 # return ip (C halt-tail reschedules)
-    jmp    .Ldone
+    jmp    asm_kernel_done
 
 .Law_top:
     # top-level await: drive the scheduler in C
@@ -4907,7 +4948,7 @@ vm_asm_x86_64_run:
     mov    %r14, %rdi                         # vm
     vzeroupper
     call   .Lfor_flush              # drop the loop cache before c code
-    call   vm_drive_until@PLT
+    call   CC(vm_drive_until)
     movabs $QNAN_BITS, %rsi                   # rsi is clobbered by the c call above
     mov    0(%rsp), %rbx
     mov    8(%rsp), %rsi
@@ -5004,7 +5045,20 @@ vm_asm_x86_64_run:
     push   %r10
     push   %rax                                  # alignment pad
     call   .Lfor_flush              # drop the loop cache before c code
+#ifdef _WIN32
+    # native-abi fn pointer: reshuffle the SysV layout into the shim's
+    # (fn, vm, name, argc, args, result) argument order
+    mov    %r9, %rax
+    mov    %r8, %r9
+    mov    %rcx, %r8
+    mov    %rdx, %rcx
+    mov    %rsi, %rdx
+    mov    %rdi, %rsi
+    mov    %rax, %rdi
+    call   CC(builtin_indirect)
+#else
     call   *%r9
+#endif
     movzbl %al, %eax
     add    $8, %rsp
     pop    %r10
@@ -5021,7 +5075,7 @@ vm_asm_x86_64_run:
     push   %r10
     push   %rax                                  # alignment pad
     call   .Lfor_flush              # drop the loop cache before c code
-    call   vm_asm_builtin_slow@PLT
+    call   CC(vm_asm_builtin_slow)
     movabs $QNAN_BITS, %rsi            # rsi is clobbered by the c call above
     movzbl %al, %eax
     add    $8, %rsp
@@ -5038,7 +5092,7 @@ vm_asm_x86_64_run:
     push   %r10
     push   %rax                                  # alignment pad
     call   .Lfor_flush              # drop the loop cache before c code
-    call   vm_call_builtin@PLT
+    call   CC(vm_call_builtin)
     movabs $QNAN_BITS, %rsi            # rsi is clobbered by the c call above
     movzbl %al, %eax
     add    $8, %rsp
@@ -5133,7 +5187,7 @@ vm_asm_x86_64_run:
     # fut = malloc(160)
     mov    $160, %edi
     call   .Lfor_flush              # drop the loop cache before c code
-    call   malloc@PLT
+    call   CC(malloc)
     movabs $QNAN_BITS, %rsi            # rsi is clobbered by the c call above
     test   %rax, %rax
     jz     .Lac88_bail
@@ -5145,7 +5199,7 @@ vm_asm_x86_64_run:
     movslq %ecx, %rdi
     shl    $3, %rdi
     call   .Lfor_flush              # drop the loop cache before c code
-    call   malloc@PLT
+    call   CC(malloc)
     movabs $QNAN_BITS, %rsi            # rsi is clobbered by the c call above
     test   %rax, %rax
     jz     .Lac88_bail
@@ -5223,7 +5277,7 @@ vm_asm_x86_64_run:
     cmp    %r10, %rax
     jne    2f
     call   .Ldec_ref
-2:  # store tagged fut into dest; keep r12 = UNTAGGED fut for future_start
+2:  # store tagged fut into dest; keep r12 = UNTAGGED fut for CC(future_start)
     movabs $0x7FFF000000000000, %r10  # QNAN | TAG_FUTURE<<48
     mov    %r12, %rax
     or     %r10, %rax
@@ -5232,7 +5286,7 @@ vm_asm_x86_64_run:
     mov    %r14, %rdi
     mov    %r12, %rsi
     call   .Lfor_flush              # drop the loop cache before c code
-    call   future_start@PLT
+    call   CC(future_start)
     movabs $QNAN_BITS, %rsi           # rsi is clobbered by the c call above
     # restore (r13 = dispatch table back!)
     mov    8(%rsp), %rbx
@@ -5248,7 +5302,7 @@ vm_asm_x86_64_run:
     mov    24(%rsp), %r12
     mov    32(%rsp), %r13
     add    $48, %rsp
-    jmp    .Ldone
+    jmp    asm_kernel_done
 
 # OP_LOAD_GLOBAL (89)
     .p2align 4
@@ -5306,28 +5360,28 @@ vm_asm_x86_64_run:
     .p2align 4
 .Lop_halt:
     movb   $0, VM_running(%r14)
-    jmp    .Ldone
+    jmp    asm_kernel_done
 
 # fallback: any unlisted opcode (table holes) : return ip to C
 
     .p2align 4
 .Lop_bail:
-    jmp    .Ldone
+    jmp    asm_kernel_done
 
 # 256-slot opcode dispatch table (unset slots : .Lop_bail)
-    .section .data
-    .align 16
+    .data
+    .balign 16
 .Lhandles_bitmap:
     .quad -1                                # same 0xffff..ffff bytes as the
     .quad 0                                 # upstream filler, without the
                                             # assembler's truncation warning
-    .align 256
+    .balign 256
 
 # slot : handler label. writable and exported: the c side swaps the
-# gate-affected slots between the bridged and bridge-free handler variants
+# gate-affected slots between the bridged and bridge-CC(free) handler variants
 # whenever the jit context appears or goes away (vm_asm_set_jit_gates)
-    .globl  vm_asm_opcode_table
-vm_asm_opcode_table:
+    .globl  EXT(vm_asm_opcode_table)
+EXT(vm_asm_opcode_table):
 .Lopcode_table:
     .quad .Lop_move                # 0
     .quad .Lop_load_const          # 1
@@ -5586,11 +5640,11 @@ vm_asm_opcode_table:
     .quad .Lop_bail             # 254
     .quad .Lop_bail             # 255
 
-# vm_asm_gate_pairs — {opcode, gated entry, gate-free entry}
+# vm_asm_gate_pairs — {opcode, gated entry, gate-CC(free) entry}
 # ifdef APEX_JIT_ENABLED
-    .globl  vm_asm_gate_pairs
-    .align 8
-vm_asm_gate_pairs:
+    .globl  EXT(vm_asm_gate_pairs)
+    .balign 8
+EXT(vm_asm_gate_pairs):
     .quad 19,  .Lop_jump,                .Lop_jump_ngate
     .quad 21,  .Lop_jump_if_eq,          .Lop_jump_if_eq_ngate
     .quad 22,  .Lop_jump_if_neq,         .Lop_jump_if_neq_ngate
@@ -5618,3 +5672,8 @@ vm_asm_gate_pairs:
     .quad 80,  .Lop_call_2,             .Lop_call_2_njit
     .quad -1,  0, 0
 # endif
+
+# mark the stack non-executable
+#if defined(__ELF__)
+    .section .note.GNU-stack,"",@progbits
+#endif

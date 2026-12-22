@@ -34,7 +34,12 @@ else()
 endif()
 
 # normalizes the target cpu name into a short arch tag
-string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" APEX_PROC_LOWER)
+if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+    list(GET CMAKE_OSX_ARCHITECTURES 0 APEX_PROC_NAME)
+else()
+    set(APEX_PROC_NAME "${CMAKE_SYSTEM_PROCESSOR}")
+endif()
+string(TOLOWER "${APEX_PROC_NAME}" APEX_PROC_LOWER)
 if(APEX_PROC_LOWER MATCHES "^(x86_64|amd64)")
     set(APEX_HOST_ARCH "x86-64")
 elseif(APEX_PROC_LOWER MATCHES "^(aarch64|arm64)")
@@ -56,12 +61,15 @@ endif()
 # auto-discovery
 file(GLOB_RECURSE APEX_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/source/*.c")
+# Exclude gen_vm_asm_offsets.c as it's built as a separate executable
+list(FILTER APEX_SOURCES EXCLUDE REGEX "gen_vm_asm_offsets\\.c$")
 list(APPEND APEX_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/main.c")
 
 # pure-asm vm dispatcher (vm_asm_x86-64.S)
+# only on native x86-64 builds; everything else falls back to C VM
 option(APEX_ASM_VM "Use the pure-asm x86-64 VM dispatcher" ON)
-if(APEX_ASM_VM AND APEX_HOST_ARCH STREQUAL "x86-64" AND
-   (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "Darwin"))
+if(APEX_ASM_VM AND NOT CMAKE_CROSSCOMPILING AND
+   APEX_HOST_ARCH STREQUAL "x86-64")
     set(APEX_ASM_VM_AVAILABLE TRUE)
 else()
     set(APEX_ASM_VM_AVAILABLE FALSE)
@@ -69,9 +77,35 @@ endif()
 if(APEX_ASM_VM_AVAILABLE)
     # the assembler only needs to exist on hosts that build the asm vm
     enable_language(ASM OPTIONAL)
+    # derive the struct offsets the kernel reads from the real headers
+    add_executable(gen_vm_asm_offsets source/utils/gen_vm_asm_offsets.c)
+    target_include_directories(gen_vm_asm_offsets PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} source source/vm
+        source/core source/libraries source/utils source/jit source/compiler)
+    target_compile_definitions(gen_vm_asm_offsets PRIVATE APEX_JIT_ENABLED=1)
+    set(APEX_OFFSETS_INC "${CMAKE_CURRENT_BINARY_DIR}/vm_asm_offsets.inc")
+    add_custom_command(OUTPUT "${APEX_OFFSETS_INC}"
+        COMMAND $<TARGET_FILE:gen_vm_asm_offsets> "${APEX_OFFSETS_INC}"
+        DEPENDS gen_vm_asm_offsets
+        COMMENT "Generating asm VM struct offsets"
+        VERBATIM)
+    # the .S #includes "vm_asm_offsets.inc" next to itself
+    add_custom_target(vm_asm_offsets_sync ALL
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${APEX_OFFSETS_INC}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/source/vm/vm_asm_offsets.inc"
+        DEPENDS "${APEX_OFFSETS_INC}"
+        COMMENT "Syncing vm_asm_offsets.inc into source tree")
+    if(APPLE)
+        # clang's integrated assembler mishandles $N immediates inside .macro bodies
+        set(APEX_ASM_COMPILE_FLAGS "-fno-integrated-as")
+    else()
+        set(APEX_ASM_COMPILE_FLAGS "")
+    endif()
     list(APPEND APEX_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/source/vm/vm_asm_x86-64.S")
     set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/source/vm/vm_asm_x86-64.S"
-                                PROPERTIES LANGUAGE ASM)
+                                PROPERTIES LANGUAGE ASM
+                                COMPILE_OPTIONS "${APEX_ASM_COMPILE_FLAGS}")
     message(STATUS "VM dispatcher: ASM x86-64 VM")
 else()
     message(STATUS "VM dispatcher: C VM (ASM x86-64 VM unavailable)")
@@ -113,6 +147,11 @@ endif()
 
 add_executable(apex ${APEX_SOURCES})
 
+# the .S consumes the synced offsets file: generate before compiling it
+if(APEX_ASM_VM_AVAILABLE)
+    add_dependencies(apex gen_vm_asm_offsets vm_asm_offsets_sync)
+endif()
+
 # auto-discovery
 file(GLOB_RECURSE APEX_HEADERS CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/*.h")
@@ -136,9 +175,9 @@ endif()
 
 # propagates the asm-vm toggle
 if(APEX_ASM_VM_AVAILABLE)
-    target_compile_definitions(apex PRIVATE APEX_ASM_MATH_KERNEL=1)
+    target_compile_definitions(apex PRIVATE APEX_ASM_VM=1)
 else()
-    target_compile_definitions(apex PRIVATE APEX_ASM_MATH_KERNEL=0)
+    target_compile_definitions(apex PRIVATE APEX_ASM_VM=0)
 endif()
 
 # baseline warnings and posix compatibility

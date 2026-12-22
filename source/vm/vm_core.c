@@ -56,7 +56,7 @@ void vm_tls_restore(VM* prev) {
     tls_cycle_vm = prev;
 }
 
-#if APEX_ASM_MATH_KERNEL && APEX_JIT_ENABLED
+#if APEX_ASM_VM && APEX_JIT_ENABLED
 // live dispatch table and gate pair list exported by the asm kernel
 extern unsigned long vm_asm_opcode_table[];
 extern const long vm_asm_gate_pairs[];   // {opcode, gated, ungated}, -1 terminated

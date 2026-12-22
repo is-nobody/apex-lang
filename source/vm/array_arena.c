@@ -5,10 +5,18 @@
 
 #include "array_arena.h"
 
-#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <pthread.h>
 #include <sys/mman.h>
+#endif
 
 #define ARENA_SLAB_SIZE   ((size_t)2 << 20)   // 2 MiB, hugepage-sized
 #define ARENA_HDR_SIZE    ((size_t)32)        // keeps payloads 32-byte aligned
@@ -33,7 +41,33 @@ typedef struct {
     size_t      cached_bytes;
 } ArenaClass;
 
+#ifdef _WIN32
+static CRITICAL_SECTION g_lock;
+static volatile LONG g_lock_init = 0;
+
+static void arena_lock(void) {
+    if (!g_lock_init) {
+        InitializeCriticalSection(&g_lock);
+        InterlockedExchange(&g_lock_init, 1);
+    }
+    EnterCriticalSection(&g_lock);
+}
+
+static void arena_unlock(void) {
+    LeaveCriticalSection(&g_lock);
+}
+#else
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void arena_lock(void) {
+    pthread_mutex_lock(&g_lock);
+}
+
+static void arena_unlock(void) {
+    pthread_mutex_unlock(&g_lock);
+}
+#endif
+
 static ArenaClass g_class[ARENA_CLASS_COUNT];
 static uint8_t*   g_slab;      // current bump slab, 2 MiB aligned
 static size_t     g_slab_off;  // bump offset inside g_slab
@@ -56,6 +90,16 @@ static int arena_class_of(int slots) {
 // maps one 2 MiB-aligned slab and advises it hugepage-backed
 static uint8_t* arena_slab_new(void) {
     const size_t a = ARENA_SLAB_SIZE;
+#ifdef _WIN32
+    uint8_t* raw = (uint8_t*)VirtualAlloc(NULL, a * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (raw == NULL) return NULL;
+    uintptr_t start = ((uintptr_t)raw + a - 1) & ~(uintptr_t)(a - 1);
+    if ((void*)start != (void*)raw)
+        VirtualFree(raw, (SIZE_T)((uintptr_t)start - (uintptr_t)raw), MEM_DECOMMIT);
+    uintptr_t end = start + a;
+    VirtualFree((void*)end, (SIZE_T)((uintptr_t)(raw + a * 2) - end), MEM_DECOMMIT);
+    return (uint8_t*)start;
+#else
     uint8_t* raw = (uint8_t*)mmap(NULL, a * 2, PROT_READ | PROT_WRITE,
                                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (raw == MAP_FAILED) return NULL;
@@ -66,6 +110,7 @@ static uint8_t* arena_slab_new(void) {
     munmap((void*)end, (size_t)((uintptr_t)(raw + a * 2) - end));
     madvise((void*)start, a, MADV_HUGEPAGE);  // one fault per 2 MiB, not 512
     return (uint8_t*)start;
+#endif
 }
 
 // refills the thread magazine for one class under the single arena lock
@@ -73,7 +118,7 @@ static void magazine_refill(int c) {
     const size_t payload = (size_t)ARENA_MIN_SLOTS << c;     // class size in slots
     ArenaBlock* head = NULL;
     int n = 0;
-    pthread_mutex_lock(&g_lock);
+    arena_lock();
     while (n < AMAG_CAP) {
         ArenaBlock* b = g_class[c].head;                    // cached block: reuse
         if (b != NULL) {
@@ -95,7 +140,7 @@ static void magazine_refill(int c) {
         head = b;
         n++;
     }
-    pthread_mutex_unlock(&g_lock);
+    arena_unlock();
     t_mag.heads[c] = head;
     t_mag.counts[c] = n;
 }
@@ -132,15 +177,15 @@ void apex_array_free(Value* block, int slots) {
         return;
     }
     const size_t payload = (size_t)ARENA_MIN_SLOTS << c;
-    pthread_mutex_lock(&g_lock);                       // magazine full: park one
+    arena_lock();                                      // magazine full: park one
     if (g_class[c].cached_bytes < ARENA_CACHE_BYTES) { // cache under cap: keep
         b->next = g_class[c].head;
         b->klass = c;
         g_class[c].head = b;
         g_class[c].cached_bytes += payload * sizeof(Value);
-        pthread_mutex_unlock(&g_lock);
+        arena_unlock();
         return;
     }
-    pthread_mutex_unlock(&g_lock);
+    arena_unlock();
     // cache full: drop; its slab stays mapped for future bumps
 }

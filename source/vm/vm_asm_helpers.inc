@@ -37,7 +37,7 @@
     vzeroupper
     push   %rsi
     call   .Lfor_flush                      # drop the loop cache before c code
-    call   free@PLT                         # free the string object
+    call   free                             # free the string object
     pop    %rsi
 .Ldec_string_done:
     pop    %r11
@@ -57,7 +57,7 @@
     vzeroupper
     push   %rsi
     call   .Lfor_flush                      # drop the loop cache before c code
-    call   table_destroy@PLT                # destroy the table
+    call   table_destroy                    # destroy the table
     pop    %rsi
 .Ldec_table_done:
     pop    %r11
@@ -80,7 +80,7 @@
     sub    $8, %rsp     # align the c call (ten pushes leave rsp off by eight)
     vzeroupper
     call   .Lfor_flush  # drop the loop cache before c code
-    call   value_decref@PLT
+    call   CC(value_decref)
     add    $8, %rsp
     pop    %r15
     pop    %r14
@@ -94,14 +94,14 @@
     pop    %rbx
     ret
 
-    .section .data
-    .align 8
+    .data
+    .balign 8
 .Lone:
     .quad 0x3FF0000000000000  # 1.0
     .text
 
-    .section .data
-    .align 8
+    .data
+    .balign 8
 .Lzero:
     .quad 0x0
     .text
@@ -126,10 +126,10 @@
     push   %r13
     push   %r14
     push   %r15
-    sub    $8, %rsp  # align the c call (six pushes leave rsp off by eight)
+    sub    $8, %rsp     # align the c call (six pushes leave rsp off by eight)
     vzeroupper
     call   .Lfor_flush  # drop the loop cache before c code
-    call   value_incref@PLT
+    call   CC(value_incref)
     add    $8, %rsp
     pop    %r15
     pop    %r14
@@ -154,7 +154,7 @@
     addl   $1, (%rdi)    # ++header.ref_count
     ret
 
-    .align 8
+    .balign 8
 .Lc_load_factor:
     .double 0.75
 
@@ -177,7 +177,7 @@
     push   %r15
     vzeroupper
     call   .Lfor_flush                         # drop the loop cache before c code
-    call   table_equal@PLT
+    call   CC(table_equal)
     pop    %r15
     pop    %r14
     pop    %r13
@@ -241,7 +241,7 @@
     lea    STR_chars(%rcx), %rsi
     mov    %edx, %edx                         # length (already matched)
     call   .Lfor_flush                        # drop the loop cache before c code
-    call   memcmp@PLT
+    call   CC(memcmp)
     add    $8, %rsp                           # drop pad
     pop    %r9
     pop    %r8
