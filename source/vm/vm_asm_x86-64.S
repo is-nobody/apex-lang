@@ -1437,7 +1437,7 @@ asm_kernel_done:
 # OP_SWITCH_STR (42)
     .p2align 4
 .Lop_switch_str:
-    movl   8(%rbx), %ecx                      # subj reg
+    movl   4(%rbx), %ecx                      # subj reg (op0)
     mov    (%r15,%rcx,8), %rax                # subj value
     mov    %rsi, %r11
     mov    %rax, %r9
@@ -1448,7 +1448,7 @@ asm_kernel_done:
     and    $7, %eax
     cmp    $3, %eax
     jne    .Lsws_default                      # not string: default
-    movl   8(%rbx), %ecx                      # reload subj reg
+    movl   4(%rbx), %ecx                      # reload subj reg (op0)
     mov    (%r15,%rcx,8), %rax
     movabs $PTR_MASK, %r9
     and    %r9, %rax                          # s
@@ -1493,7 +1493,7 @@ asm_kernel_done:
     # e = &constants[op1].str_switch.entries[((h^addend)&mask)*12]
     mov    VM_chunk(%r14), %rdi
     mov    CHUNK_constants(%rdi), %rdi
-    movl   12(%rbx), %edx
+    movl   8(%rbx), %edx                      # table idx (op1)
     imul   $48, %edx, %edx
     add    %rdx, %rdi                          # &constants[op1]
     mov    %rdi, %r10                          # r10 = c (r13 = dispatch table: keep)
@@ -1580,10 +1580,10 @@ asm_kernel_done:
     # jump to c->str_switch.default_pc; reload c (r10 dead on early bails / after CC(memcmp))
     mov    VM_chunk(%r14), %rdi
     mov    CHUNK_constants(%rdi), %rdi
-    movl   12(%rbx), %edx
+    movl   8(%rbx), %edx                      # table idx (op1)
     imul   $48, %edx, %edx
     add    %rdx, %rdi                          # c
-    movslq 16(%rdi), %rdx                      # default_pc
+    movslq 20(%rdi), %rdx                      # default_pc
     shl    $4, %rdx
     lea    (%rbp,%rdx), %rbx  # code base cached in rbp
     mov    (%rbx), %eax
@@ -1592,7 +1592,7 @@ asm_kernel_done:
 # OP_SWITCH_NUM (43)
     .p2align 4
 .Lop_switch_num:
-    movl   8(%rbx), %ecx                      # subj reg
+    movl   4(%rbx), %ecx                      # subj reg (op0)
     mov    (%r15,%rcx,8), %rax                # subj value
     mov    %rsi, %r11
     mov    %rax, %r9
@@ -1634,7 +1634,7 @@ asm_kernel_done:
     # constants table
     mov    VM_chunk(%r14), %rdi
     mov    CHUNK_constants(%rdi), %rdi
-    movl   12(%rbx), %edx
+    movl   8(%rbx), %edx                      # table idx (op1)
     imul   $48, %edx, %edx
     add    %rdx, %rdi                          # c
     movl   8(%rdi), %r9d                       # mask
@@ -1660,10 +1660,10 @@ asm_kernel_done:
     # jump to c->num_switch.default_pc — reload c
     mov    VM_chunk(%r14), %rdi
     mov    CHUNK_constants(%rdi), %rdi
-    movl   12(%rbx), %edx
+    movl   8(%rbx), %edx                      # table idx (op1)
     imul   $48, %edx, %edx
     add    %rdx, %rdi                          # c
-    movslq 16(%rdi), %r9                       # default_pc
+    movslq 20(%rdi), %r9                       # default_pc
     shl    $4, %r9
     lea    (%rbp,%r9), %rbx  # code base cached in rbp
     mov    (%rbx), %eax
