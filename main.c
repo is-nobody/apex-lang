@@ -28,6 +28,10 @@
 #include <sys/mman.h>
 #endif
 
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
+
 #include "execute.h"
 #include "repl.h"
 #include "platform.h"
@@ -43,6 +47,20 @@ static void setup_utf8_console(void) {
     SetConsoleCP(CP_UTF8);                          // tell console to encode input as utf-8
     _setmode(_fileno(stdout), _O_BINARY);           // disable \n -> \r\n on stdout
     _setmode(_fileno(stderr), _O_BINARY);           // disable \n -> \r\n on stderr
+#endif
+}
+
+// keeps freed heap pages mapped so the next allocation burst does not page-fault them in again
+static void setup_allocator(void) {
+#ifdef __GLIBC__
+    // explicit user settings win over these defaults
+    if (getenv("GLIBC_TUNABLES") || getenv("MALLOC_TRIM_THRESHOLD_") ||
+        getenv("MALLOC_TOP_PAD_") || getenv("MALLOC_MMAP_THRESHOLD_"))
+        return;
+    // setting any of these turns off glibc's dynamic thresholds, so set all three
+    mallopt(M_MMAP_THRESHOLD, 32 * 1024 * 1024);    // large blocks still go to mmap
+    mallopt(M_TRIM_THRESHOLD, 256 * 1024 * 1024);   // retain up to this much free heap top
+    mallopt(M_TOP_PAD, 16 * 1024 * 1024);           // grow the heap in bigger steps
 #endif
 }
 
@@ -307,6 +325,7 @@ static bool has_extension(const char* filename, const char* ext) {
 
 // main entry point: optimized for fast startup
 int main(int argc, char** argv) {
+    setup_allocator();
 #ifdef _WIN32
     // a gui-subsystem build produced by "apex build" for a ui script has no console of its own
     if (GetConsoleWindow() == NULL) {
