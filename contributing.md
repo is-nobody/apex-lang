@@ -118,12 +118,6 @@ Apex permits the use of AI tools to accelerate development, but with restriction
 
 Remember: you are the author of the code, and AI is merely a tool.
 
-**IT IS STRICTLY PROHIBITED** to use AI in any component of `source/core`, especially the VM. Reasons:
-
-- **Performance-critical code paths**: AI-generated code **ALWAYS** contains redundant operations and unnecessary checks, which, when multiplied across millions of executions, leads to performance degradation by orders of magnitude.
-
-- **Deep contextual understanding required**: The core VM relies on complex invariants, execution order guarantees, and subtle interaction mechanisms between components spanning thousands of lines of code. AI lacks understanding of these interdependencies even if it has seen the entire project.
-
 ## Making Changes
 ### Step-by-Step Process
 1. Update your fork before starting:
