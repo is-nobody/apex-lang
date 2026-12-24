@@ -21,6 +21,7 @@ const libDocs: Record<string, string> = {
     'crypto': 'Cryptography library.',
     'zip': 'ZIP archive compression/decompression library.',
     'datetime': 'Date and time library.',
+    'network': 'Network library: HTTP requests, DNS lookup, ping, file transfer and URL encoding.',
     'ui': 'UI library.'
 };
 
@@ -101,7 +102,7 @@ export function activate(context: vscode.ExtensionContext): void {
             const keywords: string[] = [             // sinter language keywords
                 'function', 'if', 'else', 'for', 'in', 'break',
                 'continue', 'return', 'import', 'constant', 'and', 'or',
-                'match', 'case',
+                'match', 'case', 'as', 'async', 'await',
                 'true', 'false', 'none'
             ];
 
@@ -133,7 +134,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 'os.append',              'os.exists',
                 'os.is_file',          'os.is_folder',
                 'os.rename',                'os.move',
-                'os.print',         'os.input_hidden',
+                'os.print',         'os.input_hidden', 'os.args',
 
                 'sys.platform',  'sys.architecture',
                 'sys.host',              'sys.user',
@@ -149,7 +150,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 'math.cos',            'math.tan',
                 'math.asin',          'math.acos',
                 'math.atan',            'math.pi',
-                'math.e',              'math.inf',
+                'math.e',              'math.inf', 'math.max_number',
                 'math.is_nan',      'math.is_inf',
                 'math.drop_decimal', 'math.power',
                 'math.atan2',      'math.radians',
@@ -213,6 +214,12 @@ export function activate(context: vscode.ExtensionContext): void {
                 'datetime.format',                  'datetime.add',
                 'datetime.diff',
 
+                'network.http_get',       'network.http_post',
+                'network.http',           'network.download',
+                'network.upload',         'network.resolve',
+                'network.ping',           'network.local_ip',
+                'network.url_encode',     'network.url_decode',
+
                 'ui.init',          'ui.shutdown',
                 'ui.set_title',     'ui.window_size',
                 'ui.fullscreen',    'ui.tree',
@@ -230,7 +237,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 'ui.separator',     'ui.table',
                 'ui.button',        'ui.checkbox',
                 'ui.input',         'ui.number_input',
-                'ui.text_area',
+                'ui.text_area', 'ui.icon', 'ui.icon_names',
 
                 'number', 'string', 'type'
             ];
