@@ -1,106 +1,27 @@
 # Apex UI Library Reference (27.03)
-The `ui` module lets you build native desktop applications in Apex: a real OS window, real widgets, real menus, dialogs, notifications and file pickers — no browser, no HTML, no external toolkit. Everything is drawn by Apex UI itself straight into a framebuffer, on top of a thin per-platform window backend.
+The `ui` module lets you build native desktop applications in Apex: a real OS window with widgets, menus, dialogs, notifications and file pickers. Everything is drawn by [Apex UI](https://github.com/is-nobody/apex-ui) on top of a thin per-platform window backend.
 
-This document assumes you already know Apex (tables, functions, `if`, `for`, `import`) but have never used a UI API before. It first teaches the model, then lists every function with its arguments, table keys, return values and events.
+This document is for people who know Apex basics (tables, functions, `if`, `for`, `import`) and have not used this UI library yet. It first teaches how the pieces fit together, then describes every function.
 
-**Important:** like the rest of the standard library, most `ui` functions return `none` on error. The exceptions are called out explicitly (`ui.init` returns a boolean, `ui.fullscreen` returns a boolean, pickers return a path or `none`). A missing field on any options/event table reads as `none`, and every option has a sensible default — you only pass the keys you care about.
+Two Apex rules matter in all the examples: dot access works only on modules (`ui.button`), so table fields are read and written with brackets (`ev["key"]`), and conditions must be comparisons (`if flag == true`).
 
 ## Table of Contents
-### Concepts
-- [What the ui Module Is](#what-the-ui-module-is)
-- [Hello World](#hello-world)
-- [The Declarative Model](#the-declarative-model)
-- [Rebuilding the UI](#rebuilding-the-ui)
-- [The Event Loop](#the-event-loop)
-- [Events](#events)
-- [Widget Options](#widget-options)
-- [Layout and Containers](#layout-and-containers)
-- [State and Widget Identity](#state-and-widget-identity)
-
-### Window
-- [ui.init(opts?)](#uiinitopts)
-- [ui.shutdown()](#uishutdown)
-- [ui.set_title(title)](#uiset_titletitle)
-- [ui.window_size()](#uiwindow_size)
-- [ui.fullscreen(enable?)](#uifullscreenenable)
-
-### Rendering and the Loop
-- [ui.render(tree?)](#uirendertree)
-- [ui.next_event()](#uinext_event)
-- [ui.run(callback)](#uiruncallback)
-
-### Widgets
-- [ui.text(content, opts?)](#uitextcontent-opts)
-- [ui.heading(content, opts?)](#uiheadingcontent-opts)
-- [ui.badge(content, opts?)](#uibadgecontent-opts)
-- [ui.button(label, opts?)](#uibuttonlabel-opts)
-- [ui.checkbox(label, opts?)](#uicheckboxlabel-opts)
-- [ui.input(placeholder?, opts?)](#uiinputplaceholder-opts)
-- [ui.text_area(placeholder?, opts?)](#uitext_areaplaceholder-opts)
-- [ui.number_input(opts?)](#uinumber_inputopts)
-- [ui.slider(opts?)](#uislideropts)
-- [ui.dropdown(items, opts?)](#uidropdownitems-opts)
-- [ui.progress(value, opts?)](#uiprogressvalue-opts)
-- [ui.separator(opts?)](#uiseparatoropts)
-- [ui.icon(name, size_or_opts?)](#uiiconname-size_or_opts)
-- [ui.spacer(opts?)](#uispaceropts)
-- [ui.table(desc, opts?)](#uitabledesc-opts)
-- [ui.tabs(tabs, opts?)](#uitabstabs-opts)
-- [ui.statusbar(content, opts?)](#uistatusbarcontent-opts)
-
-### Containers
-- [ui.vbox(children, opts?)](#uivboxchildren-opts)
-- [ui.hbox(children, opts?)](#uihboxchildren-opts)
-- [ui.panel(children, opts?)](#uipanelchildren-opts)
-- [ui.vscroll(children, opts?)](#uivscrollchildren-opts)
-- [ui.hscroll(children, opts?)](#uihscrollchildren-opts)
-- [ui.scroll(children, opts?)](#uiscrollchildren-opts)
-
-### Menus
-- [ui.menubar(items)](#uimenubaritems)
-- [ui.context_menu(items, x?, y?)](#uicontext_menuitems-x-y)
-
-### Dialogs and Notifications
-- [ui.dialog(desc)](#uidialogdesc)
-- [ui.notification(desc)](#uinotificationdesc)
-
-### File Pickers
-- [ui.open_file(opts?)](#uiopen_fileopts)
-- [ui.open_folder(opts?)](#uiopen_folderopts)
-- [ui.save_as(content, opts?)](#uisave_ascontent-opts)
-
-### Keyboard
-- [ui.key()](#uikey)
-- [Key Constants](#key-constants)
-
-### Appendix
-- [A Complete Application](#a-complete-application)
-- [Platform Notes](#platform-notes)
-- [Performance Notes](#performance-notes)
+- **Concepts:** [Hello World](#hello-world) · [The Model](#the-model) · [Passing Options](#passing-options) · [Events](#events) · [Common Options](#common-options) · [Identity and State](#identity-and-state)
+- **Window and loop:** [ui.init](#uiinitopts) · [ui.shutdown](#uishutdown) · [ui.set_title](#uiset_titletitle) · [ui.window_size](#uiwindow_size) · [ui.fullscreen](#uifullscreenenable) · [ui.render](#uirendertree) · [ui.run](#uiruncallback) · [ui.next_event](#uinext_event)
+- **Widgets:** [ui.text](#uitextcontent-opts) · [ui.heading](#uiheadingcontent-opts) · [ui.button](#uibuttonlabel-opts) · [ui.checkbox](#uicheckboxlabel-checked-opts) · [ui.input](#uiinputvalue-opts) · [ui.text_area](#uitext_areavalue-opts) · [ui.number_input](#uinumber_inputvalue-opts) · [ui.dropdown](#uidropdownvalue-items-opts) · [ui.icon](#uiiconname-size_or_opts) · [ui.icon_names](#uiicon_names) · [ui.separator](#uiseparator) · [ui.spacer](#uispacersize-opts) · [ui.table](#uitablecolumns-rows-opts) · [ui.tree](#uitreenodes-opts) · [ui.tabs](#uitabstabs-opts) · [ui.statusbar](#uistatusbaropts)
+- **Containers:** [Layout](#layout) · [ui.vbox / ui.hbox](#uivboxchildren-opts--uihboxchildren-opts) · [ui.panel](#uipanelchildren-opts) · [ui.vscroll / ui.hscroll](#uivscrollchildren-opts--uihscrollchildren-opts)
+- **Overlays:** [ui.menubar](#uimenubarmenus) · [ui.context_menu](#uicontext_menuitems-x-y) · [ui.dialog](#uidialogdesc) · [ui.notification](#uinotificationdesc)
+- **Files and keyboard:** [File Pickers](#file-pickers) · [ui.key](#uikey) · [Built-in Editing Shortcuts](#built-in-editing-shortcuts)
+- **Appendix:** [A Complete Application](#a-complete-application)
 
 # Concepts
-## What the ui Module Is
-Start with `import ui`. The module gives you three kinds of functions:
-
-1. **Window control** — open/close the window, set its title, query its size, toggle fullscreen.
-2. **Widget constructors** — `ui.button`, `ui.text`, `ui.vbox`, … Each one *returns a plain Apex table* (a *descriptor*) describing a widget. Constructors do not draw anything and do not open anything; they just build data.
-3. **The loop** — `ui.render` hands a descriptor tree to the renderer, and `ui.run` / `ui.next_event` deliver user input back to you as event tables.
-
-There is exactly one window per script. The flow is always the same:
-
-```
-ui.init()  →  build a tree of descriptors  →  ui.render(tree)  →  process events  →  rebuild + render again
-```
-
-Because descriptors are ordinary tables, you build UI with the same language features you use everywhere else: functions, tables, string interpolation, `for ... in`. There is no special UI syntax.
-
 ## Hello World
 Create `hello.apex`:
 
 ```apex
 import ui
 
-function on_event(event)
+function on_event(ev)
     return none
 
 ui.init()
@@ -114,46 +35,44 @@ Run it:
 apex hello.apex
 ```
 
-A native window opens showing the text. Line by line:
+A window opens and shows the text. Line by line:
 
-- `ui.init()` opens the window with default options and returns `true` on success.
-- `ui.text("Hello, World!")` builds a one-widget descriptor tree.
-- `ui.render(...)` records that tree and paints it.
-- `ui.run(on_event)` drives the OS message loop, calling `on_event` for every user event, and returns when the user closes the window. The callback returns `none` here because the UI never changes.
+- `ui.init()` opens the window with default settings.
+- `ui.text("Hello, World!")` builds a description of one text widget. Nothing is on screen yet.
+- `ui.render(...)` tells the library to show that description.
+- `ui.run(on_event)` waits for user input, calls `on_event` for each event, and returns when the window is closed. The function returns `none` because nothing on screen ever changes.
 
-That is a complete, runnable Apex UI program. Everything below elaborates on these four calls.
+## The Model
+- A widget constructor (`ui.button`, `ui.vbox`, ...) returns a plain table, called a **descriptor**. It draws nothing.
+- `ui.render(tree)` makes the window match a tree of descriptors.
+- `ui.run(callback)` or `ui.next_event()` deliver user input as event tables.
+- You never mutate widgets. When your data changes, you build a new tree and return it from the callback (or pass it to `ui.render`).
 
-## The Declarative Model
-You never mutate widgets. There is no `button.set_label(...)` anywhere in the API. Instead:
+There is one window per script. Only the regions that changed are repainted, so rebuilding the whole tree is the intended workflow.
 
-- A **descriptor** is a table produced by a constructor. It says *what* the UI should look like right now.
-- `ui.render(tree)` tells the library: "make the window match this tree."
-- When your data changes, you build a **new tree** and render it again.
+The root passed to `ui.render` may be one descriptor or an array of descriptors. An array is stacked vertically with 14 px padding and an 8 px gap. A single root container has no padding unless you set it.
 
-Think of it as `view = f(state)`. Your application state lives in your own variables (a table is a good place for it); the tree is a pure description derived from that state. This is why the API is so small: the only things you can do are *describe* and *react*.
+Think of it as `view = f(state)`. Your data lives in your own variables, a function turns that data into a tree, and event handling changes the data. Here is the whole cycle in a counter:
 
 ```apex
 import ui
 
 state = []
-state.count = 0
-
-function opts(id)
-    o = []
-    o.id = id
-    return o
+state["count"] = 0
 
 function view()
-    n = state.count
+    n = state["count"]
+    o = []
+    o["key"] = "inc"
     return ui.vbox([
         ui.heading("Counter"),
         ui.text("Clicked {n} times"),
-        ui.button("Add one", opts("inc"))
+        ui.button("Add one", o)
     ])
 
 function on_event(ev)
-    if ev.type == "click" and ev.id == "inc"
-        state.count = state.count + 1
+    if ev["type"] == "click" and ev["key"] == "inc"
+        state["count"] = state["count"] + 1
         return view()
     return none
 
@@ -162,32 +81,220 @@ ui.render(view())
 ui.run(on_event)
 ```
 
-Note the pattern: state is a table, so functions can mutate its fields without rebinding any variable. `view()` reads the state and returns a fresh tree; the event handler updates the state and returns the new tree. Returning a tree from the `ui.run` callback is equivalent to calling `ui.render` on it.
+1. `view()` reads `state` and describes the window.
+2. The button has the key `"inc"`, so its clicks can be recognised.
+3. On a click, `on_event` changes `state` and returns a new tree, which replaces the old one.
+4. Any other event returns `none`, which keeps the current tree.
 
-## Rebuilding the UI
-Rebuilding the whole tree on every event sounds wasteful, but it is the intended workflow, for two reasons:
+## Passing Options
+Every option has a default. Build an options table and set the fields you need:
 
-1. **Damage tracking.** After each render, Apex UI snapshots the widget tree and diffs it against the previous frame. Only the rectangles that actually changed are repainted. Rebuilding a tree where one label changed repaints that label, not the window.
-2. **Persistent widget state.** Things the user is in the middle of — focus, caret position, input text, scroll offsets, animation clocks — are kept *per widget* inside the library, keyed by a stable widget identity (see [State and Widget Identity](#state-and-widget-identity)). A rebuilt widget with the same identity keeps its state. Your descriptors do not need to carry the text the user is typing.
+```apex
+o = []
+o["key"] = "save"
+o["width"] = 120
+b = ui.button("Save", o)
+```
 
-So the rule of thumb is: **rebuild freely, keep `id`s stable.** Return a new tree (or call `ui.render`) whenever your state changes; return `none` when nothing visual changed (for example, while the user types into an input whose value you are merely recording).
+A small helper keeps views short:
 
-`ui.render()` with no argument clears the tree — the window stays open but shows no widgets.
+```apex
+function keyed(key)
+    o = []
+    o["key"] = key
+    return o
+```
 
-## The Event Loop
-There are two ways to run the loop. Pick one.
+Most `ui` functions return `none` on error. `ui.init` and `ui.fullscreen` return booleans.
 
-**1. `ui.run(callback)` — recommended.** The library owns the loop. It pumps OS messages, batches events, calls your function once per event, and repaints at most once per batch. If your callback returns a widget tree, that tree takes over rendering; if it returns `none`, the current tree stays. `ui.run` returns when the window closes.
+With that helper, a toolbar that pushes its button to the right looks like this:
+
+```apex
+bar = ui.hbox([
+    ui.text("Status: ready"),
+    ui.spacer(),
+    ui.button("Run", keyed("run"))
+])
+```
+
+The examples below use `keyed` without defining it again.
+
+## Events
+An event is a table describing one thing the user did. A typical handler checks what happened (`type`), then which widget it came from (`key`):
 
 ```apex
 function on_event(ev)
-    // react, optionally return a new tree
+    if ev["type"] == "click" and ev["key"] == "save"
+        ui.set_title("Saved")
+    if ev["type"] == "change" and ev["key"] == "name"
+        name = ev["value"]
+        ui.set_title("Hello, {name}")
     return none
-
-ui.run(on_event)
 ```
 
-**2. `ui.next_event()` — manual.** You own the loop. Each call blocks until the next event and returns it as a table. Use a conditional `for` loop, and stop when the user closes the window:
+Which fields are present depends on the event.
+
+| Field       | Type   | Meaning                                                                |
+|-------------|--------|------------------------------------------------------------------------|
+| `type`      | string | Event kind (see below)                                                 |
+| `key`       | string | The `key` of the source widget, item, node or tab; `""` if it has none |
+| `widget`    | string | Source kind, such as `"button"` or `"tab_close"`; `""` for window events |
+| `value`     | any    | Payload; only meaningful where listed below                            |
+| `x`, `y`    | number | Pointer position (`click` events)                                      |
+| `key_code`  | number | Key events                                                             |
+| `mods`      | number | Key events: shift = 1, ctrl = 2, alt = 4 (bitmask)                     |
+| `scroll_dy` | number | Scroll events                                                          |
+| `from`      | number | `tab_move` only                                                        |
+| `next`      | string | `tab_close` only                                                       |
+
+There is **no** `id` field. Identify the source with `ev["key"]`.
+
+| `type`          | `widget`         | When it happens                          | Payload |
+|-----------------|------------------|------------------------------------------|---------|
+| `"click"`       | widget kind      | A widget was clicked (buttons and checkboxes also with Space / Enter when focused) | |
+| `"click"`       | `"menuitem"`     | Menu bar or context menu item chosen     | |
+| `"click"`       | `"tree"`         | Leaf node clicked                        | |
+| `"click"`       | `"tab"`          | Tab selected; `key` is the tab's key     | |
+| `"click"`       | `"tab_add"`      | The "+" button; `key` is the tabs widget's key | |
+| `"right_click"` | widget kind      | Right mouse button on a widget or tree row | |
+| `"change"`      | `"input"`, `"text_area"` | Text edited                      | `value`: the full new text |
+| `"change"`      | `"input"`        | Typing into a **number input**           | `value`: string |
+| `"change"`      | `"number_input"` | Number stepped (buttons, wheel, Up / Down) | `value`: number |
+| `"change"`      | `"checkbox"`     | Toggled (follows its `click` event)      | `value`: new boolean |
+| `"change"`      | `"dropdown"`     | Option picked                            | `value`: string |
+| `"change"`      | `"tree"`         | Parent node clicked                      | `value`: the requested expanded state |
+| `"change"`      | `"tab_close"`    | Tab close button; `key` is that tab      | `next`: key of the tab to select |
+| `"change"`      | `"tab_move"`     | Tab dragged; `key` is that tab           | `value`: new index, `from`: old index (both **0-based**) |
+| `"change"`      | `"panel_resize"` | Panel being resized                      | `value`: new width |
+| `"change"`      | `"panel_close"`  | Panel header close button                | |
+| `"dialog"`      | `"dialog"`       | Dialog closed; `key` is the dialog's key | `value`: JSON string, see [ui.dialog](#uidialogdesc) |
+| `"key"`         | `""`             | A key was pressed                        | `key_code`, `mods`, `value`: typed text (a string only if the key produced text) |
+| `"scroll"`      | `""`             | Wheel over an area that does not scroll  | `scroll_dy` |
+| `"resize"`      | `""`             | Sent once after resizing stops           | call `ui.window_size()` |
+| `"close"`       | `""`             | The window is closing                    | |
+| `"none"`        | `"notification"` | A notification closed; `key` is its key  | `value`: `true` |
+
+Key events do not say which widget has focus, and they are delivered even when a text field also used the key. While a dialog is open, the keyboard belongs to the dialog.
+
+Test `type` together with `widget` or `key`. For example, a click on an input field is also a `click` event.
+
+## Common Options
+These work on widgets and containers:
+
+| Option          | Type   | Default     | Meaning |
+|-----------------|--------|-------------|---------|
+| `key`           | string | none        | Stable identity, reported as `ev["key"]` (up to 63 bytes) |
+| `width`, `height` | number | auto      | Fixed size in pixels |
+| `min_width`, `max_width` | number | none | Width limits (there is no height equivalent) |
+| `weight`        | number | 0           | Share of the parent's free space along its main axis; ignored if that size is fixed |
+| `align`         | string | `"stretch"` | How **this** widget sits on its parent's cross axis: `"start"`, `"center"`, `"end"`, `"stretch"` |
+| `disabled`      | bool   | false       | Greyed out, ignores input |
+| `visible`       | bool   | true        | Hidden widgets take no space |
+| `on_top`        | bool   | false       | Draw above siblings |
+| `tooltip`       | string | none        | Hover text |
+| `tooltip_delay` | number | 0.5         | Seconds before the tooltip appears |
+| `icon`          | string | none        | Built-in glyph; on a button it is drawn left of the label |
+| `size`          | number | auto        | Glyph size in pixels (up to 256) |
+
+`weight`, `min_width` and `max_width` affect layout; there is no `css_class` or color option.
+
+## Identity and State
+The library keeps focus, caret, selection, undo history, typed text and scroll offsets for each widget. A widget is identified by its parent plus its `key`, or plus its position when it has no `key`. Give a `key` to every widget you handle events from, keep it stable, and make it unique among siblings.
+
+**Who owns the value:**
+- **Checkbox, dropdown, tree expansion, tab list and selection** show exactly what the descriptor says. On a `change` event, store the new value and return a new tree, or the widget will not update.
+- **Text inputs** keep what the user typed while the descriptor value stays the same. Passing a *different* value overwrites the text. Passing the same value again does not reset it; to force a reset, change the `key`.
+
+There are two kinds of state:
+
+- **Your data** lives in your variables. The library never touches it.
+- **Widget state** (focus, caret, scroll position) lives inside the library and survives rebuilds as long as the widget keeps its identity.
+
+So for a text field you can simply record `ev["value"]` and return `none`. There is no need to rebuild on every keystroke.
+
+# Window and Loop
+## ui.init(opts?)
+Opens the window. Call it before rendering. Returns `true` on success, also if the window is already open.
+
+```apex
+o = []
+o["title"] = "My App"
+o["width"] = 800
+o["height"] = 600
+ok = ui.init(o)
+```
+
+`opts` is optional and takes these fields:
+
+| Option       | Default     | Meaning |
+|--------------|-------------|---------|
+| `title`      | `"Apex UI"` | Window title |
+| `width`      | 640         | Initial width |
+| `height`     | 480         | Initial height |
+| `min_width`  | 150         | Minimum width |
+| `min_height` | 34          | Minimum height |
+| `titlebar`   | true        | Use the Apex UI titlebar; `false` uses the system frame. Always off on Android |
+
+## ui.shutdown()
+Closes the window. A running `ui.run` returns.
+
+Typical use is a Quit button:
+
+```apex
+function on_event(ev)
+    if ev["type"] == "click" and ev["key"] == "quit"
+        ui.shutdown()
+    return none
+```
+
+## ui.set_title(title)
+Sets the window title. Call it after `ui.init`.
+
+Use it to show the current document or status:
+
+```apex
+ui.set_title("notes.txt - My App")
+```
+
+## ui.window_size()
+Returns a table with `w` and `h`.
+
+Read it after a `resize` event if your layout depends on the size:
+
+```apex
+size = ui.window_size()
+width = size["w"]
+height = size["h"]
+```
+
+## ui.fullscreen(enable?)
+With a boolean, sets fullscreen on or off; without one, toggles it. Returns the resulting state.
+
+```apex
+state = ui.fullscreen()        // toggle
+state = ui.fullscreen(true)    // on
+state = ui.fullscreen(false)   // off
+```
+
+## ui.render(tree)
+Sets the tree to display. The argument is required; `ui.render(none)` clears the window content.
+
+You call it once before the loop to show the first screen. Inside `ui.run`, returning a tree does the same thing.
+
+```apex
+ui.render(ui.vbox([
+    ui.heading("Settings"),
+    ui.button("Close", keyed("close"))
+]))
+```
+
+## ui.run(callback)
+Runs the event loop until the window closes. The callback is called once per event, and painting happens once per batch of events. Return a new tree to show it, or `none` to keep the current one.
+
+This is the recommended way to run an app, because the library owns the loop and you only react to events.
+
+## ui.next_event()
+The manual alternative to `ui.run`: blocks until the next event and returns it. It can return `none`. Do not mix it with `ui.run`. Use it when you want to own the loop. After handling an event, call `ui.render` yourself if the screen should change.
 
 ```apex
 import ui
@@ -195,677 +302,581 @@ import ui
 ui.init()
 ui.render(ui.text("Close me to exit"))
 
-for true
+running = true
+for running == true
     ev = ui.next_event()
     if ev == none
-        break
-    if ev.type == "close"
-        break
-    // handle ev here; call ui.render(...) again if the UI changed
+        running = false
+    else if ev["type"] == "close"
+        running = false
 
 ui.shutdown()
 ```
 
-Use the manual loop when you need to interleave other work between events; use `ui.run` for everything else. Do not mix them.
-
-## Events
-Every event is a table. The fields below are the union across all event kinds — a given event only carries the fields relevant to it, and the rest read as `none`.
-
-| Key         | Type   | Meaning                                                                                                       |
-|-------------|--------|---------------------------------------------------------------------------------------------------------------|
-| `type`      | string | Event kind: `"click"`, `"change"`, `"key"`, `"scroll"`, `"close"`, `"resize"`                                 |
-| `id`        | string | The `id` option of the widget that produced the event (or the `key` of a menu/dialog item)                    |
-| `value`     | any    | New value for `"change"` events — string for inputs, number for sliders/number inputs, boolean for checkboxes |
-| `x`         | number | Mouse x position (click/scroll events)                                                                        |
-| `y`         | number | Mouse y position (click/scroll events)                                                                        |
-| `button`    | number | Mouse button number (click events)                                                                            |
-| `key_code`  | number | Key code (key events) — compare against [ui.key()](#uikey) constants                                          |
-| `mods`      | number | Modifier bitmask (key events): shift = 1, ctrl = 2, alt = 4                                                   |
-| `text`      | string | UTF-8 text the key produced, if any (empty for non-printable keys)                                            |
-| `scroll_dy` | number | Wheel delta (scroll events)                                                                                   |
-
-The core kinds:
-
-- **`click`** — a button was pressed, or a menu item was chosen. Identify the source by `id`.
-- **`change`** — a widget's value was edited (input, text area, number input, slider, checkbox, dropdown). The new value is in `value`.
-- **`key`** — keyboard input. Use `key_code` + `mods` for shortcuts, `text` for typed characters.
-- **`scroll`** — mouse wheel. `scroll_dy` is the vertical delta.
-- **`close`** — the user asked to close the window. In a manual loop, break and call `ui.shutdown()`. `ui.run` handles this for you.
-- **`resize`** — the client area changed size. Query the new size with `ui.window_size()`.
-
-Widgets without an `id` still emit events, but you cannot tell them apart — give every interactive widget an `id`.
-
-## Widget Options
-Every widget constructor takes an optional trailing **options table**. These keys are shared by all widgets:
-
-| Key         | Type    | Default | Meaning                                                                                                    |
-|-------------|---------|---------|------------------------------------------------------------------------------------------------------------|
-| `id`        | string  | none    | Stable identity. Reported back as `ev.id` on events, and used to preserve per-widget state across rebuilds |
-| `css_class` | string  | none    | A styling tag carried on the descriptor                                                                    |
-| `width`     | number  | auto    | Explicit pixel width; `0` or omitted means "compute from content/layout"                                   |
-| `height`    | number  | auto    | Explicit pixel height; `0` or omitted means auto                                                           |
-| `disabled`  | boolean | `false` | Greyed out and ignores input                                                                               |
-| `checked`   | boolean | `false` | Initial state (checkbox)                                                                                   |
-
-Build options like any other table:
-
-```apex
-o = []
-o.id = "save"
-o.width = 120
-o.disabled = false
-btn = ui.button("Save", o)
-```
-
-Individual widgets accept a few extra keys in the same table (`min`/`max`/`value` for sliders, and so on) — documented in each widget's section below.
-
-## Layout and Containers
-Containers are widgets whose content is a **table of child descriptors**:
-
-- `ui.vbox([...])` stacks children vertically.
-- `ui.hbox([...])` lays children out horizontally.
-- `ui.panel([...])` groups children visually.
-- `ui.vscroll([...])` / `ui.hscroll([...])` add vertical / horizontal scrolling.
-- `ui.spacer()` inserts flexible empty space — the standard trick to push siblings apart.
-
-The layout engine sizes everything automatically: text widgets measure their text, containers distribute space, and explicit `width`/`height` options override the computed size. A typical "toolbar with a right-aligned button" is just:
-
-```apex
-ui.hbox([
-    ui.text("Status: ready"),
-    ui.spacer(),
-    ui.button("Run", opts("run"))
-])
-```
-
-Trees nest arbitrarily: a `vbox` of `hbox`es of panels is normal. Headings get a larger font and extra line height automatically.
-
-## State and Widget Identity
-Two kinds of state exist, and keeping them straight is the key to using this API well:
-
-1. **Application state** — your variables. The library never touches these. You read them in `view()` and write them in event handlers.
-2. **Widget state** — focus, caret, input buffers, scroll position, hover/animation clocks. The library owns these and persists them across rebuilds.
-
-A widget's identity is derived from its position in the tree plus its `id` (or its index among siblings when no `id` is given). Consequences:
-
-- Give interactive widgets an explicit, stable `id`. It survives rebuilds, so the user's caret/scroll/focus survive too.
-- If you reorder children or change ids, treat the affected widgets as new — their internal state resets.
-- You do not need to feed an input's current text back into its descriptor on every keystroke; the widget already holds it. Record `ev.value` into your state and return `none`.
-
-# Window
-## ui.init(opts?)
-Opens the native window if it is not already open. Calling it again while the window is open is safe. Returns `true` on success, `false` on failure.
-
-`opts` is an optional table:
-
-| Key          | Type    | Default     | Meaning                                                                                 |
-|--------------|---------|-------------|-----------------------------------------------------------------------------------------|
-| `title`      | string  | `"Apex UI"` | Window title (also drawn in the custom titlebar)                                        |
-| `width`      | number  | built-in    | Initial client width in pixels                                                          |
-| `height`     | number  | built-in    | Initial client height in pixels                                                         |
-| `min_width`  | number  | built-in    | Minimum width the user can resize to                                                    |
-| `min_height` | number  | built-in    | Minimum height the user can resize to                                                   |
-| `chrome`     | boolean | —           | Draw the custom Apex titlebar instead of the native frame. Always forced off on Android |
-
-```apex
-import ui
-
-o = []
-o.title = "My App"
-o.width = 800
-o.height = 600
-ok = ui.init(o)
-if ok == false
-    // window could not be created
-```
-
-## ui.shutdown()
-Closes the native window. The UI context stays alive, so you can call `ui.init()` again later to open a fresh window. Returns `none`. In a `ui.run` app the loop has already ended by the time you would call this; it is mainly for manual loops.
-
-## ui.set_title(title)
-Sets the window title (and the custom titlebar text) to the string `title`. Returns `none`.
-
-```apex
-ui.set_title("notes.txt — My App")
-```
-
-## ui.window_size()
-Returns the current client area size as a table with numeric keys `w` and `h`, in pixels. Returns `none` if there is no window.
-
-```apex
-size = ui.window_size()
-width = size.w
-height = size.h
-```
-
-## ui.fullscreen(enable?)
-Controls fullscreen. With a boolean argument, sets fullscreen to that state; with no argument, toggles it. Returns the **resulting** fullscreen state as a boolean.
-
-```apex
-state = ui.fullscreen()        // toggle
-state = ui.fullscreen(true)    // force on
-state = ui.fullscreen(false)   // force off
-```
-
-# Rendering and the Loop
-## ui.render(tree?)
-Records `tree` (a widget descriptor, usually a container) as the current widget tree and schedules a repaint. Returns `none`. With no argument (or a non-table), clears the tree. This is the "make the window look like this" call; see [Rebuilding the UI](#rebuilding-the-ui).
-
-```apex
-ui.render(ui.vbox([
-    ui.heading("Settings"),
-    ui.checkbox("Enable feature", opts("feature"))
-]))
-```
-
-## ui.next_event()
-Blocks until the next UI event is available and returns it as a table (see [Events](#events)). Returns `none` when there is no window. Use it inside your own loop; see [The Event Loop](#the-event-loop).
-
-## ui.run(callback)
-Drives the message loop with batched repaints until the window closes, then returns. `callback` is a function value taking one argument (the event table). Its return value controls rendering:
-
-- return a **widget tree** → it takes over rendering (same as `ui.render(tree)`);
-- return **`none`** → the current tree is kept.
-
-```apex
-function on_event(ev)
-    if ev.type == "click" and ev.id == "quit"
-        ui.shutdown()
-    return none
-
-ui.run(on_event)
-```
-
 # Widgets
-All constructors return a descriptor table and accept the shared [options table](#widget-options) as their last argument. They never draw or block.
-
 ## ui.text(content, opts?)
-A line (or wrapped block) of body text. `content` is a string; interpolation makes it the natural way to display state. Emits no events.
+A line of body text.
+
+Use it for labels and to display values with string interpolation. It sends no events you normally need.
 
 ```apex
-ui.text("Hello, {name}")
+name = "Ann"
+greeting = ui.text("Hello, {name}")
 ```
 
 ## ui.heading(content, opts?)
-A line of heading text — larger font and extra vertical room compared to `ui.text`. Emits no events.
+Larger heading text.
+
+Use it for page and section titles.
 
 ```apex
-ui.heading("Dashboard")
-```
-
-## ui.badge(content, opts?)
-A small badge/tag for short status labels ("NEW", "3", "BETA"). Emits no events.
-
-```apex
-ui.badge("BETA")
+title = ui.heading("Dashboard")
 ```
 
 ## ui.button(label, opts?)
+A push button. Emits `click`.
 
-A push button with the text `label`. Emits **`click`** with `id` set to the button's `id` option.
+Give it a `key` and check for that key in your handler. Add `icon` to draw a glyph to the left of the label.
 
 ```apex
-ui.button("Save", opts("save"))
+o = keyed("save")
+o["icon"] = "download"
+o["tooltip"] = "Save the file"
+save = ui.button("Save", o)
 ```
 
-## ui.checkbox(label, opts?)
-A checkbox with a text label. Set the initial state with `opts.checked = true`. Emits **`change`**; `ev.value` is the new checked state (boolean).
+## ui.checkbox(label, checked, opts?)
+`checked` is required (boolean, or a number where non-zero means checked). Emits `click`, then `change`.
+
+The checkbox shows what you pass in, so store the new value and rebuild, otherwise it will not visibly change.
 
 ```apex
-o = opts("dark")
-o.checked = true
-ui.checkbox("Dark mode", o)
+state = []
+state["dark"] = false
+
+function view()
+    return ui.checkbox("Dark mode", state["dark"], keyed("dark"))
+
+function on_event(ev)
+    if ev["type"] == "change" and ev["key"] == "dark"
+        state["dark"] = ev["value"]
+        return view()
+    return none
 ```
 
-## ui.input(placeholder?, opts?)
-A single-line text field. `placeholder` is the grey hint shown while empty. Emits **`change`** as the user edits; `ev.value` is the current string. The widget keeps its own buffer and caret across rebuilds — record the value, return `none`, and do not rebuild on every keystroke.
+## ui.input(value, opts?)
+A single-line text field. The first argument is the **current text**, not a placeholder; use `""` for an empty field. Inputs have no placeholder option (dialog fields do).
+
+Record the text as the user types; the field keeps its own content and caret.
 
 ```apex
-ui.input("Search...", opts("search"))
+state = []
+state["name"] = ""
+
+function on_event(ev)
+    if ev["type"] == "change" and ev["key"] == "name"
+        state["name"] = ev["value"]
+    return none
+
+field = ui.input(state["name"], keyed("name"))
 ```
 
-## ui.text_area(placeholder?, opts?)
-A multi-line text editor. Same contract as `ui.input`: **`change`** events with the full text in `ev.value`; internal buffer, line cache and caret are widget state.
+## ui.text_area(value, opts?)
+A multi-line text field. Enter inserts a new line.
+
+| Option   | Meaning |
+|----------|---------|
+| `rows`   | Visible rows, clamped to 2–20 |
+| `gutter` | `true` shows line numbers |
+| `bare`   | `true` removes the border |
+
+It works like `ui.input`: `change` events carry the whole text. This one is a small editor with line numbers:
 
 ```apex
-ui.text_area("Write something...", opts("editor"))
+o = keyed("editor")
+o["rows"] = 12
+o["gutter"] = true
+editor = ui.text_area("", o)
 ```
 
-## ui.number_input(opts?)
-A numeric entry control. Configure it through the options table (`value`, `min`, `max`). Emits **`change`** with a number in `ev.value`.
+## ui.number_input(value, opts?)
+A numeric field with step controls. Options: `min`, `max`, `step` (default 1). The wheel and the Up / Down keys step the value.
+
+Typing and stepping report differently (see [Events](#events)), so convert with `number(ev["value"])` and match on `ev["key"]`. Limits are applied when stepping; validate typed values yourself.
 
 ```apex
-o = opts("port")
-o.value = 8080
-o.min = 1
-o.max = 65535
-ui.number_input(o)
+o = keyed("port")
+o["min"] = 1
+o["max"] = 65535
+port = ui.number_input(8080, o)
 ```
 
-## ui.slider(opts?)
-A draggable range control. Options: `value` (current position), `min`, `max`. Emits **`change`** with the new number in `ev.value`.
+## ui.dropdown(value, items, opts?)
+`value` is the selected string and `items` is an array of strings. Both are required. Store `ev["value"]` on `change` and render again.
+
+Click it to open the list, then click an option.
 
 ```apex
-o = opts("volume")
-o.min = 0
-o.max = 100
-o.value = 30
-ui.slider(o)
-```
-
-## ui.dropdown(items, opts?)
-A drop-down selector. `items` is a table of option strings. Emits **`change`** when the selection changes; `ev.value` carries the selection.
-
-```apex
-ui.dropdown(["Small", "Medium", "Large"], opts("size"))
-```
-
-## ui.progress(value, opts?)
-A progress bar. `value` is a number describing completion (a fraction from 0 to 1). Emits no events; rebuild with a new value to advance it.
-
-```apex
-ui.progress(0.5)
-```
-
-## ui.separator(opts?)
-A visual dividing line between sections. Emits no events.
-
-```apex
-ui.vbox([ui.text("Above"), ui.separator(), ui.text("Below")])
+size = ui.dropdown("Medium", ["Small", "Medium", "Large"], keyed("size"))
 ```
 
 ## ui.icon(name, size_or_opts?)
-A built-in icon glyph. `name` is one of the canonical names below (common
-aliases also resolve). The optional second argument is either a pixel `size`
-number or an options table; the table accepts the shared options plus:
+Draws a built-in glyph, which can act as a small icon button if you give it a key. The second argument is a size in pixels or an options table. An unknown name is shown as text. Clicks are reported with `widget == "icon"`.
 
-| Key    | Type   | Default | Meaning                                        |
-|--------|--------|---------|------------------------------------------------|
-| `size` | number | 18      | Glyph size in pixels                            |
-
-The icon is dim grey at rest and full foreground color while hovered, and it
-is focusable and clickable — give it a `key` and listen for `click` events.
-An unknown `name` falls back to a plain text widget. Emits **`click`**.
+| Name | Aliases | Name | Aliases |
+|------|---------|------|---------|
+| `lightning` | `bolt`, `flash` | `minus` | `remove` |
+| `home` | `house` | `trash` | `delete` |
+| `search` | `magnifier`, `zoom` | `folder` | `directory` |
+| `settings` | | `file` | `document` |
+| `user` | `person` | `download` | `save` |
+| `star` | `favorite` | `upload` | |
+| `heart` | `like` | `info` | |
+| `check` | `done`, `ok` | `warning` | `alert` |
+| `close` | `x`, `cancel` | `plus` | `add` |
 
 ```apex
-ui.hbox([
+row = ui.hbox([
     ui.icon("lightning", 32),
-    ui.icon("home", opts("home")),
+    ui.icon("home", keyed("home")),
     ui.icon("search")
 ])
 ```
 
-Any text-bearing widget can also carry a built-in glyph: add an `icon` field
-to a `ui.button` options table to draw it left of the label, or to a
-statusbar item to draw it in place of (or beside) the item text:
+## ui.icon_names()
+Returns the 18 canonical icon names. They are currently stored at indices 2–19 rather than 1–18, so loop over the table with `for name in names` instead of indexing it.
 
 ```apex
-o = opts("save")
-o.icon = "download"
-ui.button("Save", o)
-
-function status_item(icon, text)
-    s = []
-    if icon != ""
-        s["icon"] = icon
-    if text != ""
-        s["text"] = text
-    return s
-
-sb = []
-sb["left"] = [status_item("info", ""), status_item("warning", "12 issues")]
-ui.statusbar(sb)
+names = ui.icon_names()
+icons = []
+i = 1
+for name in names
+    icons[i] = ui.icon(name, 24)
+    i = i + 1
+gallery = ui.hbox(icons)
 ```
 
-The built-in set (canonical names):
+## ui.separator()
+A horizontal rule.
 
-```
-lightning home search settings user star heart check close
-plus minus trash folder file download upload info warning
-```
-
-`ui.icon_names()` returns those names as an array at runtime:
+Use it to divide sections:
 
 ```apex
-for nm in ui.icon_names()
-    os.output("icon: {nm}")
+box = ui.vbox([ui.text("Above"), ui.separator(), ui.text("Below")])
 ```
 
-## ui.spacer(opts?)
-Flexible empty space. With no explicit size it expands to fill available room, pushing siblings apart; pin it with `width`/`height` for a fixed gap. Emits no events.
+## ui.spacer(size?, opts?)
+A spacer is empty room between widgets. Without arguments, it is a flexible gap (`weight = 1`) that pushes siblings apart. A number sets a fixed **width**, for use in an `hbox`. For a fixed vertical gap, use the `height` option:
 
 ```apex
-ui.hbox([ui.text("left"), ui.spacer(), ui.text("right")])
+o = []
+o["height"] = 24
+gap = ui.spacer(none, o)
 ```
 
-## ui.table(desc, opts?)
-A data table widget. `desc` describes the column headers (`columns`, a table of strings) and the row data (`rows`, a table of row tables).
+## ui.table(columns, rows, opts?)
+`columns` is an array of strings, or of tables with `label`, `align` (`"start"`, `"center"`, `"end"`) and `width`. `rows` is an array of arrays.
+
+**Cells must be strings.** Other values are shown empty, so convert with `string(n)`. Extra cells are ignored.
+
+| Option   | Default | Meaning |
+|----------|---------|---------|
+| `header` | true    | Show the header row |
+| `stripe` | false   | Alternate row shading |
+
+Use it to show rows of data.
 
 ```apex
-d = []
-d.columns = ["Name", "Size"]
-d.rows = [
-    ["main.apex", 120],
-    ["utils.apex", 80]
-]
-ui.table(d, opts("files"))
+price = []
+price["label"] = "Price"
+price["align"] = "end"
+
+o = []
+o["stripe"] = true
+
+goods = ui.table(["Item", price], [["Apple", "1.20"], ["Pear", "1.50"]], o)
 ```
 
-## ui.tabs(tabs, opts?)
-A tabbed container. `tabs` is a table of tab descriptors; each pairs a `label` with the widget tree (`items`) shown while that tab is active.
+## ui.tree(nodes, opts?)
+Each node is a table with `label`, `key`, `expanded` and `nodes` (child array).
+
+| Option     | Default | Meaning |
+|------------|---------|---------|
+| `selected` | none    | Key of the highlighted node |
+| `indent`   | 14      | Pixels per level, clamped to 4–64 |
+
+Events use the **node's** key, so give every node a unique one. A leaf sends `click`; a parent sends `change`, and you must store `ev["value"]` in that node's `expanded` field and render again.
+
+A tree shows nested data such as folders. This example keeps the open state in the node itself:
 
 ```apex
-general = []
-general.label = "General"
-general.items = [ui.text("General settings")]
+file = []
+file["label"] = "main.apex"
+file["key"] = "main"
 
-advanced = []
-advanced.label = "Advanced"
-advanced.items = [ui.checkbox("Experimental mode", opts("exp"))]
+folder = []
+folder["label"] = "src"
+folder["key"] = "src"
+folder["expanded"] = false
+folder["nodes"] = [file]
 
-ui.tabs([general, advanced])
-```
+function view()
+    return ui.tree([folder])
 
-## ui.statusbar(content, opts?)
-A status bar strip, typically placed at the bottom of the root container. `content` is the text to display.
-
-```apex
-ui.vbox([
-    ui.text("Document body"),
-    ui.spacer(),
-    ui.statusbar("Ready")
-])
-```
-
-# Containers
-Containers take a **table of child descriptors** plus the shared options table. Children are laid out automatically; see [Layout and Containers](#layout-and-containers).
-
-## ui.vbox(children, opts?)
-Vertical stack — children top to bottom.
-
-```apex
-ui.vbox([ui.heading("Title"), ui.text("Body"), ui.button("OK", opts("ok"))])
-```
-
-## ui.hbox(children, opts?)
-Horizontal row — children left to right.
-
-```apex
-ui.hbox([ui.button("Back", opts("back")), ui.button("Next", opts("next"))])
-```
-
-## ui.panel(children, opts?)
-A grouped/bordered container for visually sectioning content.
-
-```apex
-ui.panel([ui.heading("Account"), ui.input("Username", opts("user"))])
-```
-
-## ui.vscroll(children, opts?)
-A vertically scrolling container. Scroll position is widget state and survives rebuilds with a stable `id`.
-
-## ui.hscroll(children, opts?)
-A horizontally scrolling container.
-
-## ui.scroll(children, opts?)
-The vertical scrolling container under its generic name — same behavior as `ui.vscroll`.
-
-```apex
-ui.vscroll([
-    ui.text("line one"),
-    ui.text("line two"),
-    ui.text("line three")
-], opts("log"))
-```
-
-# Menus
-Menu items are plain tables with these keys:
-
-| Key     | Type   | Meaning                                                              |
-|---------|--------|----------------------------------------------------------------------|
-| `label` | string | Caption shown to the user                                            |
-| `key`   | string | Script-visible identity — arrives as `ev.id` when the item is chosen |
-| `items` | table  | Optional submenu: a nested table of items (recursive)                |
-
-A helper keeps menu construction readable:
-
-```apex
-function menu_item(label, key)
-    it = []
-    it.label = label
-    it.key = key
-    return it
-```
-
-## ui.menubar(items)
-Installs the window menu bar. `items` is a table of top-level menus, each with a `label` and an `items` array. Choosing any item emits an event whose `id` is that item's `key`. Returns `none`.
-
-```apex
-file_menu = []
-file_menu.label = "File"
-file_menu.items = [
-    menu_item("Open...", "open"),
-    menu_item("Save", "save"),
-    menu_item("Quit", "quit")
-]
-
-ui.menubar([file_menu])
-```
-
-Handle selections in your event callback by `id`:
-
-```apex
 function on_event(ev)
-    if ev.id == "open"
-        path = ui.open_file()
-    if ev.id == "quit"
-        ui.shutdown()
+    if ev["type"] == "change" and ev["key"] == "src"
+        folder["expanded"] = ev["value"]
+        return view()
     return none
 ```
 
-## ui.context_menu(items, x?, y?)
-Opens a context (right-click style) menu. With only `items`, it opens at the current cursor position; with `x` and `y` (numbers), it opens at those window coordinates — for example the `ev.x` / `ev.y` of a click. Items use the same format as the menubar, including nested `items` submenus. Choosing an item emits an event with the item's `key` as `id`. Returns `none`.
+## ui.tabs(tabs, opts?)
+A tab strip. It does not hold page content: render the selected page yourself below it. Each tab is a table with `label`, `key` and optional `closeable`.
+
+| Option       | Default | Meaning |
+|--------------|---------|---------|
+| `selected`   | none    | Key of the active tab |
+| `closeable`  | true    | Default for tabs without their own setting |
+| `add_button` | true    | Show the "+" button |
+| `reorder`    | true    | Allow drag to reorder |
+
+Your code applies every change (select, add, close, move) to its own tab list. See the [events table](#events).
+
+A minimal two-page layout without closing or adding:
 
 ```apex
-ui.context_menu([
-    menu_item("Cut", "cut"),
-    menu_item("Copy", "copy"),
-    menu_item("Paste", "paste")
-])
+one = []
+one["label"] = "General"
+one["key"] = "general"
+two = []
+two["label"] = "About"
+two["key"] = "about"
+
+state = []
+state["tab"] = "general"
+
+function view()
+    o = []
+    o["selected"] = state["tab"]
+    o["closeable"] = false
+    o["add_button"] = false
+    o["reorder"] = false
+
+    body = "General settings"
+    if state["tab"] == "about"
+        body = "Version 1.0"
+    return ui.vbox([ui.tabs([one, two], o), ui.text(body)])
+
+function on_event(ev)
+    if ev["type"] == "click" and ev["widget"] == "tab"
+        state["tab"] = ev["key"]
+        return view()
+    return none
 ```
 
-# Dialogs and Notifications
-## ui.dialog(desc)
-Shows a modal dialog. `desc` keys:
+## ui.statusbar(opts)
+A bar with a `left` and a `right` item array. Each item is a table with `text` (or `content` / `label`), and optional `key`, `tooltip`, `icon` and `size`. An `icon` is drawn left of the text, or alone if the item has no text. Clicks are reported with `widget == "status_item"`.
 
-| Key       | Type   | Meaning                                                                        |
-|-----------|--------|--------------------------------------------------------------------------------|
-| `key`     | string | Script-visible identity for the dialog, reported back through the event stream |
-| `title`   | string | Heading text                                                                   |
-| `message` | string | Body text                                                                      |
-
-Returns `none` immediately; the dialog's outcome is reported as an event identified by its `key`.
+The status bar is an ordinary widget: place it last in a full-height `vbox`, after a child with `weight = 1`.
 
 ```apex
+item = []
+item["text"] = "Ready"
+item["key"] = "state"
+bar = []
+bar["left"] = [item]
+status = ui.statusbar(bar)
+```
+
+# Containers
+## Layout
+Containers are widgets that hold other widgets, and they can be nested freely: a `vbox` of `hbox`es of panels is normal. Widgets are sized from their content unless you say otherwise.
+
+`vbox`, `panel` and `vscroll` arrange children vertically; `hbox` and `hscroll` horizontally.
+
+| Option    | Default   | Meaning |
+|-----------|-----------|---------|
+| `gap`     | 8         | Space between children |
+| `padding` | 0         | Inner padding |
+| `justify` | `"start"` | `"start"`, `"center"`, `"end"`, `"space-between"`, `"space-around"`, `"space-evenly"`. Only applies when no child has a `weight` |
+
+Cross-axis alignment is set on each child with `align`.
+
+## ui.vbox(children, opts?) / ui.hbox(children, opts?)
+A vertical or horizontal stack of an array of descriptors.
+
+```apex
+o = []
+o["padding"] = 16
+o["gap"] = 12
+
+form = ui.vbox([
+    ui.text("Name"),
+    ui.input("", keyed("name")),
+    ui.hbox([ui.spacer(), ui.button("OK", keyed("ok"))])
+], o)
+```
+
+## ui.panel(children, opts?)
+A vertical container with a rounded background.
+
+| Option      | Meaning |
+|-------------|---------|
+| `title`     | Adds a header with a close button |
+| `collapsed` | Hides the body; controlled by your code (clicking the header does not toggle it) |
+| `resizable` | Drag to change width; on by default when `min_width` or `max_width` is set |
+
+After `panel_close`, set `visible = false` in your next tree, or the panel returns on rebuild.
+
+Use it to group related widgets.
+
+```apex
+o = keyed("tools")
+o["title"] = "Tools"
+o["padding"] = 12
+o["min_width"] = 160
+o["max_width"] = 320
+tools = ui.panel([ui.button("Build", keyed("build"))], o)
+```
+
+## ui.vscroll(children, opts?) / ui.hscroll(children, opts?)
+Scrollable containers. The mouse wheel scrolls them. Give them a `weight` or a fixed size so their content can overflow.
+
+```apex
+lines = []
+i = 1
+for i <= 100
+    lines[i] = ui.text("Line {i}")
+    i = i + 1
+
+o = []
+o["weight"] = 1
+list = ui.vscroll(lines, o)
+```
+
+# Overlays
+## ui.menubar(menus)
+Installs the window menu bar, which stays until replaced. Call `ui.menubar()` to remove it. It is not part of the render tree.
+
+Each top-level menu has `label`, `key` and `items`. Each item has:
+
+| Field       | Meaning |
+|-------------|---------|
+| `label`     | Text |
+| `key`       | Reported as `ev["key"]` when chosen |
+| `shortcut`  | Hint text only; handle the key yourself |
+| `items`     | Submenu |
+| `separator` | `true` draws a divider |
+
+```apex
+open = []
+open["label"] = "Open"
+open["key"] = "open"
+open["shortcut"] = "Ctrl+O"
+
+line = []
+line["separator"] = true
+
+quit = []
+quit["label"] = "Quit"
+quit["key"] = "quit"
+
+menu = []
+menu["label"] = "File"
+menu["items"] = [open, line, quit]
+
+ui.menubar([menu])
+```
+
+Choosing an item sends a `click` event with the item's `key`.
+
+## ui.context_menu(items, x?, y?)
+Opens a menu at the pointer, or at `x`, `y`. Items have the same fields as menu bar items. `ui.context_menu()` closes it. Typically called on `right_click`.
+
+```apex
+copy = []
+copy["label"] = "Copy"
+copy["key"] = "copy"
+
+function on_event(ev)
+    if ev["type"] == "right_click"
+        ui.context_menu([copy])
+    return none
+```
+
+## ui.dialog(desc)
+Opens a modal dialog: the rest of the window is blocked until the user presses a button. The call returns immediately and the result arrives later as an event.
+
+```apex
+field = []
+field["key"] = "name"
+field["label"] = "New name"
+field["placeholder"] = "notes.txt"
+
+cancel = []
+cancel["id"] = "cancel"
+cancel["label"] = "Cancel"
+
+ok = []
+ok["id"] = "ok"
+ok["label"] = "Rename"
+ok["primary"] = true
+
 d = []
-d.key = "confirm_delete"
-d.title = "Delete file?"
-d.message = "This action cannot be undone."
+d["key"] = "rename"
+d["title"] = "Rename file"
+d["message"] = "Enter a new name."
+d["fields"] = [field]
+d["buttons"] = [cancel, ok]
 ui.dialog(d)
 ```
 
+| Field     | Meaning |
+|-----------|---------|
+| `key`     | Reported as `ev["key"]` |
+| `title`   | Heading |
+| `message` | Body text |
+| `fields`  | Array of `key`, `label`, `placeholder`, `default` |
+| `buttons` | Array of `id`, `label`, `primary` |
+
+**At least one button is required**, or the dialog is not shown. Enter picks the primary button, Escape the first non-primary one, and Tab moves between fields.
+
+`ev["value"]` is a JSON string such as `{"action":"ok","fields":{"name":"Ann"}}`. `fields` is omitted if the dialog has none. Decode it to get the chosen button `id`:
+
+```apex
+import ui
+import json
+
+function on_event(ev)
+    if ev["type"] == "dialog" and ev["key"] == "rename"
+        result = json.decode(ev["value"])
+        if result["action"] == "ok"
+            ui.set_title(result["fields"]["name"])
+    return none
+```
+
+Do not rely on the event's own `action` field: it currently reads `"cancel"` for every button.
+
 ## ui.notification(desc)
-Shows a desktop notification popup. `desc` keys:
+Shows a popup notification.
 
-| Key       | Type    | Default | Meaning                                   |
-|-----------|---------|---------|-------------------------------------------|
-| `key`     | string  | none    | Script-visible identity                   |
-| `title`   | string  | `""`    | Heading text                              |
-| `message` | string  | `""`    | Body text                                 |
-| `timeout` | number  | `4.0`   | Seconds before the popup dismisses itself |
-| `close`   | boolean | `true`  | Show a close button on the popup          |
-
-Returns `none`.
+| Field     | Default | Meaning |
+|-----------|---------|---------|
+| `key`     | `""`    | Reported when it closes |
+| `title`   | `""`    | Heading |
+| `message` | `""`    | Body |
+| `timeout` | 4       | Seconds; 0 or less stays until closed |
+| `close`   | true    | Show a close button |
 
 ```apex
 n = []
-n.title = "Saved"
-n.message = "Your document was written to disk."
-n.timeout = 3
+n["key"] = "saved"
+n["title"] = "Saved"
+n["message"] = "Your file was saved."
+n["timeout"] = 3
 ui.notification(n)
 ```
 
-# File Pickers
-All three pickers are native: the common item dialog on Windows, `NSOpenPanel`/save panel on macOS, `zenity`/`kdialog` on Linux (one of them must be installed). They block until the user chooses or cancels. On Android they are not supported.
+# Files and Keyboard
+## File Pickers
+- `ui.open_file(opts?)` returns the chosen path.
+- `ui.open_folder(opts?)` returns the chosen folder.
+- `ui.save_as(content, opts?)` asks for a path, **writes `content` (a string) to it**, and returns the path.
 
-## ui.open_file(opts?)
-Opens the native "open file" picker. `opts` may carry a `title` (string) for the dialog. Returns the chosen file path as a string, or `none` if the user cancelled.
+All return `none` if cancelled, unavailable or (for `save_as`) if writing fails. The window must be open.
+
+| Option    | Meaning |
+|-----------|---------|
+| `title`   | Dialog title |
+| `default` | Initial path or file name |
+| `filters` | Array of tables with both `name` and `pattern` (not used by `open_folder`) |
 
 ```apex
-path = ui.open_file()
+filter = []
+filter["name"] = "Text files"
+filter["pattern"] = "*.txt"
+o = []
+o["title"] = "Open"
+o["filters"] = [filter]
+path = ui.open_file(o)
+```
+
+A picker blocks until the user chooses or cancels, so always check for `none`:
+
+```apex
+path = ui.save_as("Hello from Apex")
 if path != none
     ui.set_title(path)
 ```
 
-## ui.open_folder(opts?)
-Opens the native "open folder" picker. Same contract: optional `title` in `opts`, returns the chosen directory path or `none`.
-
-```apex
-folder = ui.open_folder()
-```
-
-## ui.save_as(content, opts?)
-Opens the native "save file" picker and writes the string `content` to the chosen path. `opts` may carry a `title`. Returns `true` when the content was written; `none` on cancel or failure.
-
-```apex
-ok = ui.save_as("file contents here")
-if ok == true
-    ui.notification(...)
-```
-
-# Keyboard
 ## ui.key()
-Returns a table of named key and modifier constants. Compare `ev.key_code` against these values instead of hardcoding numbers, and test `ev.mods` against the modifier constants.
+Returns a table of constants to compare with `ev["key_code"]` and `ev["mods"]`:
+
+`esc`, `enter`, `tab`, `backspace`, `delete`, `insert`, `home`, `end`, `page_up`, `page_down`, `left`, `right`, `up`, `down`, `space`, `f1` … `f12`, and the modifiers `shift`, `ctrl`, `alt`.
+
+Letters have no constants; compare `ev["value"]` for typed text.
+
+Use it for keyboard shortcuts:
 
 ```apex
-k = ui.key()
-
 function on_event(ev)
-    if ev.type == "key"
-        if ev.key_code == k.f5
-            // refresh
-        if ev.mods == k.ctrl and ev.text == "s"
-            // save
+    keys = ui.key()
+    if ev["type"] == "key" and ev["key_code"] == keys["f11"]
+        ui.fullscreen()
     return none
 ```
 
-Printable keys report their character codepoint as `key_code` (space is 32), and the produced UTF-8 text is in `ev.text` — for shortcuts use `key_code` + `mods`, for typed characters use `text`.
-
-## Key Constants
-Modifiers are a bitmask; combined modifiers add up (ctrl+shift = 3).
-
-| Name         | Value                           |          |
-|--------------|---------------------------------|----------|
-| `shift`      | 1                               | modifier |
-| `ctrl`       | 2                               | modifier |
-| `alt`        | 4                               | modifier |
-| `space`      | 32 (0x20)                       |          |
-| `home`       | 65360 (0xFF50)                  |          |
-| `left`       | 65361 (0xFF51)                  |          |
-| `up`         | 65362 (0xFF52)                  |          |
-| `right`      | 65363 (0xFF53)                  |          |
-| `down`       | 65364 (0xFF54)                  |          |
-| `page_up`    | 65365 (0xFF55)                  |          |
-| `page_down`  | 65366 (0xFF56)                  |          |
-| `end`        | 65367 (0xFF57)                  |          |
-| `insert`     | 65379 (0xFF63)                  |          |
-| `f1` … `f12` | 65470 … 65481 (0xFFBE … 0xFFC9) |          |
+## Built-in Editing Shortcuts
+Text fields handle these without any code: Ctrl+A (select all), Ctrl+C / X / V (clipboard), Ctrl+Z (undo), Ctrl+Shift+Z or Ctrl+Y (redo), Ctrl+Backspace (delete word), Shift with arrows or Home / End (extend selection). Tab and Shift+Tab move focus between widgets.
 
 # Appendix
 ## A Complete Application
-A small notes editor tying everything together: menubar, text area, statusbar, Ctrl+S shortcut, file pickers and a notification.
-
 ```apex
 import ui
 
 state = []
-state.text = ""
+state["name"] = ""
+state["loud"] = false
+state["count"] = 0
 
-function opts(id)
+function keyed(key)
     o = []
-    o.id = id
+    o["key"] = key
     return o
 
-function menu_item(label, key)
-    it = []
-    it.label = label
-    it.key = key
-    return it
-
-function install_menu()
-    file_menu = []
-    file_menu.label = "File"
-    file_menu.items = [
-        menu_item("Open...", "open"),
-        menu_item("Save", "save"),
-        menu_item("Quit", "quit")
-    ]
-    ui.menubar([file_menu])
-
 function view()
-    return ui.vbox([
-        ui.heading("Notes"),
-        ui.text_area("Start typing...", opts("editor")),
-        ui.statusbar("Ready")
-    ])
+    n = state["count"]
+    name = state["name"]
+    mark = "."
+    if state["loud"] == true
+        mark = "!"
 
-function save()
-    ok = ui.save_as(state.text)
-    if ok == true
-        n = []
-        n.title = "Saved"
-        n.message = "Your notes were written to disk."
-        ui.notification(n)
+    root = []
+    root["padding"] = 16
+    return ui.vbox([
+        ui.heading("Greeter"),
+        ui.input(state["name"], keyed("name")),
+        ui.checkbox("Loud", state["loud"], keyed("loud")),
+        ui.button("Greet", keyed("greet")),
+        ui.text("Greeted {name}{mark} Total: {n}")
+    ], root)
 
 function on_event(ev)
-    if ev.type == "change" and ev.id == "editor"
-        state.text = ev.value
-        return none
-    if ev.type == "key"
-        k = ui.key()
-        if ev.mods == k.ctrl and ev.text == "s"
-            save()
-            return none
-    if ev.id == "open"
-        path = ui.open_file()
-        if path != none
-            ui.set_title(path)
-        return none
-    if ev.id == "save"
-        save()
-        return none
-    if ev.id == "quit"
-        ui.shutdown()
-        return none
+    if ev["type"] == "change" and ev["key"] == "name"
+        state["name"] = ev["value"]
+    if ev["type"] == "change" and ev["key"] == "loud"
+        state["loud"] = ev["value"]
+        return view()
+    if ev["type"] == "click" and ev["key"] == "greet"
+        state["count"] = state["count"] + 1
+        return view()
     return none
 
-ui.init()
-install_menu()
+o = []
+o["title"] = "Greeter"
+o["width"] = 420
+o["height"] = 300
+ui.init(o)
 ui.render(view())
 ui.run(on_event)
 ```
-
-Bundle it into a standalone executable with `apex build notes.apex` — the UI library is linked in and the bytecode is embedded, so the result runs on its own.
-
-## Platform Notes
-- **Windows** — Win32 backend; native common-item-dialog file pickers.
-- **macOS** — Cocoa backend; `NSOpenPanel` / save-panel pickers.
-- **Linux** — X11 backend; file pickers shell out to `zenity` or `kdialog`, so one of them must be installed; fonts are discovered via fontconfig.
-- **Android** — supported by the window backend; the custom titlebar (`chrome`) is always off, and the file/folder pickers are not available.
-
-## Performance Notes
-- **Damage tracking** — each frame's widget snapshot is diffed against the previous one; only changed rectangles are repainted. Rebuild the whole tree without worry.
-- **SIMD painting** — the row blenders and rectangle fillers use AVX2 / SSE2 / NEON fast paths with a scalar fallback; text is rasterized by the built-in TrueType blitter.
-- **No external runtime** — no FreeType, HarfBuzz, ICU, GTK, Qt or SDL in the dependency graph. The only platform libraries are the OS's own windowing APIs.
-
-Happy coding in Apex!
