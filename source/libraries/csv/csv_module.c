@@ -1,6 +1,6 @@
 // source/libraries/csv/csv_module.c
-// Implementation of CSV Module for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of CSV Module for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "csv_module.h"
@@ -236,9 +236,9 @@ static void* csv_thread(void* p) {
 // spawn a detached worker thread running the given task
 static void csv_spawn_worker(VM* vm, FutureObject* fut, void* (*fn)(void*),
                              void* arg, void (*arg_free)(void*)) {
-    APEX_MUTEX_LOCK(&vm->completion_mutex);  // reserve a worker slot
+    SINTER_MUTEX_LOCK(&vm->completion_mutex);  // reserve a worker slot
     vm->pending_workers++;                   // count pending worker
-    APEX_MUTEX_UNLOCK(&vm->completion_mutex);// release lock
+    SINTER_MUTEX_UNLOCK(&vm->completion_mutex);// release lock
 
     bool ok = false;                         // spawn success flag
 #ifdef _WIN32

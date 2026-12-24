@@ -1,6 +1,6 @@
 // source/utils/repl.h
-// Implementation of REPL for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of REPL for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #ifndef REPL_H

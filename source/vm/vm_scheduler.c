@@ -1,6 +1,6 @@
 // source/vm/vm_scheduler.c
-// Implementation of Virtual Machine for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Virtual Machine for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "vm_internal.h"
@@ -18,7 +18,7 @@
 #endif
 
 // returns current wall-clock time in seconds
-double apex_now_seconds(void) {
+double sinter_now_seconds(void) {
 #ifdef _WIN32
     struct _timeb tb;                                   // windows timeb
     _ftime(&tb);                                        // read wall clock
@@ -31,7 +31,7 @@ double apex_now_seconds(void) {
 }
 
 // waits on a condition variable with a millisecond timeout, cross-platform
-static void apex_cond_timedwait_ms(ApexCond* c, ApexMutex* m, int ms) {
+static void sinter_cond_timedwait_ms(SinterCond* c, SinterMutex* m, int ms) {
 #ifdef _WIN32
     SleepConditionVariableCS(c, m, (DWORD)ms);           // windows uses relative ms
 #else
@@ -115,19 +115,19 @@ void vm_push_completion(VM* vm, FutureObject* fut, Value result) {
     Completion* c = (Completion*)malloc(sizeof(Completion));  // allocate node
     c->fut = fut;                                             // transfer future reference
     c->result = result;                                       // transfer result reference
-    APEX_MUTEX_LOCK(&vm->completion_mutex);                   // lock queue
+    SINTER_MUTEX_LOCK(&vm->completion_mutex);                   // lock queue
     c->next = vm->completions;                                // prepend to list
     vm->completions = c;                                      // publish
-    APEX_COND_SIGNAL(&vm->completion_cond);                   // wake scheduler parked on completion_cond
-    APEX_MUTEX_UNLOCK(&vm->completion_mutex);                 // unlock
+    SINTER_COND_SIGNAL(&vm->completion_cond);                   // wake scheduler parked on completion_cond
+    SINTER_MUTEX_UNLOCK(&vm->completion_mutex);                 // unlock
 }
 
 // drains the completion queue, resolving each future (scheduler thread only)
 int vm_drain_completions(VM* vm) {
-    APEX_MUTEX_LOCK(&vm->completion_mutex);                   // take entire list
+    SINTER_MUTEX_LOCK(&vm->completion_mutex);                   // take entire list
     Completion* list = vm->completions;                       // snapshot head
     vm->completions = NULL;                                   // reset queue
-    APEX_MUTEX_UNLOCK(&vm->completion_mutex);                 // unlock
+    SINTER_MUTEX_UNLOCK(&vm->completion_mutex);                 // unlock
 
     int count = 0;                                            // number of entries
     while (list) {
@@ -142,10 +142,10 @@ int vm_drain_completions(VM* vm) {
         count++;
     }
     if (count > 0) {                                          // update pending counter
-        APEX_MUTEX_LOCK(&vm->completion_mutex);               // lock
+        SINTER_MUTEX_LOCK(&vm->completion_mutex);               // lock
         vm->pending_workers -= count;                         // release worker slots
         if (vm->pending_workers < 0) vm->pending_workers = 0; // clamp to zero
-        APEX_MUTEX_UNLOCK(&vm->completion_mutex);             // unlock
+        SINTER_MUTEX_UNLOCK(&vm->completion_mutex);             // unlock
     }
     return count;                                             // return drained count
 }
@@ -383,7 +383,7 @@ void future_start(VM* vm, FutureObject* fut) {
 // registers a timer that resolves the future after the given seconds
 void vm_schedule_timer(VM* vm, double seconds, FutureObject* fut) {
     SleepTimer* t = (SleepTimer*)malloc(sizeof(SleepTimer));  // allocate timer node
-    t->deadline = apex_now_seconds() + seconds;         // compute absolute deadline
+    t->deadline = sinter_now_seconds() + seconds;         // compute absolute deadline
     t->fut = fut;                                       // store future
     value_incref(MAKE_FUTURE(fut));                     // timer holds a reference
     t->next = vm->timers;                               // prepend to list
@@ -392,7 +392,7 @@ void vm_schedule_timer(VM* vm, double seconds, FutureObject* fut) {
 
 // fires all timers whose deadlines have passed
 bool poll_timers(VM* vm) {
-    double now = apex_now_seconds();                    // current time
+    double now = sinter_now_seconds();                    // current time
     bool fired = false;                                 // whether anything fired
     SleepTimer** pp = &vm->timers;                      // walk pointer chain
     while (*pp) {
@@ -415,11 +415,11 @@ void wait_for_next_timer(VM* vm) {
     // no timers, only workers: block on condvar until a completion arrives
     if (!vm->timers) {
         if (atomic_load_explicit(&vm->pending_workers, memory_order_relaxed) > 0) {
-            APEX_MUTEX_LOCK(&vm->completion_mutex);              // lock queue
+            SINTER_MUTEX_LOCK(&vm->completion_mutex);              // lock queue
             while (vm->completions == NULL && vm->pending_workers > 0) {
-                APEX_COND_WAIT(&vm->completion_cond, &vm->completion_mutex);  // sleep until signalled
+                SINTER_COND_WAIT(&vm->completion_cond, &vm->completion_mutex);  // sleep until signalled
             }
-            APEX_MUTEX_UNLOCK(&vm->completion_mutex);            // unlock queue
+            SINTER_MUTEX_UNLOCK(&vm->completion_mutex);            // unlock queue
         }
         return;                                                  // nothing to wait on
     }
@@ -429,7 +429,7 @@ void wait_for_next_timer(VM* vm) {
     for (SleepTimer* t = vm->timers->next; t; t = t->next) {
         if (t->deadline < earliest) earliest = t->deadline;      // track minimum
     }
-    double wait = earliest - apex_now_seconds();                 // seconds until earliest fires
+    double wait = earliest - sinter_now_seconds();                 // seconds until earliest fires
     if (wait <= 0) return;                                       // already due, caller will poll
 
     int ms = (int)(wait * 1000.0);                               // convert to milliseconds
@@ -446,11 +446,11 @@ void wait_for_next_timer(VM* vm) {
     }
 
     // timers and workers both pending: wake on completion or timer deadline
-    APEX_MUTEX_LOCK(&vm->completion_mutex);                      // lock queue
+    SINTER_MUTEX_LOCK(&vm->completion_mutex);                      // lock queue
     if (vm->completions == NULL && vm->pending_workers > 0) {
-        apex_cond_timedwait_ms(&vm->completion_cond, &vm->completion_mutex, ms);  // sleep with deadline
+        sinter_cond_timedwait_ms(&vm->completion_cond, &vm->completion_mutex, ms);  // sleep with deadline
     }
-    APEX_MUTEX_UNLOCK(&vm->completion_mutex);                    // unlock queue
+    SINTER_MUTEX_UNLOCK(&vm->completion_mutex);                    // unlock queue
 }
 
 // drives the scheduler until the target future resolves

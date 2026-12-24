@@ -1,4 +1,4 @@
-# Apex Express Course for Developers (27.03)
+# Sinter Express Course for Developers (27.03)
 This manual is minimalistic. Each section builds on the previous ones. For the best experience, follow the order.
 
 ## Table of Contents
@@ -61,75 +61,75 @@ This manual is minimalistic. Each section builds on the previous ones. For the b
 
 # Introduction
 ## About the Project
-Apex is a programming language built for speed, power, simplicity, clarity, readability, and modernity. It's under the MIT License. Created by one person.
+Sinter is a programming language built for speed, power, simplicity, clarity, readability, and modernity. It's under the MIT License. Created by one person.
 
 ## Setting up workspace
 ### Installing
-1. Download the interpreter from [GitHub releases](https://github.com/is-nobody/apex-lang/releases)
+1. Download the interpreter from [GitHub releases](https://github.com/is-nobody/sinter-language/releases)
 2. Run the interpreter for your OS.
 
 ### Testing the interpreter
 Run interpreter and paste this code into REPL:
 
-```apex
+```sinter
 import os
 os.output("Hello, World!")
 ```
 
 # CLI Commands
-The `apex` executable is more than just a script runner. It ships with a set of commands for building, compiling, disassembling, and tuning execution. This section is a quick reference — you'll use most of these as you grow with the language.
+The `sinter` executable is more than just a script runner. It ships with a set of commands for building, compiling, disassembling, and tuning execution. This section is a quick reference — you'll use most of these as you grow with the language.
 
 | Command                              | What it does                           |
 |--------------------------------------|----------------------------------------|
-| `apex <file.apex>`                   | Run a source file directly             |
-| `apex version`                       | Show version, compiler, platform, time |
-| `apex build <file.apex>`             | Bundle into a standalone executable    |
-| `apex build <os> <arch> <file.apex>` | Cross-build for another platform       |
-| `apex compile <file.apex>`           | Compile to `.apexc` bytecode           |
-| `apex emit <file.apex>`              | Disassemble bytecode to the terminal   |
-| `apex jit on <file.apex>`            | Run with the JIT enabled               |
-| `apex jit off <file.apex>`           | Run with the JIT disabled              |
+| `sinter <file.sinter>`                   | Run a source file directly             |
+| `sinter version`                       | Show version, compiler, platform, time |
+| `sinter build <file.sinter>`             | Bundle into a standalone executable    |
+| `sinter build <os> <arch> <file.sinter>` | Cross-build for another platform       |
+| `sinter compile <file.sinter>`           | Compile to `.sinterc` bytecode           |
+| `sinter emit <file.sinter>`              | Disassemble bytecode to the terminal   |
+| `sinter jit on <file.sinter>`            | Run with the JIT enabled               |
+| `sinter jit off <file.sinter>`           | Run with the JIT disabled              |
 
 ## Running a File
-The most common use — just point Apex at a source file:
+The most common use — just point Sinter at a source file:
 
 ```
-apex hello.apex
+sinter hello.sinter
 ```
 
 Everything after the filename is passed to your script and is available through `os.args()` (see the module reference).
 
-## `apex version`
+## `sinter version`
 Prints the interpreter version together with build details. Useful when reporting bugs or checking which compiler built your binary.
 
 ```
-apex version
+sinter version
 ```
 
 Example output:
 
 ```
-Apex 27.03 [GCC 15.2.0] on Linux x86-64
+Sinter 27.03 [GCC 15.2.0] on Linux x86-64
 ```
 
 If the build includes the JIT, the word `JIT` appears after the version:
 
 ```
-Apex 27.03 JIT [GCC 15.2.0] on Linux x86-64
+Sinter 27.03 JIT [GCC 15.2.0] on Linux x86-64
 ```
 
 The line shows, in order:
 
-1. Apex version (`27.03`)
+1. Sinter version (`27.03`)
 2. Whether the JIT is compiled in (`JIT`)
 3. The C compiler and its version
 4. The platform and architecture
 
-## `apex build`
-Compiles your source, then wraps it into a **standalone executable** that runs without the `apex` binary. This is the command you use to ship your program.
+## `sinter build`
+Compiles your source, then wraps it into a **standalone executable** that runs without the `sinter` binary. This is the command you use to ship your program.
 
 ```
-apex build hello.apex
+sinter build hello.sinter
 ```
 
 This produces a file named after your script and the current platform, for example:
@@ -142,9 +142,9 @@ hello_x86-64_linux
 You can build for another platform by naming the target OS and architecture:
 
 ```
-apex build windows x86-64 hello.apex
-apex build linux  arm64  hello.apex
-apex build macos  arm64  hello.apex
+sinter build windows x86-64 hello.sinter
+sinter build linux  arm64  hello.sinter
+sinter build macos  arm64  hello.sinter
 ```
 
 Supported values:
@@ -154,22 +154,22 @@ Supported values:
 | OS           | `windows`, `linux`, `macos` |
 | Architecture | `x86-64`, `arm64`           |
 
-Cross-building requires the matching **stub** binary (`apex_27.03_<arch>_<os>[.exe]`) to sit next to your `apex` executable. The stub is the apex binary itself.
+Cross-building requires the matching **stub** binary (`sinter_27.03_<arch>_<os>[.exe]`) to sit next to your `sinter` executable. The stub is the sinter binary itself.
 
-## `apex compile`
-Compiles a source file to Apex bytecode and saves it as `.apexc`. This is the intermediate format used by `apex build`, and you can keep it around if you want to ship bytecode instead of source.
+## `sinter compile`
+Compiles a source file to Sinter bytecode and saves it as `.sinterc`. This is the intermediate format used by `sinter build`, and you can keep it around if you want to ship bytecode instead of source.
 
 ```
-apex compile hello.apex
+sinter compile hello.sinter
 ```
 
-The `.apexc` file contains the full compiled chunk: instructions, constants, globals, function metadata, and the interned string pool. It can be run directly by the loader without re-parsing the source.
+The `.sinterc` file contains the full compiled chunk: instructions, constants, globals, function metadata, and the interned string pool. It can be run directly by the loader without re-parsing the source.
 
-## `apex emit`
+## `sinter emit`
 Disassembles a source file and prints the generated bytecode to the terminal. This is a **learning and debugging** tool — you get to see exactly what the compiler produces for your code.
 
 ```
-apex emit hello.apex
+sinter emit hello.sinter
 ```
 
 The output has several parts:
@@ -191,25 +191,25 @@ Example fragment:
    3  STORE_GLOBAL       R2 -> sum
 ```
 
-`apex emit` is the fastest way to understand how expressions, loops, and function calls turn into bytecode.
+`sinter emit` is the fastest way to understand how expressions, loops, and function calls turn into bytecode.
 
-## `apex jit on` / `apex jit off`
+## `sinter jit on` / `sinter jit off`
 Controls the **JIT** (just-in-time compiler) at runtime. The JIT compiles numeric-heavy functions to native machine code, which can make tight loops significantly faster.
 
 ```
-apex jit on benchmark.apex
-apex jit off benchmark.apex
+sinter jit on benchmark.sinter
+sinter jit off benchmark.sinter
 ```
 
 - `on` — enable the JIT for this run.
 - `off` — disable the JIT for this run.
 
-Both forms accept the script name last, and everything after it is passed to your script as command-line arguments, just like the plain `apex <file.apex>` form.
+Both forms accept the script name last, and everything after it is passed to your script as command-line arguments, just like the plain `sinter <file.sinter>` form.
 
-If your build of Apex was compiled without JIT support, `apex jit` prints an error and exits.
+If your build of Sinter was compiled without JIT support, `sinter jit` prints an error and exits.
 
 # 1. Data Types
-Apex determines the type automatically. Main data types in language:
+Sinter determines the type automatically. Main data types in language:
 
 | Type      | Description                    | Example                                  |
 |-----------|--------------------------------|------------------------------------------|
@@ -228,19 +228,19 @@ For `none`, `true` and `false` use lowercase.
 ## 1.1 None
 `none` is a separate data type and the only value of that type. It means the intentional absence of any value.
 
-```apex
+```sinter
 result = none
 ```
 
 Most often, `none` is used as a default value when a function returns no meaningful result.
 
 ## 1.2 Numbers
-In Apex, you don't need to worry about whether a number is a whole number or a decimal. Apex figures out the rest.
+In Sinter, you don't need to worry about whether a number is a whole number or a decimal. Sinter figures out the rest.
 
 ### Whole Numbers
 Whole numbers are written without any other symbols. They can be positive or negative.
 
-```apex
+```sinter
 year = 2024
 temperature = -5
 ```
@@ -248,7 +248,7 @@ temperature = -5
 ### Decimal Numbers
 Decimals are written with a dot `.`.
 
-```apex
+```sinter
 weight = 71.5
 height = 1.8
 ```
@@ -256,7 +256,7 @@ height = 1.8
 ### Scientific Notation
 For very large or very small numbers, use scientific notation with `e` or `E`. The part after `e` is the power of 10.
 
-```apex
+```sinter
 distance = 1.5e8     // 150000000 — 1.5 × 10^8
 mass = 9.1e-31       // 0.00000000000000000000000000000091 — 9.1 × 10^-31
 count = 2E+5         // 200000 — 2 × 10^5
@@ -267,7 +267,7 @@ The exponent can be positive or negative, and you can use `+` or `-` sign. Both 
 ### Declaring with Arithmetic
 You can declare variables and do math with them at the same time.
 
-```apex
+```sinter
 x = 10
 y = 3.5
 sum = x + y  // 13.5
@@ -278,14 +278,14 @@ Booleans represent one of two possible values: `true` or `false`. You can create
 
 Direct assignment:
 
-```apex
+```sinter
 is_active = true
 has_permission = false
 ```
 
 Through comparisons:
 
-```apex
+```sinter
 age = 25
 is_adult = age > 18  // true — because 25 is greater than 18
 ```
@@ -294,27 +294,27 @@ Whenever you use comparison operators (`==`, `!=`, `<`, `>`, `<=`, `>=`), the re
 
 ## 1.4 Strings
 ### Creating Strings
-In Apex, strings are written inside double `""` or single `''` quotes:
+In Sinter, strings are written inside double `""` or single `''` quotes:
 
-```apex
+```sinter
 name = 'Alice'
 empty = ""
 ```
 
 ### Escape Sequences
-Apex has **escape sequences**.
+Sinter has **escape sequences**.
 
 #### Double Quote — `\"`
 If you need double quotes inside a string, use backslash before quota.
 
-```apex
+```sinter
 inside = "He say: \"I hate donuts!\""
 ```
 
 #### Single Quote — `\'`
 If you use single quotes for a string, you can escape a single quote inside it the same way. You can also escape a single quote inside a double-quoted string.
 
-```apex
+```sinter
 single = 'It\'s a nice day'
 double = "It\'s a nice day"
 ```
@@ -322,14 +322,14 @@ double = "It\'s a nice day"
 #### Line break — `\n`
 The `n` stands for *newline*.
 
-```apex
+```sinter
 message = "First line\nSecond line"
 ```
 
 #### Tab — `\t`
 The `t` stands for *tab*.
 
-```apex
+```sinter
 header = "Name\tAge\tCity"
 row = "Alice\t30\tLondon"
 ```
@@ -337,14 +337,14 @@ row = "Alice\t30\tLondon"
 #### Carriage Return — `\r`
 The `r` stands for *carriage return*. It moves the cursor back to the start of the line without moving to the next one.
 
-```apex
+```sinter
 progress = "Loading...\rDone!     "
 ```
 
 #### Octal Escape — `\NNN`
 You can write any character by its octal code using up to three octal digits (0–7) after a backslash.
 
-```apex
+```sinter
 bell = "\007"      // bell character
 esc  = "\033"      // escape character
 null = "\0"        // null character
@@ -353,31 +353,31 @@ null = "\0"        // null character
 #### Escaping the Backslash Itself
 Backslash itself is a special character, so if you actually want a backslash in your string — like in a file path — you have to escape it too. Double them up:
 
-```apex
+```sinter
 filePath = "C:\\Users\\John\\Documents\\resume.pdf"
 ```
 
 #### Unknown Escapes Are Errors
-If you use a backslash followed by a character that is not a known escape, Apex reports an error instead of silently ignoring it.
+If you use a backslash followed by a character that is not a known escape, Sinter reports an error instead of silently ignoring it.
 
-```apex
+```sinter
 bad = "\q"  // ERROR: Unsupported symbol for escape sequence: '\q'
 ```
 
 ### String Interpolation
-The way you combine text with variables in Apex is string interpolation — you embed variables directly inside a string by putting the variable name inside curly braces `{}`.
+The way you combine text with variables in Sinter is string interpolation — you embed variables directly inside a string by putting the variable name inside curly braces `{}`.
 
-```apex
+```sinter
 name = "Alice"
 age = 30
 message = "{name} is {age} years old"  // "Alice is 30 years old"
 ```
 
-Apex automatically converts numbers and other values to strings when you put them inside `{}`. 
+Sinter automatically converts numbers and other values to strings when you put them inside `{}`. 
 
 Inside the braces, you can also use numeric expressions — they are evaluated first, and then the result is converted to a string:
 
-```apex
+```sinter
 count = 5
 total = "Total: {count * 2}"  // total: 10
 ```
@@ -385,9 +385,9 @@ total = "Total: {count * 2}"  // total: 10
 ### Curly Braces in Strings
 Escape them the exact same way — `\{` and `\}`:
 
-```apex
+```sinter
 template = "Hello {user}, your balance is {count}"
-// apex tries to find variables named "user" and "count"
+// sinter tries to find variables named "user" and "count"
 
 template = "Hello \{user\}, your balance is \{count\}"
 // output: Hello {user}, your balance is {count}
@@ -396,7 +396,7 @@ template = "Hello \{user\}, your balance is \{count\}"
 ### Multiline Strings
 You just hit Enter and keep typing in a regular string.
 
-```apex
+```sinter
 email = "
     Hello,
 
@@ -410,12 +410,12 @@ email = "
 ```
 
 ## 1.5 Tables
-A table is Apex's universal container. Tables are flexible — they work as ordered lists and key-value pairs. You can even mix both styles in the same table.
+A table is Sinter's universal container. Tables are flexible — they work as ordered lists and key-value pairs. You can even mix both styles in the same table.
 
 ### Creating Tables
 Tables are written inside square brackets `[]`. Values are separated by commas.
 
-```apex
+```sinter
 empty = []                               // empty table — nothing inside
 fruits = ["apple", "banana", "orange"]   // three items
 numbers = [10, 20, 30, 40]               // four numbers
@@ -425,7 +425,7 @@ mixed = [42, "hello", true]              // different types together
 ### Ordered Lists
 When you list values without keys, you create an ordered list. Each value has a position — starting from 1.
 
-```apex
+```sinter
 colors = ["red", "green", "blue"]
 // access by position
 first_color = colors[1]      // "red"
@@ -436,7 +436,7 @@ third_color = colors[3]      // "blue"
 ### Key-Value Pairs
 When you want to label each value with a name, use keys. Keys and values are connected with `=`. You can use numbers as keys.
 
-```apex
+```sinter
 user = [
     "name" = "Alice",
     "age" = 30,
@@ -446,7 +446,7 @@ user = [
 
 Keys are written with quotes. Now you can access values by their key:
 
-```apex
+```sinter
 user_name = user["name"]         // "Alice"
 user_age = user["age"]           // 30
 user_active = user["active"]     // true
@@ -455,7 +455,7 @@ user_active = user["active"]     // true
 ### Working with Keys
 Once a table exists, you can working with keys:
 
-```apex
+```sinter
 user = ["name" = "Alice"]
 // add a new keys
 user["age"] = 30
@@ -468,7 +468,7 @@ Updating a value works the same way — just assign a new value to an existing k
 ### Mixed Tables
 Tables can combine ordered items and key-value pairs in the same table. Ordered items come first, then key-value pairs:
 
-```apex
+```sinter
 person = ["Alice", "Manager", "department" = "Engineering", "years" = 5]
 // access ordered items by position
 name = person[1]              // "Alice"
@@ -481,9 +481,9 @@ experience = person["years"]  // 5
 ### Tables Inside Tables
 Tables can contain other tables. This lets you build complex data structures:
 
-```apex
+```sinter
 company = [
-    "name" = "Apex",
+    "name" = "Sinter",
     "employees" = ["Alice", "Bob", "Charlie"],
     "address" = [
         "street" = "1 Sheikh Mohammed bin Rashid Boulevard",
@@ -491,7 +491,7 @@ company = [
     ]
 ]
 // access nested values
-company_name = company["name"]                  // "Apex"
+company_name = company["name"]                  // "Sinter"
 first_employee = company["employees"][1]        // "Alice"
 city = company["address"]["city"]               // "Dubai"
 ```
@@ -499,13 +499,13 @@ city = company["address"]["city"]               // "Dubai"
 ## 1.6 Constant
 Constants makes a variable read-only after declaration.
 
-```apex
+```sinter
 constant APP_NAME = "MyApp"
 APP_NAME = none  // ERROR: Cannot reassign constant 'APP_NAME'
 ```
 
 ## 1.7 Type Functions
-Apex provides two built-in functions for explicit type conversion:
+Sinter provides two built-in functions for explicit type conversion:
 
 | Function    | What it does                      | Example                 |
 |-------------|-----------------------------------|-------------------------|
@@ -516,7 +516,7 @@ Apex provides two built-in functions for explicit type conversion:
 ### number()
 Converts a value to number. You will get an `none` value if conversion fails.
 
-```apex
+```sinter
 number("42")       // 42
 number("3.14")     // 3.14
 number(true)       // none (conversion fails)
@@ -536,7 +536,7 @@ Converts any value to its string representation.
 | `true` / `false` | `"true"` / `"false"` |
 | `[]`             | `"[]"`               |
 
-```apex
+```sinter
 string(42)      // "42"
 string(3.14)    // "3.14"
 string(none)    // "none"
@@ -548,7 +548,7 @@ string([])      // "[]"
 ### type()
 Returns the name of the variable's type as a string. This is useful for debugging or checking what kind of data you are working with.
 
-```apex
+```sinter
 type(42)        // "number"
 type("hello")   // "string"
 type(none)      // "none"
@@ -608,7 +608,7 @@ Full precedence order (highest to lowest):
 7. `or` — logical OR
 
 # 3. If Statements
-If statements are how you tell Apex to make decisions.
+If statements are how you tell Sinter to make decisions.
 
 | Statement | When It Runs                                                  |
 |-----------|---------------------------------------------------------------|
@@ -619,7 +619,7 @@ If statements are how you tell Apex to make decisions.
 ### Blocks and Indentation
 The body of an `if`/`else` is a **block** — code that executes conditionally. Blocks are defined by **4-space indentation**.
 
-```apex
+```sinter
 import os
 
 x = 5
@@ -633,7 +633,7 @@ os.output(y)  // ERROR — y is not defined here
 
 **Each branch creates its own scope.** Variables declared inside an `if`, `else if`, or `else` block are local to that branch and are not visible after it. The same name can be reused in sibling branches without a redeclaration error:
 
-```apex
+```sinter
 import os
 
 score = 85
@@ -652,10 +652,10 @@ os.output(grade)  // ERROR — grade is not defined here
 ```
 
 ### Explicit Conditions Required
-In Apex, conditions must be **explicitly boolean**. You cannot use variables directly as conditions (no "truthy" or "falsy" values). 
+In Sinter, conditions must be **explicitly boolean**. You cannot use variables directly as conditions (no "truthy" or "falsy" values). 
 
 **This does NOT work:**
-```apex
+```sinter
 import os
 
 x = 10
@@ -665,7 +665,7 @@ if x      // ERROR: If requires a comparison, got number
 ```
 
 **You MUST write:**
-```apex
+```sinter
 import os
 
 x = 10
@@ -677,7 +677,7 @@ if x > 5  // correct because comparison returns boolean
 Always use comparison operators (`==`, `!=`, `<`, `>`, etc.) to create boolean values, then combine them with logical operators (`and`, `or`) if needed.
 
 ## 3.1 If Statement
-```apex
+```sinter
 import os
 
 user = none
@@ -687,7 +687,7 @@ if user == none
 ```
 
 ## 3.2 Else-If Statement
-```apex
+```sinter
 import os
 
 score = 85
@@ -698,14 +698,14 @@ else if score >= 80
     os.output("Grade: B")
 ```
 
-Apex checks conditions in order from top to bottom. As soon as one condition is `true`, it runs that block and skips the rest. The remaining `else if` blocks are never checked.
+Sinter checks conditions in order from top to bottom. As soon as one condition is `true`, it runs that block and skips the rest. The remaining `else if` blocks are never checked.
 
 Each branch (`if`, every `else if`, `else`) has its own scope, so a variable declared inside one branch is not visible in the others or after the whole chain.
 
 ## 3.3 Else Statement
 `else` catches everything that wasn't caught by `if` or `else if`. It runs when no other condition was `true`.
 
-```apex
+```sinter
 import os
 
 score = 55
@@ -719,7 +719,7 @@ else
 ### 3.4 Ternary Operator
 The ternary operator is a shorthand form for simple conditional expressions. It's not a replacement for `if-else`, but a handy tool for cases when you need to assign a value to a variable based on a simple check.
 
-```apex
+```sinter
 import os
 
 temperature = 25
@@ -753,7 +753,7 @@ Think of it as a specialized `if` that only answers one question: *"does this va
 ## 4.1 Match Statement
 The `match` keyword is followed by the value you want to check — the **subject**. Then an indented block of `case` branches.
 
-```apex
+```sinter
 import os
 
 status = 404
@@ -767,11 +767,11 @@ match status
         os.output("Server Error")
 ```
 
-Apex checks the cases from top to bottom. As soon as one matches, it runs that branch and skips the rest — exactly like `if`/`else if`.
+Sinter checks the cases from top to bottom. As soon as one matches, it runs that branch and skips the rest — exactly like `if`/`else if`.
 
 Blocks use the same **4-space indentation** rule as `if` and `for`. Each `case` body has its own scope, so a variable declared inside a case is not visible after the `match` — and the same name can be reused in different cases:
 
-```apex
+```sinter
 import os
 
 code = 200
@@ -790,7 +790,7 @@ os.output(message)  // ERROR — message is not defined here
 ## 4.2 Case Patterns
 A case pattern must be a **constant**: a number, a string, a boolean, or `none`. Negative numbers are allowed.
 
-```apex
+```sinter
 import os
 
 grade = "B"
@@ -804,12 +804,12 @@ match grade
         os.output("Average")
 ```
 
-The subject must be a `number`, `string`, `boolean`, or `none` — not a table or function. Apex also warns you when a pattern can never match the subject.
+The subject must be a `number`, `string`, `boolean`, or `none` — not a table or function. Sinter also warns you when a pattern can never match the subject.
 
 ## 4.3 Default Case
 A `case` with no value is the **default**. It runs when no other case matched.
 
-```apex
+```sinter
 import os
 
 command = "quit"
@@ -826,7 +826,7 @@ match command
 The default case must be the **last** one. Putting anything after it is an error.
 
 # 5. For Loops
-Apex gives you the `for` loop with three different syntaxes to handle all these situations.
+Sinter gives you the `for` loop with three different syntaxes to handle all these situations.
 
 | Syntax                | When to Use                    | Example          |
 |-----------------------|--------------------------------|------------------|
@@ -837,7 +837,7 @@ Apex gives you the `for` loop with three different syntaxes to handle all these 
 ### Blocks and Scoping
 Like `if`, loops use **4-space indentation** to define their body. Unlike `if`, **loops create a new scope.** The loop variable and any variables declared inside the loop are local to it:
 
-```apex
+```sinter
 import os
 
 for i = 1, 3
@@ -853,7 +853,7 @@ The counter creates a numeric loop. You specify a variable, a starting number, a
 
 Syntax: `for variable = start, end [, step]`, where step is optional. By default step is 1.
 
-```apex
+```sinter
 import os
 
 for i = 1, 5
@@ -863,7 +863,7 @@ for i = 1, 5
 **Steps**
 You can control how much the loop variable increases or decreases by adding a third number — the `step`.
 
-```apex
+```sinter
 import os
 
 for i = 0, 10, 2
@@ -872,7 +872,7 @@ for i = 0, 10, 2
 
 For counting down use a negative step to count backward:
 
-```apex
+```sinter
 import os
 
 for i = 5, 1, -1
@@ -884,7 +884,7 @@ This prints 5, 4, 3, 2, 1. The loop stops when the variable goes below the `end`
 ## 5.2 For Table Iteration
 You can iterate over any table using `for value in table`:
 
-```apex
+```sinter
 import os
 
 fruits = ["apple", "banana", "cherry"]
@@ -896,7 +896,7 @@ for fruit in fruits
 ## 5.3 For Condition
 When you don't know how many times you need to repeat, use a condition loop. As long as the condition is `true`, the loop keeps running.
 
-```apex
+```sinter
 import os
 
 counter = 1
@@ -909,7 +909,7 @@ for counter <= 5
 ## 5.4 Break
 `break` exits the loop immediately — same as in `while`.
 
-```apex
+```sinter
 import os
 
 for i = 1, 10
@@ -921,7 +921,7 @@ for i = 1, 10
 ## 5.5 Continue
 `continue` skips the rest of the current iteration and moves to the next number.
 
-```apex
+```sinter
 import os
 
 for i = 1, 5
@@ -934,7 +934,7 @@ for i = 1, 5
 ### Blocks and Scope
 Function bodies are defined by **4-space indentation**. Functions create a new **scope**: variables declared inside, including parameters, are local. The function can read outer variables but cannot be written to from the outside.
 
-```apex
+```sinter
 import os
 
 x = "outer"
@@ -951,7 +951,7 @@ os.output(y)      // ERROR — y is not defined here
 ## 6.1 Function Statement
 To create a function, use the `function` keyword, then the function name, then parentheses `( )`, then the code block.
 
-```apex
+```sinter
 import os
 
 function say_hello()
@@ -961,7 +961,7 @@ function say_hello()
 ## 6.2 Parameters
 Sometimes a function needs information to do its job. You put them inside the parentheses.
 
-```apex
+```sinter
 import os
 
 function greet(name)
@@ -975,7 +975,7 @@ You can have multiple parameters, separated by commas. Order matters. The first 
 ## 6.3 Return Value
 Return value is what the function sends back after it finishes. You use the `return` keyword.
 
-```apex
+```sinter
 import os
 
 function add(a, b)
@@ -990,7 +990,7 @@ Functions without `return` return `none` automatically. Once `return` happens, t
 ### 6.4 Call
 Using a function is called calling it. You write the function name followed by parentheses.
 
-```apex
+```sinter
 // call a function with no parameters
 say_hello()
 // call with parameters
@@ -1000,7 +1000,7 @@ total = add(10, 5)
 ```
 
 # 7. Async / Await
-Apex has `async` and `await` for deferring work until you actually need the result.
+Sinter has `async` and `await` for deferring work until you actually need the result.
 
 | What                 | When it runs                                                                                       |
 |----------------------|----------------------------------------------------------------------------------------------------|
@@ -1011,7 +1011,7 @@ Apex has `async` and `await` for deferring work until you actually need the resu
 ## 7.1 Async Function
 Add `async` before `function`. Calling an async function starts its body on the scheduler and returns a future immediately — the caller keeps running without waiting.
 
-```apex
+```sinter
 import os
 
 async function add(a, b)
@@ -1027,22 +1027,22 @@ await main()
 ## 7.2 Await
 `await` can be used only inside an `async function` or at the top level of the program. The operand must be a call to an async function or a builtin — nothing else.
 
-```apex
+```sinter
 import os
 
 async function greet(name)
     return "Hello, {name}!"
 
 async function main()
-    message = await greet("Apex")
-    os.output(message)       // Hello, Apex!
+    message = await greet("Sinter")
+    os.output(message)       // Hello, Sinter!
 
 await main()
 ```
 
 Awaited calls run in the background; `await` only waits for them to finish. The body of `step` starts when `step("body")` is called, but the caller continues without blocking until `await step("body")`:
 
-```apex
+```sinter
 import os
 
 async function step(name)
@@ -1056,35 +1056,35 @@ await main()
 ```
 
 # 8. Imports
-Imports give you the ability to use code from other files. Every import path is relative to the main file — the file you run with `apex file.apex`.
+Imports give you the ability to use code from other files. Every import path is relative to the main file — the file you run with `sinter file.sinter`.
 
 ## 8.1 Importing an Entire File
 To import everything from a file in the same folder:
 
-```apex
+```sinter
 import os
-import database.apex
+import database.sinter
 
 // use items with the filename as a prefix
 database.connect()
 os.output(database["APP_NAME"])
 ```
 
-For user files, you must add `.apex` at the end.
+For user files, you must add `.sinter` at the end.
 
 ## 8.2 Importing from Sub-folders
 Use dots (`/`) to navigate into folders:
 
 ```
 my_project/
-├── main.apex
+├── main.sinter
 ├── utils/
-│   ├── math.apex
-└── └── string.apex
+│   ├── math.sinter
+└── └── string.sinter
 ```
 
-```apex
-import utils/math.apex
+```sinter
+import utils/math.sinter
 ```
 
 ## 8.3 Importing from One Sub-folder into Another
@@ -1092,14 +1092,14 @@ You have this structure:
 
 ```
 my_project/
-├── main.apex
+├── main.sinter
 ├── helpers/
-│   └── math.apex
+│   └── math.sinter
 └── features/
-    └── calculator.apex
+    └── calculator.sinter
 ```
 
-You want to use `math.apex` inside `calculator.apex`. Always write the path as if you were importing from `main.apex`. Apex always starts looking from the main file's folder. This keeps your imports consistent — no matter how deep your folder structure gets, you always know exactly how to import any file.
+You want to use `math.sinter` inside `calculator.sinter`. Always write the path as if you were importing from `main.sinter`. Sinter always starts looking from the main file's folder. This keeps your imports consistent — no matter how deep your folder structure gets, you always know exactly how to import any file.
 
 ### What Gets Imported
 When you import a file, you get all globals from it:
@@ -1110,8 +1110,8 @@ When you import a file, you get all globals from it:
 ## 8.4 Aliasing
 When a module has a long or awkward name, you can give it a short alias with the `as` keyword. After that, use the alias instead of the full module name.
 
-```apex
-import utils/calculator.apex as calc
+```sinter
+import utils/calculator.sinter as calc
 
 result = calc.add(2, 3)
 calc.print_result(result)
@@ -1123,10 +1123,10 @@ calc.print_result(result)
 
 # Conclusion
 ## What's Next?
-Now you know the basics of Apex! The best next step is to explore the built-in libraries—check out the **Library Reference** and **UI Library Reference**.
+Now you know the basics of Sinter! The best next step is to explore the built-in libraries—check out the **Library Reference** and **UI Library Reference**.
 
 **Remember:**
 
-> *Apex is designed to be simple, but it's powerful with libraries.*
+> *Sinter is designed to be simple, but it's powerful with libraries.*
 
-**Happy coding in Apex!**
+**Happy coding in Sinter!**

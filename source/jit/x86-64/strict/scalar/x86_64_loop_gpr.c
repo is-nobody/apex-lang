@@ -1,6 +1,6 @@
 // source/jit/x86-64/strict/scalar/x86_64_loop_gpr.c
-// GPR integer-loop emitter for Apex Language
-// https://github.com/is-nobody/apex-lang
+// GPR integer-loop emitter for Sinter Language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "x86_64_loop_internal.h"

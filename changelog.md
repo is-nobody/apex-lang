@@ -1,5 +1,5 @@
-# Apex 27.03 (March 31, 2026)
-**Initial public release of the Apex programming language.**
+# Sinter 27.03 (March 31, 2026)
+**Initial public release of the Sinter programming language.**
 
 ## Language
 - **Five data types:** `number`, `string`, `boolean`, `none`, `table`
@@ -70,9 +70,9 @@
 - `string(value)` — converts to string representation
 
 ## Imports
-- Entire file: `import os`, `import utils/math.apex`
-- Subfolders: `import utils/math.apex`
-- Aliasing with `as`: `import utils/calc.apex as calc`
+- Entire file: `import os`, `import utils/math.sinter`
+- Subfolders: `import utils/math.sinter`
+- Aliasing with `as`: `import utils/calc.sinter as calc`
 - Paths always relative to the main file
 
 ## Modules & Scope
@@ -91,14 +91,14 @@
 - Cross-platform: Windows, Linux, macOS
 - REPL with error context and raw terminal input
 - CLI commands:
-  - `apex <file.apex>` — run a script
-  - `apex version` — print version, compiler, platform
-  - `apex build <file.apex>` — bundle into standalone executable
-  - `apex build <os> <arch> <file.apex>` — cross-build
-  - `apex compile <file.apex>` — compile to `.apexc` bytecode
-  - `apex emit <file.apex>` — disassemble bytecode
-  - `apex jit on <file.apex>` — run with JIT
-  - `apex jit off <file.apex>` — run without JIT
+  - `sinter <file.sinter>` — run a script
+  - `sinter version` — print version, compiler, platform
+  - `sinter build <file.sinter>` — bundle into standalone executable
+  - `sinter build <os> <arch> <file.sinter>` — cross-build
+  - `sinter compile <file.sinter>` — compile to `.sinterc` bytecode
+  - `sinter emit <file.sinter>` — disassemble bytecode
+  - `sinter jit on <file.sinter>` — run with JIT
+  - `sinter jit off <file.sinter>` — run without JIT
 - Standalone binaries embed bytecode after a marker, no runtime dependency
 - Colored error output with source line highlighting and underlines
 
@@ -134,4 +134,4 @@
 - Autocomplete for keywords, modules, and ~200 library functions
 - Hover documentation for keywords and libraries
 - Outline view for functions
-- `Apex: Run Current File` command and `F5` shortcut
+- `Sinter: Run Current File` command and `F5` shortcut

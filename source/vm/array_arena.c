@@ -1,6 +1,6 @@
 // source/core/array_arena.c
-// Implementation of Array Arena for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Array Arena for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "array_arena.h"
@@ -145,7 +145,7 @@ static void magazine_refill(int c) {
     t_mag.counts[c] = n;
 }
 
-Value* apex_array_alloc(int slots) {
+Value* sinter_array_alloc(int slots) {
     if (slots < 1) slots = 1;
     if (slots > ARENA_MAX_SLOTS)                       // huge: keep malloc semantics
         return (Value*)malloc((size_t)slots * sizeof(Value));
@@ -160,7 +160,7 @@ Value* apex_array_alloc(int slots) {
     return (Value*)(b + 1);
 }
 
-void apex_array_free(Value* block, int slots) {
+void sinter_array_free(Value* block, int slots) {
     if (!block) return;
     if (slots < 1) return;                             // unsized: leak, never corrupt
     if (slots > ARENA_MAX_SLOTS) {                     // malloc fallback block

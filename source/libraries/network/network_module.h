@@ -1,6 +1,6 @@
 // source/libraries/network/network_module.h
-// Implementation of Network Module for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Network Module for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #ifndef NETWORK_MODULE_H

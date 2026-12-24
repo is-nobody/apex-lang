@@ -1,26 +1,26 @@
 // source/vm/vm_jit_bridge.c
-// Implementation of Virtual Machine for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Virtual Machine for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "vm_internal.h"
-#if APEX_JIT_ENABLED
+#if SINTER_JIT_ENABLED
 #include "jit.h"
 #include "jit_ops.h"
 #endif
 
-#if APEX_JIT_ENABLED
+#if SINTER_JIT_ENABLED
 // wraps a raw jit return value into a tagged vm value based on the function's return kind
 Value jit_box_return(struct JITContext* jit, int func_idx, double r) {
     return jit_box_value(jit, func_idx, r);                     // shared with the basic-tier helpers
 }
 #endif
 
-#if APEX_JIT_ENABLED && APEX_ASM_VM
+#if SINTER_JIT_ENABLED && SINTER_ASM_VM
 // asm-vm jit bridges: the pure-asm dispatcher runs compiled code through
 // these small C helpers instead of parking the whole program back to the c loop
 Instruction* vm_asm_jit_loop_bridge(VM* vm, Instruction* ip) {
-    if (!apex_jit_runtime_enabled || vm->jit == NULL) return NULL;
+    if (!sinter_jit_runtime_enabled || vm->jit == NULL) return NULL;
     int pc = (int)(ip - vm->code);
     if (!jit_loop_at(vm->jit, pc)) return NULL;
     int exit_pc;

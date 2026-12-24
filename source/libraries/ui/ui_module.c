@@ -1,10 +1,10 @@
 // source/libraries/ui/ui_module.c
-// Implementation of UI builtin module for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of UI builtin module for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "ui_module.h"
-#include "apex_ui.h"
+#include "sinter_ui.h"
 #include "vm_value.h"
 #include "vm_string.h"
 #include "vm_table.h"
@@ -19,83 +19,83 @@
 // lazily creates the ui context on first use, attached to the vm
 static struct UiContext* ui_ensure(VM* vm) {
     if (vm->ui) return vm->ui;                    // already created
-    vm->ui = (struct UiContext*)apex_ui_context_create();
+    vm->ui = (struct UiContext*)sinter_ui_context_create();
     return vm->ui;
 }
 
 // releases every ui-owned allocation; same entry the vm teardown already calls
 void ui_context_destroy(struct UiContext* ctx) {
-    apex_ui_context_destroy((ApexUIContext*)ctx);
+    sinter_ui_context_destroy((SinterUIContext*)ctx);
 }
 
-// converts a vm value into a fresh apex ui value
-static apex_ui_value v2u(Value v, int depth) {
-    if (depth > UI_BRIDGE_MAX_DEPTH) return apex_ui_make_none();
+// converts a vm value into a fresh sinter ui value
+static sinter_ui_value v2u(Value v, int depth) {
+    if (depth > UI_BRIDGE_MAX_DEPTH) return sinter_ui_make_none();
     if (IS_STRING(v)) {
         StringObject* s = AS_STRING(v);
-        return apex_ui_make_string(s->chars, s->length);
+        return sinter_ui_make_string(s->chars, s->length);
     }
     if (IS_TABLE(v)) {
         Table* t = AS_TABLE(v);
-        apex_ui_value out = apex_ui_make_table(t->capacity > 8 ? t->capacity : 8);
-        if (!apex_ui_is_table(out)) return out;    // allocation failed: none
+        sinter_ui_value out = sinter_ui_make_table(t->capacity > 8 ? t->capacity : 8);
+        if (!sinter_ui_is_table(out)) return out;    // allocation failed: none
 
         if (t->array_part) {                      // array part first, 1-based
             for (int i = 0; i < t->array_count; i++) {
                 if (IS_NONE(t->array_part[i])) continue;
-                apex_ui_value item = v2u(t->array_part[i], depth + 1);
-                apex_ui_table_set(out, apex_ui_make_number((double)(i + 1)), item);
-                apex_ui_value_release(item);
+                sinter_ui_value item = v2u(t->array_part[i], depth + 1);
+                sinter_ui_table_set(out, sinter_ui_make_number((double)(i + 1)), item);
+                sinter_ui_value_release(item);
             }
         }
         if (t->entries) {                         // then the hash part
             for (int b = 0; b < t->capacity; b++) {
                 for (TableEntry* e = t->entries[b]; e; e = e->next) {
-                    apex_ui_value k = v2u(e->key, depth + 1);
-                    apex_ui_value val = v2u(e->value, depth + 1);
-                    apex_ui_table_set(out, k, val);
-                    apex_ui_value_release(k);
-                    apex_ui_value_release(val);
+                    sinter_ui_value k = v2u(e->key, depth + 1);
+                    sinter_ui_value val = v2u(e->value, depth + 1);
+                    sinter_ui_table_set(out, k, val);
+                    sinter_ui_value_release(k);
+                    sinter_ui_value_release(val);
                 }
             }
         }
         return out;
     }
-    if (IS_BOOL(v))   return apex_ui_make_bool(AS_BOOL(v));
-    if (IS_NUMBER(v)) return apex_ui_make_number(AS_NUMBER(v));
-    return apex_ui_make_none();
+    if (IS_BOOL(v))   return sinter_ui_make_bool(AS_BOOL(v));
+    if (IS_NUMBER(v)) return sinter_ui_make_number(AS_NUMBER(v));
+    return sinter_ui_make_none();
 }
 
-// converts an apex ui value into a fresh vm value
-static Value u2v(VM* vm, apex_ui_value v, int depth) {
+// converts a sinter ui value into a fresh vm value
+static Value u2v(VM* vm, sinter_ui_value v, int depth) {
     if (depth > UI_BRIDGE_MAX_DEPTH) return MAKE_NONE();
-    if (apex_ui_is_string(v)) {
-        StringObject* s = string_create(apex_ui_get_string_ptr(v),
-                                        apex_ui_get_string_len(v));
+    if (sinter_ui_is_string(v)) {
+        StringObject* s = string_create(sinter_ui_get_string_ptr(v),
+                                        sinter_ui_get_string_len(v));
         return s ? MAKE_STRING(s) : MAKE_NONE();
     }
-    if (apex_ui_is_table(v)) {
+    if (sinter_ui_is_table(v)) {
         Table* t = table_create(8);
         if (!t) return MAKE_NONE();
         int n = 0;
-        apex_ui_value* keys = apex_ui_table_keys(v, &n);
+        sinter_ui_value* keys = sinter_ui_table_keys(v, &n);
         for (int i = 0; i < n; i++) {
-            apex_ui_value item;
-            if (apex_ui_table_get(v, keys[i], &item)) {
+            sinter_ui_value item;
+            if (sinter_ui_table_get(v, keys[i], &item)) {
                 Value k = u2v(vm, keys[i], depth + 1);
                 Value val = u2v(vm, item, depth + 1);
                 table_set(t, k, val);
                 value_decref(k);
                 value_decref(val);
-                apex_ui_value_release(item);
+                sinter_ui_value_release(item);
             }
-            apex_ui_value_release(keys[i]);
+            sinter_ui_value_release(keys[i]);
         }
         free(keys);
         return MAKE_TABLE(t);
     }
-    if (apex_ui_is_bool(v))   return MAKE_BOOL(apex_ui_get_bool(v));
-    if (apex_ui_is_number(v)) return MAKE_NUMBER(apex_ui_get_number(v));
+    if (sinter_ui_is_bool(v))   return MAKE_BOOL(sinter_ui_get_bool(v));
+    if (sinter_ui_is_number(v)) return MAKE_NUMBER(sinter_ui_get_number(v));
     return MAKE_NONE();
 }
 
@@ -282,10 +282,10 @@ static Value ctor_icon(VM* vm, int argc, Value* argv) {
 // builds a table of built-in icon names for ui.icon_names()
 static Value ctor_icon_names(VM* vm) {
     (void)vm;                                    // array part uses table_set_int
-    const char* const* names = apex_ui_icon_names();
-    int n = apex_ui_icon_count();
+    const char* const* names = sinter_ui_icon_names();
+    int n = sinter_ui_icon_count();
     Table* t = table_create(n > 8 ? n : 8);
-    for (int i = 0; i < n; i++) {                // array part, 1-based, like apex
+    for (int i = 0; i < n; i++) {                // array part, 1-based, like sinter
         Value v = MAKE_STRING(string_create(names[i], (int)strlen(names[i])));
         if (!v) break;                           // oom: return what we have
         table_set_int(t, i + 1, v);              // array part keeps its own ref
@@ -322,44 +322,44 @@ static Value ctor_spacer(VM* vm, int argc, Value* argv) {
     return MAKE_TABLE(t);
 }
 
-// builds the ui.key table of named key / modifier constants from the public apex ui macros
+// builds the ui.key table of named key / modifier constants from the public sinter ui macros
 static Value ctor_key_table(VM* vm) {
     Table* t = table_create(32);
-    tset(vm, t, "esc",       MAKE_NUMBER((double)APEXUI_KEY_ESCAPE));
-    tset(vm, t, "enter",     MAKE_NUMBER((double)APEXUI_KEY_ENTER));
-    tset(vm, t, "tab",       MAKE_NUMBER((double)APEXUI_KEY_TAB));
-    tset(vm, t, "backspace", MAKE_NUMBER((double)APEXUI_KEY_BACKSPACE));
-    tset(vm, t, "delete",    MAKE_NUMBER((double)APEXUI_KEY_DELETE));
-    tset(vm, t, "insert",    MAKE_NUMBER((double)APEXUI_KEY_INSERT));
-    tset(vm, t, "home",      MAKE_NUMBER((double)APEXUI_KEY_HOME));
-    tset(vm, t, "end",       MAKE_NUMBER((double)APEXUI_KEY_END));
-    tset(vm, t, "page_up",   MAKE_NUMBER((double)APEXUI_KEY_PAGE_UP));
-    tset(vm, t, "page_down", MAKE_NUMBER((double)APEXUI_KEY_PAGE_DOWN));
-    tset(vm, t, "left",      MAKE_NUMBER((double)APEXUI_KEY_LEFT));
-    tset(vm, t, "right",     MAKE_NUMBER((double)APEXUI_KEY_RIGHT));
-    tset(vm, t, "up",        MAKE_NUMBER((double)APEXUI_KEY_UP));
-    tset(vm, t, "down",      MAKE_NUMBER((double)APEXUI_KEY_DOWN));
-    tset(vm, t, "space",     MAKE_NUMBER((double)APEXUI_KEY_SPACE));
-    tset(vm, t, "f1",        MAKE_NUMBER((double)APEXUI_KEY_F1));
-    tset(vm, t, "f2",        MAKE_NUMBER((double)APEXUI_KEY_F2));
-    tset(vm, t, "f3",        MAKE_NUMBER((double)APEXUI_KEY_F3));
-    tset(vm, t, "f4",        MAKE_NUMBER((double)APEXUI_KEY_F4));
-    tset(vm, t, "f5",        MAKE_NUMBER((double)APEXUI_KEY_F5));
-    tset(vm, t, "f6",        MAKE_NUMBER((double)APEXUI_KEY_F6));
-    tset(vm, t, "f7",        MAKE_NUMBER((double)APEXUI_KEY_F7));
-    tset(vm, t, "f8",        MAKE_NUMBER((double)APEXUI_KEY_F8));
-    tset(vm, t, "f9",        MAKE_NUMBER((double)APEXUI_KEY_F9));
-    tset(vm, t, "f10",       MAKE_NUMBER((double)APEXUI_KEY_F10));
-    tset(vm, t, "f11",       MAKE_NUMBER((double)APEXUI_KEY_F11));
-    tset(vm, t, "f12",       MAKE_NUMBER((double)APEXUI_KEY_F12));
-    tset(vm, t, "shift",     MAKE_NUMBER((double)APEXUI_MOD_SHIFT));
-    tset(vm, t, "ctrl",      MAKE_NUMBER((double)APEXUI_MOD_CTRL));
-    tset(vm, t, "alt",       MAKE_NUMBER((double)APEXUI_MOD_ALT));
+    tset(vm, t, "esc",       MAKE_NUMBER((double)SINTERUI_KEY_ESCAPE));
+    tset(vm, t, "enter",     MAKE_NUMBER((double)SINTERUI_KEY_ENTER));
+    tset(vm, t, "tab",       MAKE_NUMBER((double)SINTERUI_KEY_TAB));
+    tset(vm, t, "backspace", MAKE_NUMBER((double)SINTERUI_KEY_BACKSPACE));
+    tset(vm, t, "delete",    MAKE_NUMBER((double)SINTERUI_KEY_DELETE));
+    tset(vm, t, "insert",    MAKE_NUMBER((double)SINTERUI_KEY_INSERT));
+    tset(vm, t, "home",      MAKE_NUMBER((double)SINTERUI_KEY_HOME));
+    tset(vm, t, "end",       MAKE_NUMBER((double)SINTERUI_KEY_END));
+    tset(vm, t, "page_up",   MAKE_NUMBER((double)SINTERUI_KEY_PAGE_UP));
+    tset(vm, t, "page_down", MAKE_NUMBER((double)SINTERUI_KEY_PAGE_DOWN));
+    tset(vm, t, "left",      MAKE_NUMBER((double)SINTERUI_KEY_LEFT));
+    tset(vm, t, "right",     MAKE_NUMBER((double)SINTERUI_KEY_RIGHT));
+    tset(vm, t, "up",        MAKE_NUMBER((double)SINTERUI_KEY_UP));
+    tset(vm, t, "down",      MAKE_NUMBER((double)SINTERUI_KEY_DOWN));
+    tset(vm, t, "space",     MAKE_NUMBER((double)SINTERUI_KEY_SPACE));
+    tset(vm, t, "f1",        MAKE_NUMBER((double)SINTERUI_KEY_F1));
+    tset(vm, t, "f2",        MAKE_NUMBER((double)SINTERUI_KEY_F2));
+    tset(vm, t, "f3",        MAKE_NUMBER((double)SINTERUI_KEY_F3));
+    tset(vm, t, "f4",        MAKE_NUMBER((double)SINTERUI_KEY_F4));
+    tset(vm, t, "f5",        MAKE_NUMBER((double)SINTERUI_KEY_F5));
+    tset(vm, t, "f6",        MAKE_NUMBER((double)SINTERUI_KEY_F6));
+    tset(vm, t, "f7",        MAKE_NUMBER((double)SINTERUI_KEY_F7));
+    tset(vm, t, "f8",        MAKE_NUMBER((double)SINTERUI_KEY_F8));
+    tset(vm, t, "f9",        MAKE_NUMBER((double)SINTERUI_KEY_F9));
+    tset(vm, t, "f10",       MAKE_NUMBER((double)SINTERUI_KEY_F10));
+    tset(vm, t, "f11",       MAKE_NUMBER((double)SINTERUI_KEY_F11));
+    tset(vm, t, "f12",       MAKE_NUMBER((double)SINTERUI_KEY_F12));
+    tset(vm, t, "shift",     MAKE_NUMBER((double)SINTERUI_MOD_SHIFT));
+    tset(vm, t, "ctrl",      MAKE_NUMBER((double)SINTERUI_MOD_CTRL));
+    tset(vm, t, "alt",       MAKE_NUMBER((double)SINTERUI_MOD_ALT));
     return MAKE_TABLE(t);
 }
 
-// calls an apex function value synchronously by running it as a one-shot coroutine
-static Value apex_call_function(VM* vm, Value func, int argc, Value* argv) {
+// calls a sinter function value synchronously by running it as a one-shot coroutine
+static Value sinter_call_function(VM* vm, Value func, int argc, Value* argv) {
     if (!IS_FUNCTION(func)) return MAKE_NONE();       // not callable
     int func_idx = AS_FUNCTION(func);                 // unwrap packed function index
 
@@ -396,27 +396,27 @@ typedef struct {
     Value fn;                                         // the script callback
 } RunBridge;
 
-// trampoline: converts the apex ui event table into vm values
-static apex_ui_value run_trampoline(void* user, apex_ui_value event) {
+// trampoline: converts the sinter ui event table into vm values
+static sinter_ui_value run_trampoline(void* user, sinter_ui_value event) {
     RunBridge* rb = (RunBridge*)user;
     VM* vm = rb->vm;
 
     Value ev_tbl = u2v(vm, event, 0);                 // vm-owned event table
-    Value result = apex_call_function(vm, rb->fn, 1, &ev_tbl);
+    Value result = sinter_call_function(vm, rb->fn, 1, &ev_tbl);
     value_decref(ev_tbl);
 
-    apex_ui_value tree = v2u(result, 0);               // bridge the staged tree
+    sinter_ui_value tree = v2u(result, 0);               // bridge the staged tree
     value_decref(result);
-    return tree;                                      // ownership -> apex ui
+    return tree;                                      // ownership -> sinter ui
 }
 
 // builtin: ui.init(opts?) — creates the native window if not already open
 Value ui_impl_init(VM* vm, int argc, Value* argv) {
     struct UiContext* ctx = ui_ensure(vm);            // ensure the context exists
     if (!ctx) return MAKE_BOOL(false);
-    apex_ui_value opts = argc >= 1 ? v2u(argv[0], 0) : apex_ui_make_none();
-    Value out = MAKE_BOOL(apex_ui_get_bool(apex_ui_init((ApexUIContext*)ctx, opts)));
-    apex_ui_value_release(opts);
+    sinter_ui_value opts = argc >= 1 ? v2u(argv[0], 0) : sinter_ui_make_none();
+    Value out = MAKE_BOOL(sinter_ui_get_bool(sinter_ui_init((SinterUIContext*)ctx, opts)));
+    sinter_ui_value_release(opts);
     return out;
 }
 
@@ -424,9 +424,9 @@ Value ui_impl_init(VM* vm, int argc, Value* argv) {
 Value ui_impl_render(VM* vm, int argc, Value* argv) {
     struct UiContext* ctx = ui_ensure(vm);
     if (!ctx) return MAKE_NONE();
-    apex_ui_value tree = argc >= 1 ? v2u(argv[0], 0) : apex_ui_make_none();
-    apex_ui_render_value((ApexUIContext*)ctx, tree); // impl retains its own copy
-    apex_ui_value_release(tree);                      // drop our bridge copy
+    sinter_ui_value tree = argc >= 1 ? v2u(argv[0], 0) : sinter_ui_make_none();
+    sinter_ui_render_value((SinterUIContext*)ctx, tree); // impl retains its own copy
+    sinter_ui_value_release(tree);                      // drop our bridge copy
     return MAKE_NONE();
 }
 
@@ -435,10 +435,10 @@ Value ui_impl_next_event(VM* vm, int argc, Value* argv) {
     (void)argc; (void)argv;
     struct UiContext* ctx = ui_ensure(vm);
     if (!ctx) return MAKE_NONE();
-    apex_ui_value ev = apex_ui_next_event((ApexUIContext*)ctx);
-    if (apex_ui_is_none(ev)) return MAKE_NONE();
+    sinter_ui_value ev = sinter_ui_next_event((SinterUIContext*)ctx);
+    if (sinter_ui_is_none(ev)) return MAKE_NONE();
     Value out = u2v(vm, ev, 0);                       // convert for the script
-    apex_ui_value_release(ev);
+    sinter_ui_value_release(ev);
     return out;
 }
 
@@ -453,7 +453,7 @@ Value ui_impl_run(VM* vm, int argc, Value* argv) {
     rb.fn = argv[0];
     value_incref(rb.fn);                              // keep alive across the loop
 
-    apex_ui_run((ApexUIContext*)ctx, run_trampoline, &rb);
+    sinter_ui_run((SinterUIContext*)ctx, run_trampoline, &rb);
 
     value_decref(rb.fn);
     return MAKE_NONE();
@@ -464,7 +464,7 @@ Value ui_impl_shutdown(VM* vm, int argc, Value* argv) {
     (void)argc; (void)argv;
     struct UiContext* ctx = ui_ensure(vm);
     if (!ctx) return MAKE_NONE();
-    apex_ui_shutdown((ApexUIContext*)ctx);
+    sinter_ui_shutdown((SinterUIContext*)ctx);
     return MAKE_NONE();
 }
 
@@ -473,7 +473,7 @@ Value ui_impl_set_title(VM* vm, int argc, Value* argv) {
     struct UiContext* ctx = ui_ensure(vm);
     if (!ctx) return MAKE_NONE();
     if (argc >= 1 && IS_STRING(argv[0]))
-        apex_ui_set_title((ApexUIContext*)ctx, AS_STRING(argv[0])->chars);
+        sinter_ui_set_title((SinterUIContext*)ctx, AS_STRING(argv[0])->chars);
     return MAKE_NONE();
 }
 
@@ -482,16 +482,16 @@ Value ui_impl_window_size(VM* vm, int argc, Value* argv) {
     (void)argc; (void)argv;
     struct UiContext* ctx = ui_ensure(vm);
     if (!ctx) return MAKE_NONE();
-    apex_ui_value sz = apex_ui_window_size((ApexUIContext*)ctx);
+    sinter_ui_value sz = sinter_ui_window_size((SinterUIContext*)ctx);
     Value out = u2v(vm, sz, 0);
-    apex_ui_value_release(sz);
+    sinter_ui_value_release(sz);
     return out;
 }
 
-// parses the optional options table shared by the pickers into an apex ui options value
-static apex_ui_value bridge_picker_opts(VM* vm, int argc, Value* argv) {
+// parses the optional options table shared by the pickers into a sinter ui options value
+static sinter_ui_value bridge_picker_opts(VM* vm, int argc, Value* argv) {
     (void)vm;                                    // the options table shape matches one to one
-    if (argc < 1 || !IS_TABLE(argv[0])) return apex_ui_make_none();
+    if (argc < 1 || !IS_TABLE(argv[0])) return sinter_ui_make_none();
 
     // the descriptor shape matches one to one: title / default / filters
     return v2u(argv[0], 0);
@@ -501,13 +501,13 @@ static apex_ui_value bridge_picker_opts(VM* vm, int argc, Value* argv) {
 Value ui_impl_open_file(VM* vm, int argc, Value* argv) {
     struct UiContext* ctx = ui_ensure(vm);
     if (!ctx) return MAKE_NONE();
-    apex_ui_value opts = bridge_picker_opts(vm, argc, argv);
-    apex_ui_value picked = apex_ui_open_file((ApexUIContext*)ctx, opts);
-    apex_ui_value_release(opts);
-    if (apex_ui_is_none(picked)) return MAKE_NONE();
-    StringObject* s = string_create(apex_ui_get_string_ptr(picked),
-                                    apex_ui_get_string_len(picked));
-    apex_ui_value_release(picked);
+    sinter_ui_value opts = bridge_picker_opts(vm, argc, argv);
+    sinter_ui_value picked = sinter_ui_open_file((SinterUIContext*)ctx, opts);
+    sinter_ui_value_release(opts);
+    if (sinter_ui_is_none(picked)) return MAKE_NONE();
+    StringObject* s = string_create(sinter_ui_get_string_ptr(picked),
+                                    sinter_ui_get_string_len(picked));
+    sinter_ui_value_release(picked);
     return s ? MAKE_STRING(s) : MAKE_NONE();
 }
 
@@ -515,13 +515,13 @@ Value ui_impl_open_file(VM* vm, int argc, Value* argv) {
 Value ui_impl_open_folder(VM* vm, int argc, Value* argv) {
     struct UiContext* ctx = ui_ensure(vm);
     if (!ctx) return MAKE_NONE();
-    apex_ui_value opts = bridge_picker_opts(vm, argc, argv);
-    apex_ui_value picked = apex_ui_open_folder((ApexUIContext*)ctx, opts);
-    apex_ui_value_release(opts);
-    if (apex_ui_is_none(picked)) return MAKE_NONE();
-    StringObject* s = string_create(apex_ui_get_string_ptr(picked),
-                                    apex_ui_get_string_len(picked));
-    apex_ui_value_release(picked);
+    sinter_ui_value opts = bridge_picker_opts(vm, argc, argv);
+    sinter_ui_value picked = sinter_ui_open_folder((SinterUIContext*)ctx, opts);
+    sinter_ui_value_release(opts);
+    if (sinter_ui_is_none(picked)) return MAKE_NONE();
+    StringObject* s = string_create(sinter_ui_get_string_ptr(picked),
+                                    sinter_ui_get_string_len(picked));
+    sinter_ui_value_release(picked);
     return s ? MAKE_STRING(s) : MAKE_NONE();
 }
 
@@ -532,15 +532,15 @@ Value ui_impl_save_as(VM* vm, int argc, Value* argv) {
     if (argc < 1 || !IS_STRING(argv[0])) return MAKE_NONE();
     StringObject* content = AS_STRING(argv[0]);
 
-    apex_ui_value opts = argc >= 2 ? bridge_picker_opts(vm, 1, argv + 1)
-                                   : apex_ui_make_none();
-    apex_ui_value picked = apex_ui_save_as((ApexUIContext*)ctx, content->chars,
+    sinter_ui_value opts = argc >= 2 ? bridge_picker_opts(vm, 1, argv + 1)
+                                   : sinter_ui_make_none();
+    sinter_ui_value picked = sinter_ui_save_as((SinterUIContext*)ctx, content->chars,
                                            content->length, opts);
-    apex_ui_value_release(opts);
-    if (apex_ui_is_none(picked)) return MAKE_NONE();
-    StringObject* s = string_create(apex_ui_get_string_ptr(picked),
-                                    apex_ui_get_string_len(picked));
-    apex_ui_value_release(picked);
+    sinter_ui_value_release(opts);
+    if (sinter_ui_is_none(picked)) return MAKE_NONE();
+    StringObject* s = string_create(sinter_ui_get_string_ptr(picked),
+                                    sinter_ui_get_string_len(picked));
+    sinter_ui_value_release(picked);
     return s ? MAKE_STRING(s) : MAKE_NONE();
 }
 
@@ -549,8 +549,8 @@ Value ui_impl_fullscreen(VM* vm, int argc, Value* argv) {
     struct UiContext* ctx = ui_ensure(vm);
     if (!ctx) return MAKE_BOOL(false);
     bool state = (argc >= 1 && IS_BOOL(argv[0]))
-                     ? apex_ui_set_fullscreen((ApexUIContext*)ctx, AS_BOOL(argv[0]))
-                     : apex_ui_toggle_fullscreen((ApexUIContext*)ctx);
+                     ? sinter_ui_set_fullscreen((SinterUIContext*)ctx, AS_BOOL(argv[0]))
+                     : sinter_ui_toggle_fullscreen((SinterUIContext*)ctx);
     return MAKE_BOOL(state);
 }
 
@@ -558,9 +558,9 @@ Value ui_impl_fullscreen(VM* vm, int argc, Value* argv) {
 static Value ctor_dialog(VM* vm, int argc, Value* argv) {
     struct UiContext* ctx = ui_ensure(vm);
     if (!ctx) return MAKE_NONE();
-    apex_ui_value descr = argc >= 1 ? v2u(argv[0], 0) : apex_ui_make_none();
-    apex_ui_dialog((ApexUIContext*)ctx, descr);
-    apex_ui_value_release(descr);
+    sinter_ui_value descr = argc >= 1 ? v2u(argv[0], 0) : sinter_ui_make_none();
+    sinter_ui_dialog((SinterUIContext*)ctx, descr);
+    sinter_ui_value_release(descr);
     return MAKE_NONE();
 }
 
@@ -568,9 +568,9 @@ static Value ctor_dialog(VM* vm, int argc, Value* argv) {
 static Value ctor_notification(VM* vm, int argc, Value* argv) {
     struct UiContext* ctx = ui_ensure(vm);
     if (!ctx) return MAKE_NONE();
-    apex_ui_value descr = argc >= 1 ? v2u(argv[0], 0) : apex_ui_make_none();
-    apex_ui_notification((ApexUIContext*)ctx, descr);
-    apex_ui_value_release(descr);
+    sinter_ui_value descr = argc >= 1 ? v2u(argv[0], 0) : sinter_ui_make_none();
+    sinter_ui_notification((SinterUIContext*)ctx, descr);
+    sinter_ui_value_release(descr);
     return MAKE_NONE();
 }
 
@@ -578,11 +578,11 @@ static Value ctor_notification(VM* vm, int argc, Value* argv) {
 static Value ctor_menubar(VM* vm, int argc, Value* argv) {
     struct UiContext* ctx = ui_ensure(vm);
     if (!ctx) return MAKE_NONE();
-    apex_ui_value descr = (argc >= 1 && IS_TABLE(argv[0]))
+    sinter_ui_value descr = (argc >= 1 && IS_TABLE(argv[0]))
                              ? v2u(argv[0], 0)
-                             : apex_ui_make_none();
-    apex_ui_menubar((ApexUIContext*)ctx, descr);
-    apex_ui_value_release(descr);
+                             : sinter_ui_make_none();
+    sinter_ui_menubar((SinterUIContext*)ctx, descr);
+    sinter_ui_value_release(descr);
     return MAKE_NONE();
 }
 
@@ -590,23 +590,23 @@ static Value ctor_menubar(VM* vm, int argc, Value* argv) {
 static Value ctor_context_menu(VM* vm, int argc, Value* argv) {
     struct UiContext* ctx = ui_ensure(vm);
     if (!ctx) return MAKE_NONE();
-    ApexUIContext* ui = (ApexUIContext*)ctx;
+    SinterUIContext* ui = (SinterUIContext*)ctx;
     if (argc < 1 || !IS_TABLE(argv[0])) {
-        apex_ui_context_menu_close(ui);               // none or non-table: close
+        sinter_ui_context_menu_close(ui);               // none or non-table: close
         return MAKE_NONE();
     }
-    apex_ui_value items = v2u(argv[0], 0);            // bridge the item descriptors
+    sinter_ui_value items = v2u(argv[0], 0);            // bridge the item descriptors
     if (argc >= 3 && IS_NUMBER(argv[1]) && IS_NUMBER(argv[2])) {
-        apex_ui_context_menu_open_at(ui, items,       // explicit position wins
+        sinter_ui_context_menu_open_at(ui, items,       // explicit position wins
                                      (int)AS_NUMBER(argv[1]), (int)AS_NUMBER(argv[2]));
     } else {
-        apex_ui_context_menu_open(ui, items);         // default: cursor position
+        sinter_ui_context_menu_open(ui, items);         // default: cursor position
     }
-    apex_ui_value_release(items);
+    sinter_ui_value_release(items);
     return MAKE_NONE();
 }
 
-// dispatches ui.* builtin calls from the vm into the apex ui library
+// dispatches ui.* builtin calls from the vm into the sinter ui library
 bool ui_call_builtin(VM* vm, const char* name, int arg_count, Value* args, Value* result) {
     int argc = arg_count;
     Value* argv = args;

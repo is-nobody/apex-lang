@@ -1,6 +1,6 @@
 // source/core/parser.c
-// Implementation of Parser for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Parser for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "parser.h"
@@ -42,7 +42,7 @@ static ASTNode* parse_block(Parser* parser, bool require_indent, const char* aft
 static ASTNode* parse_string_expression(Parser* parser, const char* expr_str, int line, int column);  // parse interpolated expr
 static ValueType infer_expression_type(Parser* parser, ASTNode* node);  // type inference for expression
 static int symbol_index_recursive(Parser* parser, const char* name);    // find symbol in any scope
-static const char* binary_op_name(ApexTokenType op);                    // get string name for binary op
+static const char* binary_op_name(SinterTokenType op);                    // get string name for binary op
 static ASTNode* parse_call(Parser* parser, ASTNode* callee);            // parse function call
 static void parser_check_condition(Parser* parser, ASTNode* condition, const char* context);  // validate condition
 static ASTNode* parse_match_statement(Parser* parser);                   // parse match/case statement
@@ -295,7 +295,7 @@ static const BuiltinSig BUILTINS[] = {
 
     {"sys.platform",   0, 0, TYPE_ANY}, {"sys.architecture",    0, 0, TYPE_ANY},
     {"sys.host",       0, 0, TYPE_ANY}, {"sys.user",            0, 0, TYPE_ANY},
-    {"sys.home",       0, 0, TYPE_ANY}, {"sys.apex_version",    0, 0, TYPE_ANY},
+    {"sys.home",       0, 0, TYPE_ANY}, {"sys.sinter_version",    0, 0, TYPE_ANY},
     {"sys.executable", 0, 0, TYPE_ANY}, {"sys.disk",         0, 0, TYPE_STRING},
     {"sys.temp",       0, 0, TYPE_ANY}, {"sys.is_terminal",     1, 1, TYPE_ANY},
     {"sys.process_id", 0, 0, TYPE_ANY}, {"sys.environment",     0, 0, TYPE_ANY},
@@ -553,7 +553,7 @@ static bool is_comparable_type(ValueType type) {
 }
 
 // returns the string representation of a binary operator token
-static const char* binary_op_name(ApexTokenType op) {
+static const char* binary_op_name(SinterTokenType op) {
     switch (op) {
         case TOKEN_PLUS: return "+";
         case TOKEN_MINUS: return "-";
@@ -992,7 +992,7 @@ static Token* advance(Parser* parser) {
 }
 
 // checks if the current token is of the given type
-static bool check(Parser* parser, ApexTokenType type) {
+static bool check(Parser* parser, SinterTokenType type) {
     if (current_token(parser)->type == TOKEN_EOF) {
         return type == TOKEN_EOF;                  // EOF matches EOF only
     }
@@ -1000,13 +1000,13 @@ static bool check(Parser* parser, ApexTokenType type) {
 }
 
 // checks if the next token is of the given type
-static bool check_next(Parser* parser, ApexTokenType type) {
+static bool check_next(Parser* parser, SinterTokenType type) {
     if (peek(parser, 1)->type == TOKEN_EOF) return false;  // next is EOF
     return peek(parser, 1)->type == type;                  // compare next token type
 }
 
 // consumes a token if it matches the expected type
-static bool match(Parser* parser, ApexTokenType type) {
+static bool match(Parser* parser, SinterTokenType type) {
     if (check(parser, type)) {  // current token matches
         advance(parser);        // consume it
         return true;            // matched
@@ -1015,7 +1015,7 @@ static bool match(Parser* parser, ApexTokenType type) {
 }
 
 // consumes a token or reports an error if the type doesn't match
-static Token* consume(Parser* parser, ApexTokenType type, const char* message) {
+static Token* consume(Parser* parser, SinterTokenType type, const char* message) {
     if (check(parser, type)) {                     // current token matches
         return advance(parser);                    // consume and return
     }
@@ -1035,7 +1035,7 @@ static bool is_explicit_condition(ASTNode* node) {
     if (!node) return false;                       // null node, not explicit
     
     if (node->type == AST_BINARY) {
-        ApexTokenType op = node->binary.op;
+        SinterTokenType op = node->binary.op;
         if (op == TOKEN_EQUAL_EQUAL || op == TOKEN_NOT_EQUAL || 
             op == TOKEN_LESS || op == TOKEN_GREATER || 
             op == TOKEN_LESS_EQUAL || op == TOKEN_GREATER_EQUAL) {
@@ -1545,7 +1545,7 @@ typedef enum {
 } Precedence;
 
 // returns the precedence of a token type for Pratt parsing
-static Precedence get_precedence(ApexTokenType type) {
+static Precedence get_precedence(SinterTokenType type) {
     switch (type) {
         case TOKEN_EQUAL: return PREC_ASSIGNMENT;    // lowest precedence
         case TOKEN_OR: return PREC_OR;               // logical or
@@ -2387,7 +2387,7 @@ static ASTNode* parse_precedence(Parser* parser, Precedence precedence) {
 }
 
 // checks if a token type can start an expression
-static bool is_valid_expr_start(ApexTokenType type) {
+static bool is_valid_expr_start(SinterTokenType type) {
     return type == TOKEN_IDENTIFIER ||
            type == TOKEN_NUMBER ||
            type == TOKEN_STRING ||
@@ -2821,7 +2821,7 @@ static bool is_valid_case_pattern(ASTNode* node) {
 }
 
 // checks if a token type is a valid import segment
-static bool is_valid_import_segment(ApexTokenType type) {
+static bool is_valid_import_segment(SinterTokenType type) {
     if (type == TOKEN_IDENTIFIER) return true;
     if (type >= TOKEN_FUNCTION && type <= TOKEN_FALSE) return true;
     if (type == TOKEN_NUMBER || type == TOKEN_STRING) return true;
@@ -3195,17 +3195,17 @@ static ASTNode* parse_import_statement(Parser* parser) {
             }
         }
 
-        if (check(parser, TOKEN_DOT)) {            // '.apex' extension
+        if (check(parser, TOKEN_DOT)) {            // '.sinter' extension
             Token* dot_token = current_token(parser);
             advance(parser);
             APPEND_PATH(".");
             Token* next = current_token(parser);
-            if (next->type != TOKEN_EOF && next->type == TOKEN_IDENTIFIER && strcmp(next->value, "apex") == 0) {
-                APPEND_PATH("apex");
+            if (next->type != TOKEN_EOF && next->type == TOKEN_IDENTIFIER && strcmp(next->value, "sinter") == 0) {
+                APPEND_PATH("sinter");
                 advance(parser);
             } else {
                 parser_error_at(parser, dot_token->line, dot_token->column, 1,
-                              "Import path must end with '.apex'");  // error
+                              "Import path must end with '.sinter'");  // error
                 while (!check(parser, TOKEN_NEWLINE) && !check(parser, TOKEN_EOF)) {
                     advance(parser);
                 }
@@ -3214,7 +3214,7 @@ static ASTNode* parse_import_statement(Parser* parser) {
             }
         } else {
             parser_error_at(parser, first->line, first->column, (int)utf8_char_len(module_path),
-                            "Import path must end with '.apex'");  // error
+                            "Import path must end with '.sinter'");  // error
             while (!check(parser, TOKEN_NEWLINE) && !check(parser, TOKEN_EOF)) {
                 advance(parser);
             }
@@ -3287,7 +3287,7 @@ static ASTNode* parse_import_statement(Parser* parser) {
         dot_name = (char*)malloc(strlen(module_path) + 1);
         strcpy(dot_name, module_path);
         if (!is_builtin) {
-            dot_name[strlen(dot_name) - 5] = '\0';  // remove '.apex'
+            dot_name[strlen(dot_name) - 5] = '\0';  // remove '.sinter'
         }
     }
     

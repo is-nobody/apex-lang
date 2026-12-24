@@ -1,6 +1,6 @@
 # source/vm/vm_asm_helpers.inc
 # Shared helper subroutines and data constants used by the opcode handlers
-# https://github.com/is-nobody/apex-lang
+# https://github.com/is-nobody/sinter-language
 # MIT license
 
 # .Ldec_ref — inline value_decref

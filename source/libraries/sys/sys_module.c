@@ -1,6 +1,6 @@
 // source/libraries/sys/sys_module.c
-// Implementation of Sys Module for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Sys Module for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "sys_module.h"
@@ -207,7 +207,7 @@ bool sys_call_builtin(VM* vm, const char* name, int arg_count, Value* args, Valu
         return true;                                    // builtin handled
     }
 
-    if (strcmp(name, "sys.apex_version") == 0) {        // get interpreter version
+    if (strcmp(name, "sys.sinter_version") == 0) {        // get interpreter version
         *result = make_string_val(vm, "27.03");         // return version string
         return true;                                    // builtin handled
     }

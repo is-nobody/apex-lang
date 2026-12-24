@@ -1,6 +1,6 @@
 // source/jit/x86-64/basic/x86_64_arith_base.c
 // Basic-tier arithmetic: checked base paths with NaN guards
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "x86_64_emit_internal.h"

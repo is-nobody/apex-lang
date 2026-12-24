@@ -1,6 +1,6 @@
 // source/compiler/opt_dce.c
 // Dead-store elimination and side-effect classification
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "codegen_internal.h"

@@ -1,6 +1,6 @@
 // source/compiler/opt_for_fold.c
 // Symbolic folding of constant range and condition loops
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "codegen_internal.h"
@@ -455,7 +455,7 @@ static bool analyze_cond_loop(CodeGenerator* cg, ASTNode* node, const char** out
     if (c->type != AST_BINARY) return false;
     ASTNode* L = c->binary.left;
     ASTNode* R = c->binary.right;
-    ApexTokenType op = c->binary.op;
+    SinterTokenType op = c->binary.op;
     const char* var = NULL;
     ASTNode* bound = NULL;
     if (L->type == AST_IDENTIFIER) {

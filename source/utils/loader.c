@@ -1,6 +1,6 @@
 // source/utils/loader.c
-// Implementation of Bytecode Loader for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Bytecode Loader for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "loader.h"
@@ -12,8 +12,8 @@
 #include <string.h>
 #include <stdint.h>
 
-// magic number for .apexc files ("APEX" in hex)
-#define APEXC_MAGIC 0x41504558
+// magic number for .sinterc files ("SINTER" in hex)
+#define SINTERC_MAGIC 0x41504558
 
 // union for type-punning double to uint64_t without strict-aliasing violations
 typedef union {
@@ -282,7 +282,7 @@ static Constant read_constant(FILE* f, long file_size) {
     return c;                                     // cached_str is guaranteed NULL
 }
 
-// loads a bytecode chunk from a .apexc file, restoring all sections
+// loads a bytecode chunk from a .sinterc file, restoring all sections
 BytecodeChunk* bytecode_load(const char* path) {
     FILE* f = fopen(path, "rb");                                // open bytecode file
     if (!f) {
@@ -304,8 +304,8 @@ BytecodeChunk* bytecode_load(const char* path) {
 
     // verify header: magic number must match
     uint32_t magic = read_u32(f);                               // read magic number
-    if (magic != APEXC_MAGIC) {                                 // verify "APEX"
-        print_error("Invalid bytecode file: bad magic number (expected APEX)");
+    if (magic != SINTERC_MAGIC) {                                 // verify "SINTER"
+        print_error("Invalid bytecode file: bad magic number (expected SINTER)");
         fclose(f);
         return NULL;
     }

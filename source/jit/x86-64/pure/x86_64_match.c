@@ -1,6 +1,6 @@
 // source/jit/x86-64/pure/x86_64_match.c
 // Pattern-match and switch emitters (basic-tier feature, kept whole)
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "x86_64_emit_internal.h"

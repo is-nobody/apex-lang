@@ -1,6 +1,6 @@
 // source/utils/commands.h
-// Implementation of Commands for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Commands for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #ifndef COMMANDS_H

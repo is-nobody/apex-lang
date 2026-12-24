@@ -1,6 +1,6 @@
 // source/libraries/ui/ui_module.h
-// Implementation of UI builtin module for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of UI builtin module for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #ifndef UI_MODULE_H
@@ -8,7 +8,7 @@
 
 #include "vm_value.h"
 
-// opaque ui backend context, owned by the apex-ui library
+// opaque ui backend context, owned by the sinter-ui library
 struct UiContext;
 
 // dispatcher entry from the vm

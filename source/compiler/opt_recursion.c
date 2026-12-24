@@ -1,6 +1,6 @@
 // source/compiler/opt_recursion.c
 // Compile-time constant folding for pure self-recursive functions.
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "codegen_internal.h"
@@ -295,7 +295,7 @@ static bool rec_expr_is_bool(ASTNode* v) {
     if (!v) return false;
     if (v->type == AST_LITERAL_BOOL) return true;
     if (v->type == AST_BINARY) {
-        ApexTokenType op = v->binary.op;
+        SinterTokenType op = v->binary.op;
         return op == TOKEN_EQUAL_EQUAL || op == TOKEN_NOT_EQUAL ||
                op == TOKEN_LESS || op == TOKEN_GREATER ||
                op == TOKEN_LESS_EQUAL || op == TOKEN_GREATER_EQUAL ||

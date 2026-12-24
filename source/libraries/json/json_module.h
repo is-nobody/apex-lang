@@ -1,6 +1,6 @@
 // source/libraries/json/json_module.h
-// Implementation of JSON Module for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of JSON Module for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #ifndef JSON_MODULE_H

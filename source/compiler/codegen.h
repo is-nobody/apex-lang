@@ -1,6 +1,6 @@
 // source/compiler/codegen.h
-// Implementation of Bytecode Code Generation for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Bytecode Code Generation for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #ifndef CODEGEN_H

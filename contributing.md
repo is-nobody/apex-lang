@@ -1,9 +1,9 @@
-# Contributing to Apex
+# Contributing to Sinter
 
-[![GitHub](https://img.shields.io/badge/Platform-GitHub-green)](https://github.com/is-nobody/apex-lang)
-[![Apex Version](https://img.shields.io/badge/Apex-Lang-blue)](https://github.com/is-nobody/apex-lang)
+[![GitHub](https://img.shields.io/badge/Platform-GitHub-green)](https://github.com/is-nobody/sinter-language)
+[![Sinter Version](https://img.shields.io/badge/Sinter-Language-blue)](https://github.com/is-nobody/sinter-language)
 
-Thank you for your interest in contributing to the Apex programming language! This guide will help you understand our development process and how to submit changes effectively. Whether you're fixing a typo or adding a major feature, your contribution matters.
+Thank you for your interest in contributing to the Sinter programming language! This guide will help you understand our development process and how to submit changes effectively. Whether you're fixing a typo or adding a major feature, your contribution matters.
 
 Please note that by participating in this project, you agree to abide by our [Code of Conduct](code_of_conduct.md). We expect all contributors to help us maintain a welcoming and respectful community.
 
@@ -22,7 +22,7 @@ Please note that by participating in this project, you agree to abide by our [Co
 - [What Makes a Good Contribution](#what-makes-a-good-contribution)
 
 ## License
-By contributing to Apex, you agree that your contributions will be licensed under the [MIT License](license). You still own your code. However, you allow the project to use, modify, and distribute it forever, anywhere in the world, without excluding anyone else from using it too.
+By contributing to Sinter, you agree that your contributions will be licensed under the [MIT License](license). You still own your code. However, you allow the project to use, modify, and distribute it forever, anywhere in the world, without excluding anyone else from using it too.
 
 ## Development Setup
 ### Prerequisites
@@ -37,14 +37,14 @@ Create your own copy of the project:
 2. Clone your fork locally:
 
 ```bash
-git clone https://github.com/YOUR-USERNAME/apex-lang.git
-cd apex-lang
+git clone https://github.com/YOUR-USERNAME/sinter-language.git
+cd sinter-language
 ```
 
 3. Add the original repository as upstream (to keep your fork updated):
 
 ```bash
-git remote add upstream https://github.com/is-nobody/apex-lang
+git remote add upstream https://github.com/is-nobody/sinter-language
 ```
 
 4. Create a new branch for your work:
@@ -77,7 +77,7 @@ Before making changes, check these places:
 - **Discussions** - Ask questions or suggest ideas
 
 ## Code Style Rules
-### Apex Code Style
+### Sinter Code Style
 Follow the existing style throughout the codebase.
 
 Rules to follow:
@@ -109,7 +109,7 @@ Keep commits focused: one logical change per commit with its type prefix.
 
 ## Using AI Agents
 ### Project Policy
-Apex permits the use of AI tools to accelerate development, but with restrictions.
+Sinter permits the use of AI tools to accelerate development, but with restrictions.
 
 ### Usage Rules
 1. **Code Review**: You bear full responsibility for the quality and correctness of AI-generated code
@@ -143,7 +143,7 @@ git checkout -b feature/your-feature
 ## Testing Your Changes
 ### Running Tests
 ```bash
-apex source/tests/run_all_tests.apex
+sinter source/tests/run_all_tests.sinter
 ```
 
 ### Writing Tests
@@ -203,7 +203,7 @@ Once approved, your changes will be merged
 1. Check the `resources/` folder
 2. Search existing issues and discussions
 3. Look at similar code in the project
-4. Read the [Apex Express Course for Developers](resources/EC_fDevelopers.md)
+4. Read the [Sinter Express Course for Developers](resources/EC_fDevelopers.md)
 
 ### When You Need Help
 1. **Ask in Discussions** - For general questions
@@ -232,7 +232,7 @@ Once approved, your changes will be merged
 - Implement missing language features
 
 ### Thank You!
-Your contributions make Apex better for everyone.
+Your contributions make Sinter better for everyone.
 
 Remember:
 - Everyone starts somewhere

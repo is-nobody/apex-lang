@@ -1,6 +1,6 @@
 // source/vm/vm_table.c
-// Implementation of Virtual Machine for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Virtual Machine for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "vm_internal.h"
@@ -191,11 +191,11 @@ static void table_to_string_builder(Table* table, StringBuilder* sb, int indent_
 
 // creates a new hash table with separate array part for integer keys
 Table* table_create(int capacity) {
-    Table* table = apex_table_alloc();             // 64B header from the slab arena
-    {   // APEX_TABLE_TRACE=1: log header addresses for layout analysis
+    Table* table = sinter_table_alloc();             // 64B header from the slab arena
+    {   // SINTER_TABLE_TRACE=1: log header addresses for layout analysis
         static int tbl_trace_state = -1;            // -1 = not yet resolved
         if (tbl_trace_state < 0) {
-            const char* e = getenv("APEX_TABLE_TRACE");
+            const char* e = getenv("SINTER_TABLE_TRACE");
             tbl_trace_state = (e && e[0] == '1' && e[1] == '\0') ? 1 : 0;
         }
         if (tbl_trace_state) fprintf(stderr, "T %p\n", (void*)table);
@@ -216,10 +216,10 @@ Table* table_create(int capacity) {
     VM* vm = tls_cycle_vm;                          // thread's active vm, if any
     if (vm) {                                       // main thread: track for the teardown sweep
         table->cycle_owner = vm;                    // remember the tracking vm
-        APEX_MUTEX_LOCK(&vm->cycle_lock);           // protect list mutation
+        SINTER_MUTEX_LOCK(&vm->cycle_lock);           // protect list mutation
         table->cycle_next = vm->cycle_head;         // link at head
         vm->cycle_head = table;                     // publish new head
-        APEX_MUTEX_UNLOCK(&vm->cycle_lock);         // release list lock
+        SINTER_MUTEX_UNLOCK(&vm->cycle_lock);         // release list lock
     } else {                                        // worker thread: never tracked
         table->cycle_owner = NULL;                  // no owner
         table->cycle_next = NULL;                   // no next
@@ -234,7 +234,7 @@ void table_destroy(Table* table) {
     // unlink from the cycle detector's all-tables list
     if (table->cycle_owner) {                    // null on worker-thread tables
         VM* vm = table->cycle_owner;             // owner captured at create time
-        APEX_MUTEX_LOCK(&vm->cycle_lock);        // protect list mutation
+        SINTER_MUTEX_LOCK(&vm->cycle_lock);        // protect list mutation
         Table** pp = &vm->cycle_head;            // walk from list head
         while (*pp) {
             if (*pp == table) {                  // found this table's entry
@@ -243,7 +243,7 @@ void table_destroy(Table* table) {
             }
             pp = &(*pp)->cycle_next;             // advance to next node
         }
-        APEX_MUTEX_UNLOCK(&vm->cycle_lock);      // release list lock
+        SINTER_MUTEX_UNLOCK(&vm->cycle_lock);      // release list lock
     }
 
     if (table->entries) {
@@ -265,17 +265,17 @@ void table_destroy(Table* table) {
         for (int i = 0; i < table->array_count; i++) {
             value_decref(table->array_part[i]);  // release each array element
         }
-        apex_array_free(table->array_part, table->array_capacity);  // free array part
+        sinter_array_free(table->array_part, table->array_capacity);  // free array part
     }
-    apex_table_free(table);                       // return header to its arena
+    sinter_table_free(table);                       // return header to its arena
 }
 
 // frees every table still on the vm's tracked list
 void cycle_sweep(VM* vm) {
-    APEX_MUTEX_LOCK(&vm->cycle_lock);             // detach the list under lock
+    SINTER_MUTEX_LOCK(&vm->cycle_lock);             // detach the list under lock
     Table* list = vm->cycle_head;                 // snapshot head
     vm->cycle_head = NULL;                        // publish empty list
-    APEX_MUTEX_UNLOCK(&vm->cycle_lock);           // release list lock
+    SINTER_MUTEX_UNLOCK(&vm->cycle_lock);           // release list lock
 
     if (!list) return;                            // nothing to collect
 
@@ -309,9 +309,9 @@ void cycle_sweep(VM* vm) {
                 Value v = t->array_part[i];
                 if (!IS_TABLE(v) && (v & QNAN) == QNAN) value_decref(v);
             }
-            apex_array_free(t->array_part, t->array_capacity);
+            sinter_array_free(t->array_part, t->array_capacity);
         }
-        apex_table_free(t);                       // return header to its arena
+        sinter_table_free(t);                       // return header to its arena
         t = next;                                 // advance
     }
 }
@@ -323,7 +323,7 @@ void array_part_grow(Table* table, int needed_index) {
         while (table->array_capacity <= needed_index) {
             table->array_capacity *= 2;              // double until index fits
         }
-        table->array_part = apex_array_alloc(table->array_capacity); // allocate array (hugepage arena)
+        table->array_part = sinter_array_alloc(table->array_capacity); // allocate array (hugepage arena)
         for (int i = 0; i < table->array_capacity; i++) {
             table->array_part[i] = MAKE_NONE();       // fill with none (empty slot marker)
         }
@@ -333,14 +333,14 @@ void array_part_grow(Table* table, int needed_index) {
     while (new_capacity <= needed_index) {
         new_capacity *= 2;                            // double until index fits
     }
-    Value* new_array = apex_array_alloc(new_capacity);  // allocate new larger array
+    Value* new_array = sinter_array_alloc(new_capacity);  // allocate new larger array
     for (int i = 0; i < table->array_count; i++) {
         new_array[i] = table->array_part[i];          // copy existing elements
     }
     for (int i = table->array_count; i < new_capacity; i++) {
         new_array[i] = MAKE_NONE();                   // fill remaining slots with none
     }
-    apex_array_free(table->array_part, table->array_capacity);  // free old array
+    sinter_array_free(table->array_part, table->array_capacity);  // free old array
     table->array_part = new_array;                    // point to new array
     table->array_capacity = new_capacity;             // update capacity
 }

@@ -1,5 +1,5 @@
-# Apex Library Reference (27.03)
-Apex comes with several built-in libraries. These are ready-to-use tools that solve common tasks: you don't need to write everything from scratch — just import the library you need and use it.
+# Sinter Library Reference (27.03)
+Sinter comes with several built-in libraries. These are ready-to-use tools that solve common tasks: you don't need to write everything from scratch — just import the library you need and use it.
 
 **Important:** Most functions return `none` on error. However, some functions may return `false` as a valid value (e.g., when a table contains `false`).
 
@@ -40,7 +40,7 @@ Apex comes with several built-in libraries. These are ready-to-use tools that so
 - [sys.user()](#sysuser)
 - [sys.home()](#syshome)
 - [sys.is_terminal(fd)](#tsysisterminalfd)
-- [sys.apex_version()](#sysapex_version)
+- [sys.sinter_version()](#syssinter_version)
 - [sys.executable()](#sysexecutable)
 - [sys.disk(path)](#sysdiskpath)
 - [sys.temp()](#systemp)
@@ -203,7 +203,7 @@ The OS library lets you interact with the operating system, manage processes, an
 ### os.output(value)
 Prints a value to the terminal followed by a newline. Always returns `none`.
 
-```apex
+```sinter
 import os
 os.output("Hello, Friend!")  // Hello, Friend!
 ```
@@ -211,7 +211,7 @@ os.output("Hello, Friend!")  // Hello, Friend!
 ### os.print(value)
 Prints a value to the terminal without a trailing newline. Always returns `none`.
 
-```apex
+```sinter
 import os
 os.print("Loading")
 os.print(".")
@@ -223,7 +223,7 @@ os.print("\n")  // Loading...\n
 ### os.input(prompt)
 Prints `prompt`, then waits for the user to type something and press Enter. Returns what they typed as a string, or an empty string on EOF.
 
-```apex
+```sinter
 import os
 name = os.input("What is your name? ")
 os.output("Hello, {name}")
@@ -235,7 +235,7 @@ Works like `os.input`, but does not echo what the user types. Use it for passwor
 
 Prints `prompt`, reads a line with echo turned off, then prints a newline. Returns the typed string, or an empty string on EOF. If stdin is not a terminal (pipe, redirect, CI), falls back to normal visible input.
 
-```apex
+```sinter
 import os
 password = os.input_hidden("Password: ")
 os.output("Received {password}")
@@ -244,7 +244,7 @@ os.output("Received {password}")
 ### os.wait(seconds)
 Pauses the program for the given number of seconds. You can use decimals for fractions of a second. Negative values are treated as `0`. Always returns `none`.
 
-```apex
+```sinter
 import os
 
 os.output("Starting...")
@@ -255,7 +255,7 @@ os.output("Done waiting")
 ### os.exit(code)
 Exits the program immediately. The `code` is optional — `0` means success, other numbers mean an error. If no code is given, uses `0`. Never returns.
 
-```apex
+```sinter
 import os
 
 if os.exists("my_file.txt") != true
@@ -265,7 +265,7 @@ if os.exists("my_file.txt") != true
 ### os.execute(command)
 Runs a system command as if you typed it in the terminal. Returns the command's exit code as a number, or `none` if the command could not be executed.
 
-```apex
+```sinter
 import os
 
 command = os.execute("echo Hello, Friend!")
@@ -277,7 +277,7 @@ if command != none
 ### os.terminate(pid)
 Terminates the process with the given PID. Returns `true` on success, `false` on failure.
 
-```apex
+```sinter
 import os
 
 if os.terminate(123456) == false
@@ -289,7 +289,7 @@ else
 ### os.current_folder()
 Returns the current directory as a string. Returns `none` on failure.
 
-```apex
+```sinter
 import os
 
 current_folder = os.current_folder()
@@ -301,7 +301,7 @@ if current_folder != none
 ### os.change_folder(path)
 Changes the current directory. Returns `true` on success, `false` on failure.
 
-```apex
+```sinter
 import os
 
 if os.change_folder("/home") == false
@@ -313,7 +313,7 @@ else
 ### os.read(filename)
 Reads the entire contents of a file and returns it as a string. Returns `none` if the file cannot be read.
 
-```apex
+```sinter
 import os
 
 content = os.read("my_file.txt")
@@ -327,7 +327,7 @@ else
 ### os.write(filename, content)
 Writes content to a file. Creates the file if it doesn't exist, overwrites it if it does. Returns `true` on success, `false` on failure.
 
-```apex
+```sinter
 import os
 
 if os.write("my_file.txt", "Hello, Friend!") == false
@@ -339,7 +339,7 @@ else
 ### os.append(filename, content)
 Appends content to the end of a file. Creates the file if it doesn't exist. Returns `true` on success, `false` on failure.
 
-```apex
+```sinter
 import os
 
 if os.append("my_file.txt", "Second line") == false
@@ -351,7 +351,7 @@ else
 ### os.exists(path)
 Returns `true` if the file or folder at `path` exists, `false` otherwise.
 
-```apex
+```sinter
 import os
 
 if os.exists("my_file.txt") == false
@@ -363,7 +363,7 @@ else
 ### os.is_file(path)
 Returns `true` if the path points to a file specifically (not a folder). Returns `false` otherwise.
 
-```apex
+```sinter
 import os
 
 if os.is_file("my_file.txt") == false
@@ -375,7 +375,7 @@ else
 ### os.is_folder(path)
 Returns `true` if the path points to a folder specifically. Returns `false` otherwise.
 
-```apex
+```sinter
 import os
 
 if os.is_folder("my_folder") == false
@@ -387,7 +387,7 @@ else
 ### os.size(path)
 Returns the size of a file or directory in bytes. For directories, it calculates the total size recursively. Returns a number on success, `none` if the path doesn't exist.
 
-```apex
+```sinter
 import os
 
 size = os.size("my_file.mp4")
@@ -401,7 +401,7 @@ else
 ### os.rename(old_name, new_name)
 Renames a file or directory. Returns `true` on success, `false` on failure.
 
-```apex
+```sinter
 import os
 
 if os.rename("old.txt", "new.txt") == false
@@ -413,7 +413,7 @@ else
 ### os.move(source, destination)
 Moves a file or directory to a new location. Returns `true` on success, `false` on failure.
 
-```apex
+```sinter
 import os
 
 if os.move("my_file.txt", "backup/my_file.txt") == false
@@ -425,7 +425,7 @@ else
 ### os.copy(source, destination)
 Copies a file or recursively copies a directory with all its contents. Returns `true` on success, `false` on failure.
 
-```apex
+```sinter
 import os
 
 if os.copy("original.txt", "copy.txt") == false
@@ -437,7 +437,7 @@ else
 ### os.create_file(filename)
 Creates an empty file. Returns `true` on success, `false` on failure.
 
-```apex
+```sinter
 import os
 
 if os.create_file("my_file.txt") == false
@@ -449,7 +449,7 @@ else
 ### os.create_folder(path)
 Creates a new folder. Returns `true` on success, `false` if the folder already exists or can't be created.
 
-```apex
+```sinter
 import os
 
 if os.create_folder("my_folder") == false
@@ -461,7 +461,7 @@ else
 ### os.delete(path)
 Deletes a file or an empty folder. Returns `true` if deleted, `false` if the path doesn't exist, is a non-empty folder, or can't be deleted.
 
-```apex
+```sinter
 import os
 
 if os.delete("my_file.txt") == false
@@ -473,7 +473,7 @@ else
 ### os.list_folder(path)
 Returns a table of names — all files and folders inside the given folder, excluding the special `.` and `..` entries. If no path is given, lists the current folder. Returns `none` on failure.
 
-```apex
+```sinter
 import os
 
 items = os.list_folder(".")
@@ -489,7 +489,7 @@ else
 ### os.parent_folder(path)
 Returns the parent directory of the given path. For root paths like `/` or `C:\`, returns the root itself. If no directory separator is found in the path, returns `"."`. Returns `none` on failure or if no path is provided.
 
-```apex
+```sinter
 import os
 
 parent = os.parent_folder("/home/user/my_folder")
@@ -505,7 +505,7 @@ The `mode` argument is written as an **octal-style number without a leading zero
 
 On Windows only the owner read / owner write bits are honoured (`_S_IREAD`, `_S_IWRITE`); the group and other bits are ignored, matching the platform's file permission model.
 
-```apex
+```sinter
 import os
 
 if os.access("script.sh", 755) == false
@@ -517,7 +517,7 @@ else
 ### os.args()
 Returns a table of command line arguments passed to the script. Arguments are 1-indexed: `args[1]` is the first user argument, `args[2]` is the second, and so on. The interpreter name and script filename are excluded. Returns an empty table when no arguments are provided (e.g., in REPL or stdin mode).
 
-```apex
+```sinter
 import os
 
 args = os.args()
@@ -538,7 +538,7 @@ The System library provides static or rarely changing system information. Import
 ### sys.platform()
 Returns a string identifying your operating system, such as `"Windows"`, `"macOS"`, `"iOS"`, `"tvOS"`, `"watchOS"`, `"Android"`, `"Linux"`, `"FreeBSD"`, `"OpenBSD"`, `"NetBSD"`, `"QNX"`, or `"Unix"`. Returns `none` if the platform cannot be detected.
 
-```apex
+```sinter
 import os
 import sys
 
@@ -558,7 +558,7 @@ Returns a string identifying the system's processor architecture. Possible retur
 
 Returns `none` if the architecture cannot be detected.
 
-```apex
+```sinter
 import os
 import sys
 
@@ -571,7 +571,7 @@ if arch != none
 ### sys.host()
 Returns the system's hostname as a string. Returns `none` on failure.
 
-```apex
+```sinter
 import os
 import sys
 
@@ -584,7 +584,7 @@ if host != none
 ### sys.user()
 Returns the current user's login name as a string. Returns `none` if it can't be determined.
 
-```apex
+```sinter
 import os
 import sys
 
@@ -597,7 +597,7 @@ if user != none
 ### sys.home()
 Returns the current user's home directory path as a string. Returns `none` if it can't be determined.
 
-```apex
+```sinter
 import os
 import sys
 
@@ -610,7 +610,7 @@ if home != none
 ### sys.is_terminal(fd)
 Checks if the given file descriptor goes to a terminal. The `fd` argument is required and must be a number: `0` for stdin, `1` for stdout, `2` for stderr. Returns `true` if that stream goes to a terminal, `false` if it's redirected to a file or pipe. Always succeeds.
 
-```apex
+```sinter
 import os
 import sys
 
@@ -620,20 +620,20 @@ else
     os.output("Output is not a terminal")
 ```
 
-### sys.apex_version()
-Returns the current Apex interpreter version as a string. Always succeeds.
+### sys.sinter_version()
+Returns the current Sinter interpreter version as a string. Always succeeds.
 
-```apex
+```sinter
 import os
 import sys
 
-os.output("Apex Version: {sys.apex_version()}")
+os.output("Sinter Version: {sys.sinter_version()}")
 ```
 
 ### sys.executable()
-Returns the full path to the currently running Apex executable. Returns `none` on failure.
+Returns the full path to the currently running Sinter executable. Returns `none` on failure.
 
-```apex
+```sinter
 import os
 import sys
 
@@ -651,7 +651,7 @@ Returns a table with disk usage information for the volume containing the given 
 
 Returns a table on success, `none` on failure.
 
-```apex
+```sinter
 import os
 import sys
 
@@ -665,7 +665,7 @@ if info != none
 ### sys.temp()
 Returns the path to the system's temporary directory. On Unix-like systems, checks the `TMPDIR`, `TMP`, and `TEMP` environment variables, falling back to `/tmp`. Returns `none` on failure.
 
-```apex
+```sinter
 import os
 import sys
 
@@ -678,7 +678,7 @@ if temp_dir != none
 ### sys.environment()
 Returns a table containing all environment variables as key-value pairs. Always returns a table (empty if no variables).
 
-```apex
+```sinter
 import os
 import sys
 
@@ -690,7 +690,7 @@ os.output("HOME = {env_vars['HOME']}")
 ### sys.process_id()
 Returns the current process ID as a number. Always succeeds.
 
-```apex
+```sinter
 import os
 import sys
 
@@ -705,7 +705,7 @@ The Math library provides mathematical functions beyond basic arithmetic. Import
 ### math.pi()
 Returns the mathematical constant π (pi), approximately 3.14159. Pi represents the ratio of a circle's circumference to its diameter.
 
-```apex
+```sinter
 import math
 math.pi()  // 3.141592653589793
 ```
@@ -713,7 +713,7 @@ math.pi()  // 3.141592653589793
 ### math.e
 Returns Euler's number (e), approximately 2.71828. This constant is the base of natural logarithms and appears in growth rates, compound interest, and many natural processes.
 
-```apex
+```sinter
 import math
 math.e()  // 2.718281828459045
 ```
@@ -721,7 +721,7 @@ math.e()  // 2.718281828459045
 ### math.inf
 Returns positive infinity. This represents a value larger than any finite number. Useful for comparisons and algorithm boundaries.
 
-```apex
+```sinter
 import math
 math.inf()  // inf
 ```
@@ -729,7 +729,7 @@ math.inf()  // inf
 ### math.abs(x)
 Returns the absolute value of a number — how far it is from zero, ignoring the sign. Returns `none` if the argument is not a number.
 
-```apex
+```sinter
 import math
 math.abs(5)      // 5
 math.abs(-5)     // 5
@@ -739,7 +739,7 @@ math.abs(-3.14)  // 3.14
 ### math.round_down(x)
 Rounds a number down to the nearest whole number. Returns `none` if the argument is not a number.
 
-```apex
+```sinter
 import math
 math.round_down(3.7)   // 3
 math.round_down(3.1)   // 3
@@ -749,7 +749,7 @@ math.round_down(-2.3)  // -3 (goes down, so more negative)
 ### math.round_up(x)
 Rounds a number up to the nearest whole number. Returns `none` if the argument is not a number.
 
-```apex
+```sinter
 import math
 math.round_up(3.1)   // 4
 math.round_up(3.7)   // 4
@@ -759,7 +759,7 @@ math.round_up(-2.3)  // -2 (goes up toward zero)
 ### math.round(x, digits)
 Rounds a number to the nearest whole number, or to a specific number of decimal places. The `digits` parameter is optional — without it, rounds to a whole number. At exactly .5, rounds up. Returns `none` on error.
 
-```apex
+```sinter
 import math
 math.round(3.4)         // 3
 math.round(3.6)         // 4
@@ -771,7 +771,7 @@ math.round(3.14159, 3)  // 3.142
 ### math.drop_decimal(x)
 Truncates a number by removing the decimal part. Returns `none` if the argument is not a number.
 
-```apex
+```sinter
 import math
 math.drop_decimal(3.7)   // 3
 math.drop_decimal(-3.7)  // -3
@@ -781,7 +781,7 @@ math.drop_decimal(0.9)   // 0
 ### math.sqrt(x)
 Returns the square root of a number. Returns `nan` for negative numbers. Returns `none` if the argument is not a number. You can check the result with `math.is_nan()`.
 
-```apex
+```sinter
 import math
 math.sqrt(25)  // 5
 math.sqrt(2)   // 1.4142135623730951
@@ -791,7 +791,7 @@ math.sqrt(-1)  // nan
 ### math.power(base, exponent)
 Raises a number to a power. Returns `base` raised to the `exponent`. Returns `none` on error.
 
-```apex
+```sinter
 import math
 math.power(2, 3)    // 8
 math.power(4, 0.5)  // 2 (same as square root)
@@ -801,7 +801,7 @@ math.power(10, -1)  // 0.1
 ### math.exponent(x)
 Returns `e` raised to the power of `x`. Returns `none` if the argument is not a number.
 
-```apex
+```sinter
 import math
 math.exponent(1)  // 2.718281828459045
 math.exponent(0)  // 1
@@ -811,7 +811,7 @@ math.exponent(2)  // 7.38905609893065
 ### math.hypotenuse(x, y)
 Returns the hypotenuse of a right triangle given the lengths of the two legs. Returns `none` on error.
 
-```apex
+```sinter
 import math
 math.hypotenuse(3, 4)   // 5
 math.hypotenuse(5, 12)  // 13
@@ -821,7 +821,7 @@ math.hypotenuse(1, 1)   // 1.4142135623730951
 ### math.log(x, base)
 Returns the logarithm of `x`. Without a base, uses the natural logarithm (base `e`). With a base, calculates the logarithm with that base. Returns `nan` for zero or negative inputs. Returns `none` on error.
 
-```apex
+```sinter
 import math
 math.log(2.718281828459045)  // ~1 (natural log of e)
 math.log(100, 10)            // 2 (10² = 100)
@@ -833,7 +833,7 @@ math.log(-5)                 // nan
 ### math.sin(x)
 Returns the sine of `x` radians.
 
-```apex
+```sinter
 import math
 math.sin(0)              // 0
 math.sin(math.pi() / 2)  // 1
@@ -843,7 +843,7 @@ math.sin(math.pi())      // ~0
 ### math.cos(x)
 Returns the cosine of `x` radians.
 
-```apex
+```sinter
 import math
 math.cos(0)              // 1
 math.cos(math.pi() / 2)  // ~0
@@ -853,7 +853,7 @@ math.cos(math.pi())      // -1
 ### math.tan(x)
 Returns the tangent of `x` radians.
 
-```apex
+```sinter
 import math
 math.tan(0)              // 0
 math.tan(math.pi() / 4)  // ~1
@@ -862,7 +862,7 @@ math.tan(math.pi() / 4)  // ~1
 ### math.asin(x)
 Returns the arcsine of `x` in radians. Input must be between -1 and 1. Returns `nan` for values outside this range. Returns `none` on error.
 
-```apex
+```sinter
 import math
 math.asin(0)  // 0
 math.asin(1)  // 1.5707963267948966 (π/2)
@@ -872,7 +872,7 @@ math.asin(2)  // nan
 ### math.acos(x)
 Returns the arccosine of `x` in radians. Input must be between -1 and 1. Returns `nan` for values outside this range. Returns `none` on error.
 
-```apex
+```sinter
 import math
 math.acos(1)  // 0
 math.acos(0)  // 1.5707963267948966 (π/2)
@@ -882,7 +882,7 @@ math.acos(2)  // nan
 ### math.atan(x)
 Returns the arctangent of `x` in radians. Returns `none` on error.
 
-```apex
+```sinter
 import math
 math.atan(0)  // 0
 math.atan(1)  // 0.7853981633974483 (π/4)
@@ -891,7 +891,7 @@ math.atan(1)  // 0.7853981633974483 (π/4)
 ### math.atan2(y, x)
 Returns the arctangent of `y/x` in radians, using the signs of both arguments to determine the correct quadrant. Returns `none` on error.
 
-```apex
+```sinter
 import math
 math.atan2(1, 1)   // 0.7853981633974483 (π/4)
 math.atan2(1, 0)   // 1.5707963267948966 (π/2)
@@ -901,7 +901,7 @@ math.atan2(-1, 0)  // -1.5707963267948966 (-π/2)
 ### math.radians(degrees)
 Converts degrees to radians. Returns `none` on error.
 
-```apex
+```sinter
 import math
 math.radians(180)  // 3.141592653589793 (π)
 math.radians(90)   // 1.5707963267948966 (π/2)
@@ -911,7 +911,7 @@ math.radians(360)  // 6.283185307179586 (2π)
 ### math.degrees(radians)
 Converts radians to degrees. Returns `none` on error.
 
-```apex
+```sinter
 import math
 math.degrees(math.pi())      // 180
 math.degrees(math.pi() / 2)  // 90
@@ -921,7 +921,7 @@ math.degrees(1)              // 57.29577951308232
 ### math.gcd(a, b)
 Returns the greatest common divisor of two numbers. Both arguments are converted to positive integers before calculation. Returns `none` on error.
 
-```apex
+```sinter
 import math
 math.gcd(12, 8)   // 4
 math.gcd(17, 5)   // 1
@@ -931,7 +931,7 @@ math.gcd(48, 18)  // 6
 ### math.factorial(n)
 Returns the factorial of a non-negative integer `n` (the product of all positive integers from 1 to `n`). The maximum allowed input is 170 — larger values will return `inf`. Returns `none` on error.
 
-```apex
+```sinter
 import math
 math.factorial(0)    // 1
 math.factorial(1)    // 1
@@ -945,7 +945,7 @@ math.factorial(171)  // inf (too large)
 ### math.is_nan(x)
 Returns `true` if the value is NaN (Not a Number), `false` otherwise. NaN typically results from operations like `sqrt(-1)` or `0/0`. Returns `false` if the argument is not a number.
 
-```apex
+```sinter
 import math
 math.is_nan(math.sqrt(-1))  // true
 math.is_nan(0)              // false
@@ -956,7 +956,7 @@ math.is_nan("42")           // false
 ### math.is_inf(x)
 Returns `true` if the value is positive or negative infinity, `false` otherwise. Infinity often results from division by zero or overflowing calculations. Returns `false` if the argument is not a number.
 
-```apex
+```sinter
 import math
 math.is_inf(math.inf())   // true
 math.is_inf(-math.inf())  // true
@@ -971,7 +971,7 @@ The String library helps you work with text — measure length, change case, fin
 ### string.length(s)
 Returns the number of characters in a string. Spaces and punctuation count as characters too. Returns `none` if the argument is not a string.
 
-```apex
+```sinter
 import os
 import string
 
@@ -984,7 +984,7 @@ if result != none
 ### string.lower(s)
 Converts every character in the string to lowercase. Returns `none` if the argument is not a string.
 
-```apex
+```sinter
 import os
 import string
 os.output(string.lower("HELLO"))  // "hello"
@@ -993,7 +993,7 @@ os.output(string.lower("HELLO"))  // "hello"
 ### string.upper(s)
 Converts every character in the string to uppercase. Returns `none` if the argument is not a string.
 
-```apex
+```sinter
 import os
 import string
 os.output(string.upper("hello"))     // "HELLO"
@@ -1002,7 +1002,7 @@ os.output(string.upper("hello"))     // "HELLO"
 ### string.slice(s, start, end)
 Extracts a portion of a string — from `start` to `end`, but not including `end`. Positions start counting from `1`. Returns `none` on error.
 
-```apex
+```sinter
 import os
 import string
 
@@ -1015,19 +1015,19 @@ if result != none
 
 If `start` is negative, it's treated as `1`. If `end` is larger than the string length, it stops at the end.
 
-```apex
+```sinter
 import os
 import string
 
-sub = string.slice("Apex", 2, 10)
+sub = string.slice("Sinter", 2, 10)
 
-os.output(sub)  // "pex" (end is bigger than string, stops at end)
+os.output(sub)  // "inter" (end is bigger than string, stops at end)
 ```
 
 ### string.split(s, separator)
 Splits a string into a table of substrings. The separator is the character (or characters) where the split happens. If no separator is given, splits on whitespace. Returns `none` if the argument is not a string.
 
-```apex
+```sinter
 import os
 import string
 
@@ -1040,7 +1040,7 @@ if result != none
 ### string.join(parts, separator)
 Does the opposite of `split` — takes a table of strings and joins them into one string with a separator between each. Returns `none` if the first argument is not a table.
 
-```apex
+```sinter
 import os
 import string
 
@@ -1053,7 +1053,7 @@ if result != none
 ### string.trim(s)
 Removes whitespace (spaces, tabs, newlines) from the beginning and end of a string. The middle spaces are left alone. Returns `none` if the argument is not a string.
 
-```apex
+```sinter
 import os
 import string
 os.output(string.trim("\n  text \n"))        // "text"
@@ -1062,7 +1062,7 @@ os.output(string.trim("\n  text \n"))        // "text"
 ### string.find(s, search)
 Searches for `search` inside `s` and returns the position of the first match. Returns `-1` if not found. Position starts from `1`. Returns `none` on error.
 
-```apex
+```sinter
 import os
 import string
 
@@ -1075,20 +1075,20 @@ if result != none
 ### string.replace(s, old, new)
 Replaces **all** occurrences of `old` with `new` in the string. If `old` isn't found, returns the original string unchanged. Returns `none` on error.
 
-```apex
+```sinter
 import os
 import string
 
-result = string.replace("Hello World Hello", "Hello", "Apex")
+result = string.replace("Hello World Hello", "Hello", "Sinter")
 
 if result != none
-    os.output(result)  // "Apex World Apex"
+    os.output(result)  // "Sinter World Sinter"
 ```
 
 ### string.repeat(s, n)
 Returns `s` repeated `n` times. `n` must be a non-negative whole number. Returns `none` on error.
 
-```apex
+```sinter
 import os
 import string
 os.output(string.repeat("=", 20))  // "===================="
@@ -1100,7 +1100,7 @@ The Table library provides functions for working with tables. Import it with `im
 ### table.size(t)
 Returns the number of items in the table. Always returns a number (0 if empty).
 
-```apex
+```sinter
 import os
 import table
 
@@ -1117,7 +1117,7 @@ os.output(table.size(empty))   // 0
 ### table.has(t, key)
 Returns `true` if the table has the specified key. Returns `false` if the key does not exist. Returns `none` if the first argument is not a table. Keys are type-sensitive. The number `1` and the string `"1"` are different keys.
 
-```apex
+```sinter
 import os
 import table
 
@@ -1135,7 +1135,7 @@ else
 ### table.remove(t, key)
 Removes an item from a table by key. Returns `true` if the key existed and was removed, `false` if the key did not exist. Returns `none` if the first argument is not a table. Keys are type-sensitive. The number `1` and the string `"1"` are different keys.
 
-```apex
+```sinter
 import os
 import table
 
@@ -1155,7 +1155,7 @@ if result != none
 ### table.keys(t)
 Returns a table of all keys in the table. Keys are sorted: numbers first in ascending order, then strings lexicographically (alphabetically). Always returns a table (empty if source is empty).
 
-```apex
+```sinter
 import os
 import table
 
@@ -1169,7 +1169,7 @@ os.output(table.keys(colors))  // ["1", "2", "3"]
 ### table.values(t)
 Returns a table of all values, ordered by their keys. Keys sorted: numbers ascending, then strings lexicographically. Always returns a table.
 
-```apex
+```sinter
 import os
 import table
 
@@ -1183,7 +1183,7 @@ os.output(table.values(colors))  // ["red", "green", "blue"]
 ### table.clear(t)
 Removes all items from the table. Returns `true` on success, `none` on failure.
 
-```apex
+```sinter
 import os
 import table
 
@@ -1196,7 +1196,7 @@ Returns a shallow copy of the table. Changes to the copy don't affect the origin
 
 **Important**: This function may return `false` as a valid value if the source table contains `false`. Always check for `none` to detect errors (though this function never returns `none`).
 
-```apex
+```sinter
 import os
 import table
 
@@ -1213,7 +1213,7 @@ Merges two tables into a new table. If keys conflict, values from the second tab
 
 **Important**: This function may return `false` as a valid value if the merged table contains `false`. Always check for `none` to detect errors.
 
-```apex
+```sinter
 import os
 import table
 
@@ -1231,7 +1231,7 @@ The Random library provides functions for generating pseudo-random numbers and p
 ### random.seed(value)
 Initializes the random number generator with a specific seed value. Using the same seed will produce the same sequence of random numbers, which is useful for reproducibility. If called without arguments, it seeds using the current system time. Always returns `none`.
 
-```apex
+```sinter
 import os
 import random
 
@@ -1248,7 +1248,7 @@ if r1 == r2
 ### random.float()
 Returns a random floating-point number in the range `[0.0, 1.0)`. Always succeeds.
 
-```apex
+```sinter
 import os
 import random
 
@@ -1259,7 +1259,7 @@ os.output("Random float: {val}")
 ### random.integer(a, b)
 Returns a random integer `N` such that `a <= N <= b`. If `a > b`, the bounds are swapped automatically. Returns `none` if arguments are not numbers.
 
-```apex
+```sinter
 import os
 import random
 
@@ -1274,7 +1274,7 @@ Returns a random element from a non-empty table `seq`. Returns `none` if the tab
 
 **Important**: This function may return `false` as a valid value if the table contains `false`. Always check for `none` to detect errors.
 
-```apex
+```sinter
 import os
 import random
 
@@ -1290,7 +1290,7 @@ else
 ### random.shuffle(seq)
 Shuffles the elements of a table `seq` in place. The table must use sequential numeric keys (e.g., `[1, 2, 3]`). Returns `none` on success or error (check `none` for error detection).
 
-```apex
+```sinter
 import os
 import random
 
@@ -1306,7 +1306,7 @@ else
 ### random.sample(seq, k)
 Returns a new table containing `k` unique elements chosen from the table `seq`. Used for random sampling without replacement. Returns `none` if `k` is larger than the size of `seq` or arguments are invalid.
 
-```apex
+```sinter
 import os
 import random
 
@@ -1322,7 +1322,7 @@ else
 ### random.normal(mu, sigma)
 Returns a random floating-point number from a Gaussian (normal) distribution with mean `mu` and standard deviation `sigma`. Returns `none` if arguments are not numbers.
 
-```apex
+```sinter
 import os
 import random
 
@@ -1335,7 +1335,7 @@ if height != none
 ### random.triangular(low, high, mode)
 Returns a random floating-point number from a triangular distribution. `low` and `high` default to 0 and 1, while `mode` defaults to the midpoint between them. Returns `none` if arguments are not numbers.
 
-```apex
+```sinter
 import os
 import random
 
@@ -1348,7 +1348,7 @@ if val != none
 ### random.expovariate(lambd)
 Returns a random floating-point number from an exponential distribution with rate parameter `lambd`. Returns `none` if `lambd` is zero or not a number.
 
-```apex
+```sinter
 import os
 import random
 
@@ -1361,7 +1361,7 @@ if wait_time != none
 ### random.betavariate(alpha, beta)
 Returns a random floating-point number from a Beta distribution with parameters `alpha` and `beta`. Both parameters must be greater than zero. Returns `none` otherwise.
 
-```apex
+```sinter
 import os
 import random
 
@@ -1375,9 +1375,9 @@ if probability != none
 The JSON library provides encoding and decoding functions for JSON format. Import it with `import json`.
 
 ### json.encode(value)
-Converts an Apex value (none, boolean, number, string, table) to a JSON string. Returns the JSON string, or `none` on failure. Tables are encoded as objects `{}` if they have named keys, or arrays `[]` if they only have sequential numeric keys.
+Converts a Sinter value (none, boolean, number, string, table) to a JSON string. Returns the JSON string, or `none` on failure. Tables are encoded as objects `{}` if they have named keys, or arrays `[]` if they only have sequential numeric keys.
 
-```apex
+```sinter
 import os
 import json
 
@@ -1391,9 +1391,9 @@ else
 ```
 
 ### json.decode(json_string)
-Parses a JSON string into an Apex value. Returns the parsed value (table, number, bool, string), or `none` on failure.
+Parses a JSON string into a Sinter value. Returns the parsed value (table, number, bool, string), or `none` on failure.
 
-```apex
+```sinter
 import os
 import json
 
@@ -1412,7 +1412,7 @@ The XML library provides encoding and decoding functions for XML format. Import 
 ### xml.encode(table)
 Converts a table representing an XML structure to an XML string. The table should have a `__tag` key for the element name, `@key` keys for attributes, and `#text` for text content. Nested elements are stored with numeric keys. Returns the XML string, or `none` on failure.
 
-```apex
+```sinter
 import os
 import xml
 
@@ -1436,7 +1436,7 @@ else
 ### xml.decode(xml_string)
 Parses an XML string into a table structure. Returns the root element as a table, or `none` on failure.
 
-```apex
+```sinter
 import os
 import xml
 
@@ -1455,7 +1455,7 @@ The CSV library provides encoding and decoding functions for RFC 4180 compliant 
 ### csv.encode(table)
 Converts a table of tables to a CSV string. The first row's keys are used as column headers. Returns the CSV string, or `none` on failure.
 
-```apex
+```sinter
 import os
 import csv
 
@@ -1475,7 +1475,7 @@ else
 ### csv.decode(csv_string)
 Parses an RFC 4180 compliant CSV string into a table of tables. The first row is used as column headers for all subsequent rows. Returns a table of rows, or `none` on failure.
 
-```apex
+```sinter
 import os
 import csv
 
@@ -1494,7 +1494,7 @@ The Base library provides encoding and decoding functions for Base16, Base32, Ba
 ### base.encode_64(data)
 Encodes a string to standard Base64. Returns the encoded string, or `none` on failure.
 
-```apex
+```sinter
 import os
 import base
 
@@ -1509,7 +1509,7 @@ else
 ### base.decode_64(data)
 Decodes a standard Base64 string. Returns the decoded string, or `none` on failure.
 
-```apex
+```sinter
 import os
 import base
 
@@ -1524,7 +1524,7 @@ else
 ### base.encode_64url(data)
 Encodes a string to URL-safe Base64. Returns the encoded string, or `none` on failure.
 
-```apex
+```sinter
 import os
 import base
 
@@ -1539,7 +1539,7 @@ else
 ### base.decode_64url(data)
 Decodes a URL-safe Base64 string. Returns the decoded string, or `none` on failure.
 
-```apex
+```sinter
 import os
 import base
 
@@ -1554,7 +1554,7 @@ else
 ### base.encode_16(data)
 Encodes a string to Base16 (hexadecimal). Returns the encoded string, or `none` on failure.
 
-```apex
+```sinter
 import os
 import base
 
@@ -1569,7 +1569,7 @@ else
 ### base.decode_16(data)
 Decodes a Base16 (hexadecimal) string. Returns the decoded string, or `none` on failure.
 
-```apex
+```sinter
 import os
 import base
 
@@ -1584,7 +1584,7 @@ else
 ### base.encode_32(data)
 Encodes a string to standard Base32. Returns the encoded string, or `none` on failure.
 
-```apex
+```sinter
 import os
 import base
 
@@ -1599,7 +1599,7 @@ else
 ### base.decode_32(data)
 Decodes a standard Base32 string. Returns the decoded string, or `none` on failure.
 
-```apex
+```sinter
 import os
 import base
 
@@ -1614,7 +1614,7 @@ else
 ### base.encode_32hex(data)
 Encodes a string to Base32Hex (extended hex alphabet). Returns the encoded string, or `none` on failure.
 
-```apex
+```sinter
 import os
 import base
 
@@ -1629,7 +1629,7 @@ else
 ### base.decode_32hex(data)
 Decodes a Base32Hex string. Returns the decoded string, or `none` on failure.
 
-```apex
+```sinter
 import os
 import base
 
@@ -1644,7 +1644,7 @@ else
 ### base.encode_62(data)
 Encodes a string to Base62 (alphanumeric characters 0-9, A-Z, a-z). Returns the encoded string, or `none` on failure.
 
-```apex
+```sinter
 import os
 import base
 
@@ -1659,7 +1659,7 @@ else
 ### base.decode_62(data)
 Decodes a Base62 string. Returns the decoded string, or `none` on failure.
 
-```apex
+```sinter
 import os
 import base
 
@@ -1674,7 +1674,7 @@ else
 ### base.encode_85(data)
 Encodes a string to Ascii85 (also known as Base85). Returns the encoded string, or `none` on failure.
 
-```apex
+```sinter
 import os
 import base
 
@@ -1689,7 +1689,7 @@ else
 ### base.decode_85(data)
 Decodes an Ascii85 string. Returns the decoded string, or `none` on failure.
 
-```apex
+```sinter
 import os
 import base
 
@@ -1712,7 +1712,7 @@ Searches for the **first** match of a pattern in the text. Returns a table with 
 
 Returns `none` on error.
 
-```apex
+```sinter
 import os
 import table
 import regex
@@ -1730,7 +1730,7 @@ else
 ### regex.find_all(pattern, text, options)
 Finds **all non-overlapping** matches of a pattern in the text. Returns a table of matched strings, indexed by numbers starting from `1`. Returns an empty table if no matches are found, or `none` on error.
 
-```apex
+```sinter
 import os
 import regex
 
@@ -1746,7 +1746,7 @@ else
 ### regex.replace(pattern, replacement, text, options)
 Replaces **all** occurrences of the pattern in the text with the replacement string. Returns the resulting string. If no matches are found, the original text is returned unchanged. Returns `none` on error.
 
-```apex
+```sinter
 import os
 import regex
 
@@ -1762,7 +1762,7 @@ else
 ### regex.split(pattern, text, options)
 Splits the text at each match of the pattern. Returns a table of substrings, indexed by numbers starting from `1`. Returns a table containing the original text if the pattern is not found, or `none` on error.
 
-```apex
+```sinter
 import os
 import regex
 
@@ -1781,7 +1781,7 @@ The Crypto library provides cryptographic functions for hashing, HMAC, key deriv
 ### crypto.random_hex(nbytes)
 Returns a hexadecimal string representation of `nbytes` random bytes generated using a cryptographically secure source. The argument `nbytes` is required and must be a positive integer. Returns `none` on failure or if `nbytes <= 0`.
 
-```apex
+```sinter
 import os
 import crypto
 
@@ -1794,7 +1794,7 @@ if token != none
 ### crypto.random_integer(n)
 Returns a secure random integer in the range `[0, n)`. Uses a cryptographically secure source. Returns `none` on failure or if `n <= 0`.
 
-```apex
+```sinter
 import os
 import crypto
 
@@ -1807,7 +1807,7 @@ if val != none
 ### crypto.random_float()
 Returns a cryptographically secure random floating-point number in the range `[0, 1)`. The function uses 53 bits of randomness for uniform distribution. Takes no arguments. Always succeeds.
 
-```apex
+```sinter
 import os
 import crypto
 
@@ -1820,7 +1820,7 @@ if val != none
 ### crypto.compare_strings(a, b)
 Compares two strings in constant time to prevent timing attacks. Useful for comparing security tokens or hashes. Returns `true` if they match, `false` otherwise. Both arguments must be strings. Always succeeds.
 
-```apex
+```sinter
 import os
 import crypto
 
@@ -1836,7 +1836,7 @@ else
 ### crypto.md5(str)
 Computes the MD5 hash of a string. Returns a 32-character lowercase hexadecimal string (128 bits). Returns `none` if the argument is not a string.
 
-```apex
+```sinter
 import os
 import crypto
 
@@ -1852,7 +1852,7 @@ else
 ### crypto.sha1(str)
 Computes the SHA-1 hash of a string. Returns a 40-character lowercase hexadecimal string (160 bits). Returns `none` if the argument is not a string.
 
-```apex
+```sinter
 import os
 import crypto
 
@@ -1868,7 +1868,7 @@ else
 ### crypto.sha256(str)
 Computes the SHA-256 hash of a string. Returns a 64-character lowercase hexadecimal string (256 bits). Returns `none` if the argument is not a string.
 
-```apex
+```sinter
 import os
 import crypto
 
@@ -1884,7 +1884,7 @@ else
 ### crypto.sha384(str)
 Computes the SHA-384 hash of a string. Returns a 96-character lowercase hexadecimal string (384 bits). Returns `none` if the argument is not a string.
 
-```apex
+```sinter
 import os
 import crypto
 
@@ -1900,7 +1900,7 @@ else
 ### crypto.sha512(str)
 Computes the SHA-512 hash of a string. Returns a 128-character lowercase hexadecimal string (512 bits). Returns `none` if the argument is not a string.
 
-```apex
+```sinter
 import os
 import crypto
 
@@ -1916,7 +1916,7 @@ else
 ### crypto.hmac_md5(key, msg)
 Computes the HMAC MD5 of a message using a secret key. Both arguments must be strings. Returns a 32-character lowercase hexadecimal string. Returns `none` if either argument is not a string.
 
-```apex
+```sinter
 import os
 import crypto
 
@@ -1933,7 +1933,7 @@ else
 ### crypto.hmac_sha1(key, msg)
 Computes the HMAC SHA1- of a message using a secret key. Both arguments must be strings. Returns a 40-character lowercase hexadecimal string. Returns `none` if either argument is not a string.
 
-```apex
+```sinter
 import os
 import crypto
 
@@ -1950,7 +1950,7 @@ else
 ### crypto.hmac_sha256(key, msg)
 Computes the HMAC SHA-256 of a message using a secret key. Both arguments must be strings. Returns a 64-character lowercase hexadecimal string. Returns `none` if either argument is not a string.
 
-```apex
+```sinter
 import os
 import crypto
 
@@ -1967,7 +1967,7 @@ else
 ### crypto.hmac_sha384(key, msg)
 Computes the HMAC SHA-384 of a message using a secret key. Both arguments must be strings. Returns a 96-character lowercase hexadecimal string. Returns `none` if either argument is not a string.
 
-```apex
+```sinter
 import os
 import crypto
 
@@ -1984,7 +1984,7 @@ else
 ### crypto.hmac_sha512(key, msg)
 Computes the HMAC SHA-512 of a message using a secret key. Both arguments must be strings. Returns a 128-character lowercase hexadecimal string. Returns `none` if either argument is not a string.
 
-```apex
+```sinter
 import os
 import crypto
 
@@ -2001,7 +2001,7 @@ else
 ### crypto.pbkdf2_md5(password, salt, iterations, key_len)
 Derives a key from a password and salt using PBKDF2-HMAC-MD5. Returns a lowercase hexadecimal string of `key_len` bytes. Returns `none` if any argument is invalid or `iterations < 1`.
 
-```apex
+```sinter
 import os
 import crypto
 
@@ -2016,7 +2016,7 @@ else
 ### crypto.pbkdf2_sha1(password, salt, iterations, key_len)
 Derives a key from a password and salt using PBKDF2-HMAC-SHA1. Returns a lowercase hexadecimal string of `key_len` bytes. Returns `none` if any argument is invalid or `iterations < 1`.
 
-```apex
+```sinter
 import os
 import crypto
 
@@ -2031,7 +2031,7 @@ else
 ### crypto.pbkdf2_sha256(password, salt, iterations, key_len)
 Derives a key from a password and salt using PBKDF2-HMAC-SHA256. Returns a lowercase hexadecimal string of `key_len` bytes. Returns `none` if any argument is invalid or `iterations < 1`.
 
-```apex
+```sinter
 import os
 import crypto
 
@@ -2046,7 +2046,7 @@ else
 ### crypto.pbkdf2_sha384(password, salt, iterations, key_len)
 Derives a key from a password and salt using PBKDF2-HMAC-SHA384. Returns a lowercase hexadecimal string of `key_len` bytes. Returns `none` if any argument is invalid or `iterations < 1`.
 
-```apex
+```sinter
 import os
 import crypto
 
@@ -2061,7 +2061,7 @@ else
 ### crypto.pbkdf2_sha512(password, salt, iterations, key_len)
 Derives a key from a password and salt using PBKDF2-HMAC-SHA512. Returns a lowercase hexadecimal string of `key_len` bytes. Returns `none` if any argument is invalid or `iterations < 1`.
 
-```apex
+```sinter
 import os
 import crypto
 
@@ -2077,7 +2077,7 @@ else
 ### crypto.aes128_encrypt(key, plaintext, iv)
 Encrypts a string using AES-128-CBC. The `key` must be a 32-character hexadecimal string (16 bytes). The `plaintext` is the string to encrypt. The `iv` is optional and must be a 32-character hexadecimal string (16 bytes) if provided; defaults to all zeros. Returns the encrypted data as a lowercase hexadecimal string. Uses PKCS7 padding. Returns `none` if any argument is invalid.
 
-```apex
+```sinter
 import os
 import crypto
 
@@ -2096,7 +2096,7 @@ else
 ### crypto.aes128_decrypt(key, ciphertext, iv)
 Decrypts a string previously encrypted with AES-128-CBC. The `key` must be a 32-character hexadecimal string (16 bytes). The `ciphertext` must be a hexadecimal string (as returned by `aes128_encrypt`). The `iv` is optional and must be a 32-character hexadecimal string (16 bytes) if provided; must match the IV used during encryption. Returns the decrypted plaintext string. Validates PKCS7 padding. Returns `none` if any argument is invalid or if the padding is corrupted (wrong key or IV).
 
-```apex
+```sinter
 import os
 import crypto
 
@@ -2116,7 +2116,7 @@ else
 ### crypto.aes192_encrypt(key, plaintext, iv)
 Encrypts a string using AES-192-CBC. The `key` must be a 48-character hexadecimal string (24 bytes). The `plaintext` is the string to encrypt. The `iv` is optional and must be a 32-character hexadecimal string (16 bytes) if provided; defaults to all zeros. Returns the encrypted data as a lowercase hexadecimal string. Uses PKCS7 padding. Returns `none` if any argument is invalid.
 
-```apex
+```sinter
 import os
 import crypto
 
@@ -2135,7 +2135,7 @@ else
 ### crypto.aes192_decrypt(key, ciphertext, iv)
 Decrypts a string previously encrypted with AES-192-CBC. The `key` must be a 48-character hexadecimal string (24 bytes). The `ciphertext` must be a hexadecimal string (as returned by `aes192_encrypt`). The `iv` is optional and must be a 32-character hexadecimal string (16 bytes) if provided; must match the IV used during encryption. Returns the decrypted plaintext string. Validates PKCS7 padding. Returns `none` if any argument is invalid or if the padding is corrupted (wrong key or IV).
 
-```apex
+```sinter
 import os
 import crypto
 
@@ -2155,7 +2155,7 @@ else
 ### crypto.aes256_encrypt(key, plaintext, iv)
 Encrypts a string using AES-256-CBC. The `key` must be a 64-character hexadecimal string (32 bytes). The `plaintext` is the string to encrypt. The `iv` is optional and must be a 32-character hexadecimal string (16 bytes) if provided; defaults to all zeros. Returns the encrypted data as a lowercase hexadecimal string. Uses PKCS7 padding. Returns `none` if any argument is invalid.
 
-```apex
+```sinter
 import os
 import crypto
 
@@ -2174,7 +2174,7 @@ else
 ### crypto.aes256_decrypt(key, ciphertext, iv)
 Decrypts a string previously encrypted with AES-256-CBC. The `key` must be a 64-character hexadecimal string (32 bytes). The `ciphertext` must be a hexadecimal string (as returned by `aes256_encrypt`). The `iv` is optional and must be a 32-character hexadecimal string (16 bytes) if provided; must match the IV used during encryption. Returns the decrypted plaintext string. Validates PKCS7 padding. Returns `none` if any argument is invalid or if the padding is corrupted (wrong key or IV).
 
-```apex
+```sinter
 import os
 import crypto
 
@@ -2197,7 +2197,7 @@ The ZIP library provides functions for creating and extracting ZIP archives. Imp
 ### zip.pack(path)
 Creates a ZIP archive from a file or directory. If `path` is a file, creates a ZIP containing just that file. If `path` is a directory, recursively packs all files and subdirectories. Returns `true` on success, `none` on failure.
 
-```apex
+```sinter
 import os
 import zip
 
@@ -2212,7 +2212,7 @@ else
 ### zip.unpack(path)
 Extracts all files and directories from a ZIP archive. Preserves original file permissions and modification times. Creates necessary subdirectories automatically. Returns `true` on success, `none` on failure.
 
-```apex
+```sinter
 import os
 import zip
 
@@ -2247,7 +2247,7 @@ Every field must be a **whole number** — fractional values such as `2024.5` ar
 ### datetime.now()
 Returns the current moment in UTC as a datetime table. Always succeeds.
 
-```apex
+```sinter
 import os
 import datetime
 
@@ -2260,7 +2260,7 @@ os.output(d["weekday"])  // 0 (Sunday) .. 6 (Saturday)
 ### datetime.local()
 Returns the current moment in the system's local time zone. Same shape as `datetime.now()`.
 
-```apex
+```sinter
 import os
 import datetime
 
@@ -2271,7 +2271,7 @@ os.output("Local time: {d['hour']}:{d['minute']}")
 ### datetime.timestamp()
 Returns the current time as a number — seconds since 1970-01-01 UTC, with microsecond precision. Never allocates a table, so it is cheap in tight loops.
 
-```apex
+```sinter
 import os
 import datetime
 
@@ -2285,7 +2285,7 @@ os.output("Took {t1 - t0} seconds")
 ### datetime.from_timestamp(secs)
 Converts seconds since 1970-01-01 UTC into a datetime table. Returns `none` if the argument is not a number.
 
-```apex
+```sinter
 import os
 import datetime
 
@@ -2297,7 +2297,7 @@ os.output(d["weekday"])                            // 5 (Friday)
 ### datetime.to_timestamp(dt)
 Converts a datetime table back to seconds since 1970-01-01 UTC. Returns `none` if required fields (`year`, `month`, `day`) are missing. Time fields default to `0`.
 
-```apex
+```sinter
 import os
 import datetime
 
@@ -2308,7 +2308,7 @@ os.output(datetime.to_timestamp(d))  // 1798761600
 ### datetime.parse(str)
 Parses an ISO-8601 datetime string into a datetime table. Accepts `YYYY-MM-DD`, optionally followed by `T` or a space and `HH:MM`, `HH:MM:SS`, or `HH:MM:SS.fff`. Returns `none` on any syntax error, out-of-range field, or impossible date (like `2023-02-29`).
 
-```apex
+```sinter
 import os
 import datetime
 
@@ -2340,7 +2340,7 @@ Supported tokens:
 | `%j`  | Day of year, 3 digits| `001`      |
 | `%%`  | Literal `%`          | `%`        |
 
-```apex
+```sinter
 import os
 import datetime
 
@@ -2352,7 +2352,7 @@ os.output(datetime.format(d, "%Y-%m-%d %H:%M:%S"))
 ### datetime.add(dt, n, unit)
 Returns a new datetime table shifted by `n` units. `unit` is one of: `"year"`, `"month"`, `"day"`, `"hour"`, `"minute"`, `"second"`, `"millisecond"`, `"week"`. Year and month use calendar arithmetic with day clamping (`2027-01-31 + 1 month = 2027-02-28`). Other units shift by fixed-length seconds. Returns `none` on unknown unit or invalid table.
 
-```apex
+```sinter
 import os
 import datetime
 
@@ -2364,7 +2364,7 @@ os.output("{m['year']}-{m['month']}-{m['day']}")  // 2027-2-28
 ### datetime.diff(a, b, unit)
 Returns `a - b` as a number in the given unit. `unit` is one of: `"second"`, `"minute"`, `"hour"`, `"day"`, `"week"`. `"month"` and `"year"` are **not** accepted — their lengths vary and there is no single correct answer. Returns `none` on unknown unit or invalid table.
 
-```apex
+```sinter
 import os
 import datetime
 
@@ -2382,7 +2382,7 @@ HTTPS support is built from scratch (TLS 1.2 with ECDHE key exchange and AES-128
 ### network.http_get(url, headers)
 Performs an HTTP GET request. `headers` is an optional table of key-value pairs. Returns a table containing `status` (number), `headers` (table), and `body` (string). Returns `none` on failure.
 
-```apex
+```sinter
 import os
 import network
 
@@ -2394,7 +2394,7 @@ if res != none
 ### network.http_post(url, data, headers)
 Performs an HTTP POST request. If `data` is a table, it is automatically JSON-encoded and the `Content-Type` is set to `application/json`. If it's a string, it is sent as-is. Returns the response table or `none`.
 
-```apex
+```sinter
 import os
 import network
 
@@ -2405,7 +2405,7 @@ res = network.http_post("https://api.example.com/users", payload)
 ### network.http(method, url, options)
 Performs a custom HTTP request (PUT, DELETE, PATCH, etc.). `options` is a table that can include `body`, `headers`, and `timeout` (in seconds). Returns the response table or `none`.
 
-```apex
+```sinter
 import os
 import network
 
@@ -2416,7 +2416,7 @@ res = network.http("https://api.example.com/users/1", opts)
 ### network.download(url, path)
 Downloads a file from a URL and saves it directly to disk at `path`. Streams the data to handle large files efficiently. Returns `true` on success, `false` on failure.
 
-```apex
+```sinter
 import os
 import network
 
@@ -2427,7 +2427,7 @@ if network.download("https://example.com/image.png", "image.png") == true
 ### network.upload(url, file_path, field_name)
 Uploads a local file to a URL using `multipart/form-data`. `field_name` is the form field name for the file. Returns the server's response table or `none`.
 
-```apex
+```sinter
 import os
 import network
 
@@ -2437,7 +2437,7 @@ res = network.upload("https://upload.example.com/api", "document.pdf", "file")
 ### network.resolve(hostname)
 Performs a DNS lookup for a hostname. Returns a table of IP addresses (both IPv4 and IPv6) or `none` if the domain cannot be resolved.
 
-```apex
+```sinter
 import os
 import network
 
@@ -2449,7 +2449,7 @@ if ips != none
 ### network.ping(host, count)
 Sends ICMP echo requests to a host. `count` is the number of pings to send. Returns a table with `sent`, `received`, and `avg_ms` (average latency in milliseconds). Returns `none` on failure.
 
-```apex
+```sinter
 import os
 import network
 
@@ -2461,7 +2461,7 @@ if result != none
 ### network.local_ip()
 Returns the primary local IPv4 address of the machine as a string. Useful for binding local servers or logging. Returns `none` if the network interface cannot be detected.
 
-```apex
+```sinter
 import os
 import network
 
@@ -2472,7 +2472,7 @@ os.output("Running on IP: {ip}")
 ### network.url_encode(str)
 Percent-encodes a string so it is safe to use in URL query parameters (e.g., spaces become `%20`). Returns the encoded string, or `none` on error.
 
-```apex
+```sinter
 import os
 import network
 
@@ -2483,7 +2483,7 @@ os.output(safe)  // hello%20world%20%26%20friends
 ### network.url_decode(str)
 Decodes a percent-encoded URL string back to its original format. Returns the decoded string, or `none` on error.
 
-```apex
+```sinter
 import os
 import network
 

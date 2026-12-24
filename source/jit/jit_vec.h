@@ -1,10 +1,10 @@
 // source/jit/jit_vec.h
-// Implementation of auto-vectorization analysis types for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of auto-vectorization analysis types for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
-#ifndef APEX_JIT_VEC_H
-#define APEX_JIT_VEC_H
+#ifndef SINTER_JIT_VEC_H
+#define SINTER_JIT_VEC_H
 
 #include "bytecode.h"
 
@@ -238,4 +238,4 @@ void vec_analyze_loop(BytecodeChunk* chunk, int entry_pc, int back_edge_pc,
                       int exit_pc, int for_var_reg, int for_step_value,
                       JitVecPlan* plan);
 
-#endif // APEX_JIT_VEC_H
+#endif // SINTER_JIT_VEC_H

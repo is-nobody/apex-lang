@@ -1,6 +1,6 @@
 // source/core/table_arena.c
-// Implementation of Table Arena for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Table Arena for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "table_arena.h"
@@ -150,7 +150,7 @@ static void tmag_refill(void) {
     t_mag_count = n;
 }
 
-Table* apex_table_alloc(void) {
+Table* sinter_table_alloc(void) {
     if (t_mag_count == 0) {
         tmag_refill();                          // one locked refill per batch
         if (t_mag_count == 0)                   // arenas exhausted: degrade
@@ -162,7 +162,7 @@ Table* apex_table_alloc(void) {
     return t;
 }
 
-void apex_table_free(Table* table) {
+void sinter_table_free(Table* table) {
     if (!table) return;
     if (t_mag_count < TMAG_CAP) {               // common path: no lock, no scan
         *(Table**)table = t_mag_head;

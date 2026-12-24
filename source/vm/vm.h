@@ -1,6 +1,6 @@
 // source/vm/vm.h
-// Core virtual machine state and lifecycle for the Apex language
-// https://github.com/is-nobody/apex-lang
+// Core virtual machine state and lifecycle for the Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #ifndef VM_H
@@ -17,39 +17,39 @@
 #include <stdatomic.h>
 
 // global runtime toggle for the JIT; false means "never call jit"
-#if APEX_JIT_ENABLED
-extern bool apex_jit_runtime_enabled;
+#if SINTER_JIT_ENABLED
+extern bool sinter_jit_runtime_enabled;
 #endif
 
 // platform abstractions for background worker coordination
 #ifdef _WIN32
     #include <windows.h>
-    typedef CRITICAL_SECTION ApexMutex;          // windows critical section
-    typedef CONDITION_VARIABLE ApexCond;         // windows condition variable
-    #define APEX_MUTEX_INIT(m)     InitializeCriticalSection(m)
-    #define APEX_MUTEX_LOCK(m)     EnterCriticalSection(m)
-    #define APEX_MUTEX_UNLOCK(m)   LeaveCriticalSection(m)
-    #define APEX_MUTEX_DESTROY(m)  DeleteCriticalSection(m)
+    typedef CRITICAL_SECTION SinterMutex;          // windows critical section
+    typedef CONDITION_VARIABLE SinterCond;         // windows condition variable
+    #define SINTER_MUTEX_INIT(m)     InitializeCriticalSection(m)
+    #define SINTER_MUTEX_LOCK(m)     EnterCriticalSection(m)
+    #define SINTER_MUTEX_UNLOCK(m)   LeaveCriticalSection(m)
+    #define SINTER_MUTEX_DESTROY(m)  DeleteCriticalSection(m)
 
-    #define APEX_COND_INIT(c)      InitializeConditionVariable(c)
-    #define APEX_COND_WAIT(c, m)   SleepConditionVariableCS((c), (m), INFINITE)
-    #define APEX_COND_SIGNAL(c)    WakeConditionVariable(c)
-    #define APEX_COND_BROADCAST(c) WakeAllConditionVariable(c)
-    #define APEX_COND_DESTROY(c)   ((void)0)      // windows condvars need no teardown
+    #define SINTER_COND_INIT(c)      InitializeConditionVariable(c)
+    #define SINTER_COND_WAIT(c, m)   SleepConditionVariableCS((c), (m), INFINITE)
+    #define SINTER_COND_SIGNAL(c)    WakeConditionVariable(c)
+    #define SINTER_COND_BROADCAST(c) WakeAllConditionVariable(c)
+    #define SINTER_COND_DESTROY(c)   ((void)0)      // windows condvars need no teardown
 #else
     #include <pthread.h>
-    typedef pthread_mutex_t ApexMutex;           // posix mutex
-    typedef pthread_cond_t  ApexCond;            // posix condition variable
-    #define APEX_MUTEX_INIT(m)     pthread_mutex_init(m, NULL)
-    #define APEX_MUTEX_LOCK(m)     pthread_mutex_lock(m)
-    #define APEX_MUTEX_UNLOCK(m)   pthread_mutex_unlock(m)
-    #define APEX_MUTEX_DESTROY(m)  pthread_mutex_destroy(m)
+    typedef pthread_mutex_t SinterMutex;           // posix mutex
+    typedef pthread_cond_t  SinterCond;            // posix condition variable
+    #define SINTER_MUTEX_INIT(m)     pthread_mutex_init(m, NULL)
+    #define SINTER_MUTEX_LOCK(m)     pthread_mutex_lock(m)
+    #define SINTER_MUTEX_UNLOCK(m)   pthread_mutex_unlock(m)
+    #define SINTER_MUTEX_DESTROY(m)  pthread_mutex_destroy(m)
 
-    #define APEX_COND_INIT(c)      pthread_cond_init(c, NULL)
-    #define APEX_COND_WAIT(c, m)   pthread_cond_wait(c, m)
-    #define APEX_COND_SIGNAL(c)    pthread_cond_signal(c)
-    #define APEX_COND_BROADCAST(c) pthread_cond_broadcast(c)
-    #define APEX_COND_DESTROY(c)   pthread_cond_destroy(c)
+    #define SINTER_COND_INIT(c)      pthread_cond_init(c, NULL)
+    #define SINTER_COND_WAIT(c, m)   pthread_cond_wait(c, m)
+    #define SINTER_COND_SIGNAL(c)    pthread_cond_signal(c)
+    #define SINTER_COND_BROADCAST(c) pthread_cond_broadcast(c)
+    #define SINTER_COND_DESTROY(c)   pthread_cond_destroy(c)
 #endif
 
 // branch prediction hints for compiler optimization
@@ -73,7 +73,7 @@ extern bool apex_jit_runtime_enabled;
 // a module-level builtin dispatcher: resolves "module.function" names
 typedef bool (*BuiltinFn)(VM* vm, const char* name, int arg_count, Value* args, Value* result);
 
-#if APEX_JIT_ENABLED
+#if SINTER_JIT_ENABLED
 struct JITContext;   // forward declaration, only when JIT is compiled in
 #endif
 
@@ -133,7 +133,7 @@ struct VM {
 
     const char* source;             // source code string for error reporting
 
-#if APEX_JIT_ENABLED
+#if SINTER_JIT_ENABLED
     struct JITContext* jit;         // native JIT, NULL if unavailable / disabled
 #endif
 
@@ -145,8 +145,8 @@ struct VM {
     int ready_head;                 // index of the head of the ring buffer
     FutureObject* current_task;     // coroutine currently executing, NULL at top level
     SleepTimer* timers;             // pending sleep timers
-    ApexMutex completion_mutex;     // protects completions and pending_workers
-    ApexCond  completion_cond;      // signalled when a worker pushes a completion
+    SinterMutex completion_mutex;     // protects completions and pending_workers
+    SinterCond  completion_cond;      // signalled when a worker pushes a completion
     Completion* completions;        // queue of finished background tasks
     _Atomic int pending_workers;    // number of live worker threads (atomic: read unlocked as a hint)
 
@@ -157,7 +157,7 @@ struct VM {
     bool preserve_globals;
 
     Table* cycle_head;              // head of the all-tables list, tracked for teardown sweep
-    ApexMutex cycle_lock;           // protects cycle_head across the main and worker threads
+    SinterMutex cycle_lock;           // protects cycle_head across the main and worker threads
 
     struct UiContext* ui;           // per-vm ui state, freed on teardown
 
@@ -183,7 +183,7 @@ struct VM {
 };
 
 // recompute the cached active-loop pointer after any iterator_depth change
-#if APEX_ASM_VM
+#if SINTER_ASM_VM
 #define VM_SYNC_ITER_TOP(vm) \
     ((vm)->iterator_top = &(vm)->iterator_stack[(vm)->iterator_depth])
 #else
@@ -210,7 +210,7 @@ bool vm_execute(VM* vm, BytecodeChunk* chunk);
 void vm_set_args(VM* vm, int argc, char** argv, bool skip_script_name);
 
 // returns current wall-clock time in seconds
-double apex_now_seconds(void);
+double sinter_now_seconds(void);
 
 // materializes a compile-time table literal into a fresh table
 Table* vm_materialize_const_table(BytecodeChunk* chunk, Constant* c);

@@ -1,6 +1,6 @@
 // source/jit/x86-64/strict/vector/x86_64_vec_encode.c
 // Runtime CPU probe and SSE/VEX instruction encoders
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "x86_64_vec_internal.h"

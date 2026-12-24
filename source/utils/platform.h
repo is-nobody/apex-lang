@@ -1,6 +1,6 @@
 // source/utils/platform.h
-// Implementation of Platform for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Platform for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #ifndef PLATFORM_H

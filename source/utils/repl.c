@@ -1,6 +1,6 @@
 // source/utils/repl.c
-// Implementation of REPL for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of REPL for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "repl.h"
@@ -32,12 +32,12 @@
 #define REPL_ISATTY() (isatty(STDOUT_FILENO) != 0)         // tty check on posix
 #endif
 
-#define APEX_REPL_VERSION "27.03"      // version shown in the banner
+#define SINTER_REPL_VERSION "27.03"      // version shown in the banner
 #define MAX_LINE 4096                  // maximum bytes in one editor line
 #define MAX_DOC_LINES 1024             // maximum lines in one buffered command
 #define MAX_INPUT 65536                // maximum bytes in one buffered command
 #define HISTORY_MAX 1000               // maximum history entries kept on disk
-#define HISTORY_FILE ".apex_repl_history"  // history file name in the home directory
+#define HISTORY_FILE ".sinter_repl_history"  // history file name in the home directory
 
 // special key codes returned by read_key, all negative so bytes stay positive
 enum {
@@ -301,7 +301,7 @@ static const char* MEMBERS[] = {
     "string.find", "string.join", "string.length", "string.lower",
     "string.repeat", "string.replace", "string.slice", "string.split",
     "string.trim", "string.upper",
-    "sys.apex_version", "sys.architecture", "sys.disk", "sys.environment",
+    "sys.sinter_version", "sys.architecture", "sys.disk", "sys.environment",
     "sys.executable", "sys.home", "sys.host", "sys.is_terminal", "sys.platform",
     "sys.process_id", "sys.temp", "sys.user",
     "table.clear", "table.copy", "table.has", "table.keys", "table.merge",
@@ -1109,7 +1109,7 @@ static void print_result(VM* vm, BytecodeChunk* chunk, Value v) {
         fputs(g_color ? COL_RESET : "", stdout);  // end the color
     } else if (IS_NONE(v)) {                    // none
         fputs(g_color ? COL_GREY : "", stdout); // node greys undefined
-        printf("none");                         // apex spells it none
+        printf("none");                         // sinter spells it none
         fputs(g_color ? COL_RESET : "", stdout);  // end the color
     } else if (IS_STRING(v)) {                  // strings
         StringObject* str = AS_STRING(v);       // unpack the string
@@ -1723,7 +1723,7 @@ static void do_completion(Editor* ed, Session* s) {
     fflush(stdout);                             // push the list out
 }
 
-// built-in dot commands, node's set adapted to apex
+// built-in dot commands, node's set adapted to sinter
 static const struct {
     const char* name;                   // command word after the dot
     const char* help;                   // one line help text
@@ -1733,7 +1733,7 @@ static const struct {
     {"editor", "Enter editor mode"},
     {"exit",   "Exit the REPL"},
     {"help",   "Print this help message"},
-    {"load",   "Load Apex code from a file into the REPL session"},
+    {"load",   "Load Sinter code from a file into the REPL session"},
     {"save",   "Save all evaluated commands in this REPL session to a file"},
 };
 
@@ -2118,7 +2118,7 @@ int repl_run(void) {
     if (st.s.vm) vm_set_args(st.s.vm, 0, NULL, false);  // repl has no args
     editor_set_text(&st.ed, "");         // one empty line to start
 
-    printf("Welcome to Apex %s.\n", APEX_REPL_VERSION);  // node style banner
+    printf("Welcome to Sinter %s.\n", SINTER_REPL_VERSION);  // node style banner
     printf("Type \".help\" for more information.\n");
 
     terminal_enable_raw_mode();          // character by character input

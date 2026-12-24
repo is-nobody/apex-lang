@@ -1,6 +1,6 @@
 // source/compiler/opt_const_cache.c
 // Per-function dedup caches for numeric and string constants
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "codegen_internal.h"

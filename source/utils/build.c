@@ -1,6 +1,6 @@
 // source/utils/build.c
-// Implementation of Build System for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Build System for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "build.h"
@@ -29,8 +29,8 @@
 #include <sys/types.h>
 #endif
 
-#define MARKER "__APEX_BIN_PAYLOAD__"  // marker to locate payload in binary
-#define APEXC_MAGIC 0x41504558         // "APEX" magic, mirrors compile.c / loader.c
+#define MARKER "__SINTER_BIN_PAYLOAD__"  // marker to locate payload in binary
+#define SINTERC_MAGIC 0x41504558         // "SINTER" magic, mirrors compile.c / loader.c
 
 // flips the subsystem field
 static bool patch_pe_subsystem_to_gui(unsigned char* data, long size) {
@@ -45,12 +45,12 @@ static bool patch_pe_subsystem_to_gui(unsigned char* data, long size) {
     return true;                                                         // success
 }
 
-// reads the flags word from the raw .apexc header, or 0 when the magic is wrong
-static uint32_t read_apexc_flags(const char* data, long size) {
+// reads the flags word from the raw .sinterc header, or 0 when the magic is wrong
+static uint32_t read_sinterc_flags(const char* data, long size) {
     if (!data || size < 8) return 0;                                     // too small for magic + flags
     uint32_t magic = (uint8_t)data[0] | ((uint8_t)data[1] << 8) |
                      ((uint8_t)data[2] << 16) | ((uint8_t)data[3] << 24);
-    if (magic != APEXC_MAGIC) return 0;                                  // not an apexc buffer
+    if (magic != SINTERC_MAGIC) return 0;                                  // not a sinterc buffer
     return (uint8_t)data[4] | ((uint8_t)data[5] << 8) |
            ((uint8_t)data[6] << 16) | ((uint8_t)data[7] << 24);          // little-endian flags word
 }
@@ -82,7 +82,7 @@ static PlatformInfo get_current_platform(void) {
 
 // builds the stub filename for the target platform
 static void get_stub_filename(const char* os, const char* arch, char* out_buf, size_t buf_size) {
-    snprintf(out_buf, buf_size, "apex_27.03_%s_%s", arch, os);      // format stub name
+    snprintf(out_buf, buf_size, "sinter_27.03_%s_%s", arch, os);      // format stub name
     if (strcmp(os, "windows") == 0) {                               // check if windows
         strcat(out_buf, ".exe");                                    // add .exe extension
     }
@@ -117,7 +117,7 @@ static void write_u32(FILE* f, uint32_t value) {
 // main build command that compiles source to bytecode and bundles into executable
 int build_command(int argc, char** argv) {
     if (argc < 3) {                                                // check minimum arguments
-        fprintf(stderr, "\033[31mError: Missing arguments.\nUsage: apex build <filename.apex>\n       apex build <os> <arch> <filename.apex>\033[0m\n");
+        fprintf(stderr, "\033[31mError: Missing arguments.\nUsage: sinter build <filename.sinter>\n       sinter build <os> <arch> <filename.sinter>\033[0m\n");
         return 1;                                                  // error
     }
 
@@ -127,7 +127,7 @@ int build_command(int argc, char** argv) {
 
     if (strcmp(argv[2], "windows") == 0 || strcmp(argv[2], "linux") == 0 || strcmp(argv[2], "macos") == 0) {
         if (argc < 5) {                                            // os/arch mode needs 5 args
-            fprintf(stderr, "\033[31mError: Missing arguments.\nUsage: apex build <os> <arch> <filename.apex>\033[0m\n");
+            fprintf(stderr, "\033[31mError: Missing arguments.\nUsage: sinter build <os> <arch> <filename.sinter>\033[0m\n");
             return 1;                                              // error
         }
         target_os = argv[2];                                       // set target os
@@ -170,7 +170,7 @@ int build_command(int argc, char** argv) {
 
     char bytecode_path[4096];                                      // bytecode file path
     int bp_len = snprintf(bytecode_path, sizeof(bytecode_path),    // build with snprintf
-                          "%s.apexc", bytecode_base);
+                          "%s.sinterc", bytecode_base);
     if (bp_len < 0 || (size_t)bp_len >= sizeof(bytecode_path)) {
         fprintf(stderr, "\033[31mError: Bytecode path too long for '%s'.\033[0m\n", filename);
         return 1;                                                  // error
@@ -266,7 +266,7 @@ int build_command(int argc, char** argv) {
         }
         self_code = read_file(source_to_read, &self_size);         // read stub
         if (!self_code) {                                          // read failed
-            fprintf(stderr, "\033[31mError: Cannot read stub '%s'. Ensure it is compiled and placed next to the apex binary.\033[0m\n", source_to_read);
+            fprintf(stderr, "\033[31mError: Cannot read stub '%s'. Ensure it is compiled and placed next to the sinter binary.\033[0m\n", source_to_read);
             free(bytecode_data);                                   // free bytecode
             return 1;                                              // error
         }
@@ -308,7 +308,7 @@ int build_command(int argc, char** argv) {
 
     // a windows binary whose script pulls in the ui library must be a gui-subsystem
     if (strcmp(target.os, "windows") == 0 &&
-        (read_apexc_flags(bytecode_data, bytecode_size) & 1u) != 0) {
+        (read_sinterc_flags(bytecode_data, bytecode_size) & 1u) != 0) {
         patch_pe_subsystem_to_gui((unsigned char*)self_code, self_size);
     }
 

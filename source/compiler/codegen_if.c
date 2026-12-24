@@ -1,6 +1,6 @@
 // source/compiler/codegen_if.c
 // If/else-if/else codegen and fused comparison conditions
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "codegen_internal.h"
@@ -10,7 +10,7 @@
 int codegen_optimized_condition(CodeGenerator* cg, ASTNode* condition, int line) {
     if (condition->type != AST_BINARY) return -1;                            // not a binary condition
 
-    ApexTokenType op = condition->binary.op;                                 // operator
+    SinterTokenType op = condition->binary.op;                                 // operator
     ASTNode* left  = condition->binary.left;                                 // left operand
     ASTNode* right = condition->binary.right;                                // right operand
 

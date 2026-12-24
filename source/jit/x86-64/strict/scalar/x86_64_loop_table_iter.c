@@ -1,6 +1,6 @@
 // source/jit/x86-64/strict/scalar/x86_64_loop_table_iter.c
 // Table-iteration native loop emitter
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "x86_64_loop_internal.h"

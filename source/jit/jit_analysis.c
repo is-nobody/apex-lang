@@ -1,6 +1,6 @@
 // source/jit/jit_analysis.c
-// Implementation of JIT analysis pass for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of JIT analysis pass for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "jit_internal.h"

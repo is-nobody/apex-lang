@@ -1,6 +1,6 @@
 // source/compiler/opt_const_fold.c
 // Compile-time constant folding and numeric-typing predicates
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "codegen_internal.h"
@@ -8,13 +8,13 @@
 #include <string.h>
 
 // checks if a binary operator always produces a number result
-static bool is_arithmetic_op(ApexTokenType op) {
+static bool is_arithmetic_op(SinterTokenType op) {
     return op == TOKEN_PLUS || op == TOKEN_MINUS || op == TOKEN_STAR ||
            op == TOKEN_SLASH || op == TOKEN_PERCENT;
 }
 
 // compile-time division semantics
-double apex_fold_divide(double l, double r) {
+double sinter_fold_divide(double l, double r) {
     if (r == 0.0) return l / r;                       // IEEE handles inf/nan at runtime/fold
     double q = l / r;                                 // IEEE 754 quotient
     if (isnan(q) || isinf(q) || q == 0.0) return q;   // specials pass through
@@ -60,7 +60,7 @@ bool try_fold_number(CodeGenerator* cg, ASTNode* node, double* out) {
                 case TOKEN_STAR:    *out = l * r;      return true;
                 case TOKEN_SLASH:                                          // division by zero
                     if (r == 0.0) return false;                        // falls back to runtime
-                    *out = apex_fold_divide(l, r);     return true;
+                    *out = sinter_fold_divide(l, r);     return true;
                 case TOKEN_PERCENT:                                        // modulo by zero
                     if (r == 0.0) return false;                        // falls back to runtime
                     *out = fmod(l, r);                 return true;
@@ -88,7 +88,7 @@ bool try_fold_bool(CodeGenerator* cg, ASTNode* node, bool* out) {
         case AST_UNARY:
             return false;                                              // unary minus is not a bool
         case AST_BINARY: {
-            ApexTokenType op = node->binary.op;
+            SinterTokenType op = node->binary.op;
             if (op == TOKEN_AND || op == TOKEN_OR) {                   // logical and/or
                 bool l, r;
                 if (!try_fold_bool(cg, node->binary.left,  &l)) return false;
@@ -160,7 +160,7 @@ bool is_integer_expression(CodeGenerator* cg, ASTNode* node) {
             return node->unary.op == TOKEN_MINUS &&                            // -x preserves integerness
                    is_integer_expression(cg, node->unary.operand);
         case AST_BINARY: {
-            ApexTokenType op = node->binary.op;                                // operator
+            SinterTokenType op = node->binary.op;                                // operator
             if (op == TOKEN_PLUS || op == TOKEN_MINUS ||                       // int op int = int
                 op == TOKEN_STAR || op == TOKEN_PERCENT) {                     // (division may yield fraction)
                 return is_integer_expression(cg, node->binary.left) &&

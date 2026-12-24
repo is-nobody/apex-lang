@@ -1,6 +1,6 @@
 // source/vm/vm_value.h
-// Nan-boxed value representation and refcounting helpers for the Apex VM
-// https://github.com/is-nobody/apex-lang
+// Nan-boxed value representation and refcounting helpers for the Sinter VM
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #ifndef VM_VALUE_H

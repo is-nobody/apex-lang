@@ -1,6 +1,6 @@
 # source/vm/vm_asm_x86-64.S
-# Implementation of ASM x86-64 VM for Apex language
-# https://github.com/is-nobody/apex-lang
+# Implementation of ASM x86-64 VM for Sinter language
+# https://github.com/is-nobody/sinter-language
 # MIT license
 
 # cross-platform layer, resolved by the C preprocessor on every host:
@@ -16,8 +16,8 @@
 #define EXT(n) n
 #endif
 #ifdef _WIN32
-#define CC(n) apex_asm_##n
-#define CJ(n) apex_asm_##n
+#define CC(n) sinter_asm_##n
+#define CJ(n) sinter_asm_##n
 #else
 #define CC(n) n
 #define CJ(n) n
@@ -215,7 +215,7 @@ asm_kernel_done:
 
 # try_jit_loop \NAME — at a potential native-loop entry
     .macro TRY_JIT_LOOP NAME
-# ifdef APEX_JIT_ENABLED
+# ifdef SINTER_JIT_ENABLED
     cmpq   $0, VM_jit(%r14)                   # one fused memory compare gates
     jz     .Lop_\NAME\()_ngate                # no jit: scalar path
     mov    VM_jit_loop_bitmap(%r14), %rax     # one bit per pc, set = covered
@@ -4018,7 +4018,7 @@ asm_kernel_done:
     cmpl   $(1024 - 1), %eax
     jae    asm_kernel_done                              # overflow: c prints error
     call   .Lfor_flush               # callee loops must not read this cache
-# ifdef APEX_JIT_ENABLED
+# ifdef SINTER_JIT_ENABLED
     mov    VM_jit(%r14), %rax
     test   %rax, %rax
     jz     .Lop_call_ngate                     # no jit: regular call
@@ -4373,7 +4373,7 @@ asm_kernel_done:
     movl   VM_call_depth(%r14), %eax
     cmpl   $(1024 - 1), %eax                   # >= VM_MAX_CALL_FRAMES-1
     jae    .Lcall_bail
-# ifdef APEX_JIT_ENABLED
+# ifdef SINTER_JIT_ENABLED
     mov    VM_jit(%r14), %rax
     test   %rax, %rax
     jz     .Lop_\NAME\()_njit                 # no jit: regular call
@@ -5641,7 +5641,7 @@ EXT(vm_asm_opcode_table):
     .quad .Lop_bail             # 255
 
 # vm_asm_gate_pairs — {opcode, gated entry, gate-CC(free) entry}
-# ifdef APEX_JIT_ENABLED
+# ifdef SINTER_JIT_ENABLED
     .globl  EXT(vm_asm_gate_pairs)
     .balign 8
 EXT(vm_asm_gate_pairs):

@@ -1,6 +1,6 @@
 // source/utils/compile.c
-// Implementation of Compiler for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Compiler for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "compile.h"
@@ -15,8 +15,8 @@
 #include <string.h>
 #include <stdint.h>
 
-// magic number for .apexc files ("APEX" in hex)
-#define APEXC_MAGIC 0x41504558
+// magic number for .sinterc files ("SINTER" in hex)
+#define SINTERC_MAGIC 0x41504558
 
 // union for type-punning double to uint64_t without strict-aliasing violations
 typedef union {
@@ -158,7 +158,7 @@ static void write_function(FILE* f, FunctionInfo* func) {
     write_u32(f, (uint32_t)func->max_registers);  // max registers used
 }
 
-// serializes the entire bytecode chunk to a .apexc file
+// serializes the entire bytecode chunk to a .sinterc file
 static bool serialize_chunk(BytecodeChunk* chunk, const char* output_path) {
     FILE* f = fopen(output_path, "wb");                  // open output file in binary mode
     if (!f) {                                            // check file open
@@ -166,7 +166,7 @@ static bool serialize_chunk(BytecodeChunk* chunk, const char* output_path) {
         return false;
     }
     
-    write_u32(f, APEXC_MAGIC);                           // write "APEX" magic marker
+    write_u32(f, SINTERC_MAGIC);                           // write "SINTER" magic marker
     write_u32(f, chunk->uses_ui ? 1u : 0u);              // bit 0: source imports the "ui" library
 
     write_u32(f, (uint32_t)chunk->code_count);           // write instruction count
@@ -201,7 +201,7 @@ static bool serialize_chunk(BytecodeChunk* chunk, const char* output_path) {
 // main compile command handler
 int compile_command(int argc, char** argv) {
     if (argc < 3) {                           // check arguments
-        fprintf(stderr, "\033[31mError: Missing filename.\nUsage: apex compile <filename.apex>\033[0m\n");
+        fprintf(stderr, "\033[31mError: Missing filename.\nUsage: sinter compile <filename.sinter>\033[0m\n");
         return 1;
     }
     
@@ -282,9 +282,9 @@ int compile_command(int argc, char** argv) {
     }
 
     char output_path[4096];
-    int op_len = snprintf(output_path, sizeof(output_path), "%s.apexc", base_path);
+    int op_len = snprintf(output_path, sizeof(output_path), "%s.sinterc", base_path);
     if (op_len < 0 || (size_t)op_len >= sizeof(output_path)) {
-        print_error("Output filename too long: '%s.apexc'", base_path);
+        print_error("Output filename too long: '%s.sinterc'", base_path);
         cleanup_all(tokenizer, parser, ast, cg, chunk, NULL, source);
         return 1;
     }

@@ -1,10 +1,10 @@
 // source/vm/vm_core.c
-// Implementation of Virtual Machine for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Virtual Machine for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "vm_internal.h"
-#if APEX_JIT_ENABLED
+#if SINTER_JIT_ENABLED
 #include "jit.h"
 #endif
 #include "os_module.h"
@@ -38,13 +38,13 @@
 #endif
 
 // global runtime toggle for the JIT; false means "never call jit"
-#if APEX_JIT_ENABLED
-bool apex_jit_runtime_enabled = true;
+#if SINTER_JIT_ENABLED
+bool sinter_jit_runtime_enabled = true;
 #endif
 
 // thread-local current vm, set by vm_create
-__thread VM* apex_tls_cycle_vm = NULL;   // exported: the asm VM reads it directly
-#define tls_cycle_vm apex_tls_cycle_vm
+__thread VM* sinter_tls_cycle_vm = NULL;   // exported: the asm VM reads it directly
+#define tls_cycle_vm sinter_tls_cycle_vm
 
 VM* vm_tls_swap(VM* vm) {
     VM* prev = tls_cycle_vm;
@@ -56,7 +56,7 @@ void vm_tls_restore(VM* prev) {
     tls_cycle_vm = prev;
 }
 
-#if APEX_ASM_VM && APEX_JIT_ENABLED
+#if SINTER_ASM_VM && SINTER_JIT_ENABLED
 // live dispatch table and gate pair list exported by the asm kernel
 extern unsigned long vm_asm_opcode_table[];
 extern const long vm_asm_gate_pairs[];   // {opcode, gated, ungated}, -1 terminated
@@ -160,7 +160,7 @@ VM* vm_create(const char* source) {
     vm->args_table = MAKE_NONE();                 // default to none until set
     vm->source = source;                          // store source pointer
     vm->cycle_head = NULL;                        // no tracked tables yet
-    APEX_MUTEX_INIT(&vm->cycle_lock);             // init tracker's list lock
+    SINTER_MUTEX_INIT(&vm->cycle_lock);             // init tracker's list lock
     vm->builtin_async = false;                    // not inside an async builtin
     vm->ready = NULL;                             // no ready queue yet
     vm->ready_count = 0;                          // empty queue
@@ -169,8 +169,8 @@ VM* vm_create(const char* source) {
     vm->current_task = NULL;                      // no active coroutine
     vm->timers = NULL;                            // no pending timers
 
-    APEX_MUTEX_INIT(&vm->completion_mutex);       // init completion lock
-    APEX_COND_INIT(&vm->completion_cond);         // init completion condvar
+    SINTER_MUTEX_INIT(&vm->completion_mutex);       // init completion lock
+    SINTER_COND_INIT(&vm->completion_cond);         // init completion condvar
     vm->completions = NULL;                       // no pending completions
     vm->pending_workers = 0;                      // no live workers
 
@@ -182,8 +182,8 @@ VM* vm_create(const char* source) {
     vm->global_count = 0;
     vm->global_capacity = 0;
     if (!vm_ensure_globals(vm, VM_INITIAL_GLOBALS)) {   // allocate the initial globals array
-        APEX_MUTEX_DESTROY(&vm->completion_mutex);
-        APEX_COND_DESTROY(&vm->completion_cond);
+        SINTER_MUTEX_DESTROY(&vm->completion_mutex);
+        SINTER_COND_DESTROY(&vm->completion_cond);
         string_intern_table_free(&vm->intern_table);
         free(vm->frame_offset);
         free(vm->frame_capacity);
@@ -194,8 +194,8 @@ VM* vm_create(const char* source) {
     }
 
     if (!string_intern_table_init(&vm->intern_table)) {  // init string intern table
-        APEX_MUTEX_DESTROY(&vm->completion_mutex);       // unwind what we already built
-        APEX_COND_DESTROY(&vm->completion_cond);
+        SINTER_MUTEX_DESTROY(&vm->completion_mutex);       // unwind what we already built
+        SINTER_COND_DESTROY(&vm->completion_cond);
         free(vm->globals);
         free(vm->frame_offset);
         free(vm->frame_capacity);
@@ -234,9 +234,9 @@ void vm_destroy(VM* vm) {
 
     // wait for any live background worker threads to finish before teardown
     while (1) {
-        APEX_MUTEX_LOCK(&vm->completion_mutex);   // read counter under lock
+        SINTER_MUTEX_LOCK(&vm->completion_mutex);   // read counter under lock
         int pending = vm->pending_workers;        // snapshot
-        APEX_MUTEX_UNLOCK(&vm->completion_mutex); // release lock
+        SINTER_MUTEX_UNLOCK(&vm->completion_mutex); // release lock
         if (pending <= 0) break;                  // no workers left
         vm_drain_completions(vm);                 // discard finished results
 #ifdef _WIN32
@@ -313,14 +313,14 @@ void vm_destroy(VM* vm) {
     vm->builtin_cache_chunk = NULL;
 
     cycle_sweep(vm);                              // free tracked tables the decref pass left behind
-    APEX_MUTEX_DESTROY(&vm->cycle_lock);          // destroy tracker list lock
-    APEX_MUTEX_DESTROY(&vm->completion_mutex);    // destroy lock
-    APEX_COND_DESTROY(&vm->completion_cond);      // destroy condvar
+    SINTER_MUTEX_DESTROY(&vm->cycle_lock);          // destroy tracker list lock
+    SINTER_MUTEX_DESTROY(&vm->completion_mutex);    // destroy lock
+    SINTER_COND_DESTROY(&vm->completion_cond);      // destroy condvar
     string_intern_table_free(&vm->intern_table);  // free interned strings
     if (tls_cycle_vm == vm) tls_cycle_vm = NULL;  // clear the thread-local target
     ui_context_destroy(vm->ui);                   // release ui backend resources
     vm->ui = NULL;                                // clear dangling pointer
-#if APEX_JIT_ENABLED
+#if SINTER_JIT_ENABLED
     jit_destroy(vm->jit);                         // release JIT and its code page
 #endif
     free(vm);                                     // free vm struct

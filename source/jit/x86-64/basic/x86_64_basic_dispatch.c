@@ -1,6 +1,6 @@
 // source/jit/x86-64/basic/x86_64_basic_dispatch.c
 // Basic-tier opcode dispatcher for function bodies
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "x86_64_basic_internal.h"

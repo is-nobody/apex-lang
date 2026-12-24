@@ -1,6 +1,6 @@
 // source/compiler/codegen_stmt.c
 // Statement codegen: declarations, assignments, returns, dispatch
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "codegen_internal.h"
@@ -465,7 +465,7 @@ static void codegen_return(CodeGenerator* cg, ASTNode* node) {
         } else if (val->type == AST_LITERAL_BOOL) {                          // boolean literal
             is_bool = true;
         } else if (val->type == AST_BINARY) {                                // binary op
-            ApexTokenType op = val->binary.op;                               // operator
+            SinterTokenType op = val->binary.op;                               // operator
             if (op == TOKEN_PLUS || op == TOKEN_MINUS || op == TOKEN_STAR || // arithmetic → number
                 op == TOKEN_SLASH || op == TOKEN_PERCENT) {
                 is_number = true;

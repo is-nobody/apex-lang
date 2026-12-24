@@ -1,10 +1,10 @@
 // source/jit/x86-64/x86_64_abi.h
-// Implementation of ABI descriptor for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of ABI descriptor for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
-#ifndef APEX_JIT_X86_64_ABI_H
-#define APEX_JIT_X86_64_ABI_H
+#ifndef SINTER_JIT_X86_64_ABI_H
+#define SINTER_JIT_X86_64_ABI_H
 
 #include "jit_internal.h"
 
@@ -37,4 +37,4 @@ bool x86_64_emit_loop_slow(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
 bool x86_64_emit_vectorized_loop(const X86_64Abi* abi, JITContext* ctx,
                                  CodeBuf* cb, JitLoopInfo* info, void** out_fn);
 
-#endif // APEX_JIT_X86_64_ABI_H
+#endif // SINTER_JIT_X86_64_ABI_H

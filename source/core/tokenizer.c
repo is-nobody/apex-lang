@@ -1,6 +1,6 @@
 // source/core/tokenizer.c
-// Implementation of Tokenizer for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Tokenizer for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "tokenizer.h"
@@ -28,7 +28,7 @@ static const char* token_type_names[] = {
 // keyword lookup table for case-sensitive language keywords
 typedef struct {
     const char* keyword;  // keyword string
-    ApexTokenType type;       // corresponding token type
+    SinterTokenType type;       // corresponding token type
 } KeywordEntry;
 
 static KeywordEntry keywords[] = {
@@ -56,7 +56,7 @@ static KeywordEntry keywords[] = {
 };
 
 // returns the string name for a token type, used for debugging
-const char* token_type_name(ApexTokenType type) {
+const char* token_type_name(SinterTokenType type) {
     if (type >= 0 && type < (int)(sizeof(token_type_names) / sizeof(token_type_names[0]))) {
         return token_type_names[type];                     // return name from lookup table
     }
@@ -132,7 +132,7 @@ static char advance(Tokenizer* tokenizer) {
 }
 
 // adds a new token to the dynamic array, resizing if necessary
-static void add_token(Tokenizer* tokenizer, ApexTokenType type, const char* value, int line, int column) {
+static void add_token(Tokenizer* tokenizer, SinterTokenType type, const char* value, int line, int column) {
     if (tokenizer->token_count >= tokenizer->token_capacity) {
         int new_cap = tokenizer->token_capacity * 2;            // double capacity when full
         Token* new_tokens = (Token*)realloc(tokenizer->tokens,  // resize token array
@@ -404,7 +404,7 @@ static char* read_identifier(Tokenizer* tokenizer) {
 }
 
 // checks if an identifier is a keyword, returns the appropriate token type
-static ApexTokenType lookup_keyword(const char* identifier) {
+static SinterTokenType lookup_keyword(const char* identifier) {
     for (int i = 0; keywords[i].keyword != NULL; i++) {
         if (strcmp(identifier, keywords[i].keyword) == 0) {
             return keywords[i].type;                           // return keyword token type on match
@@ -542,7 +542,7 @@ Token* tokenizer_tokenize(Tokenizer* tokenizer, int* out_count) {
         
         if (isalpha(c) || c == '_' || (unsigned char)c >= 0x80) {
             char* identifier = read_identifier(tokenizer);      // read identifier or keyword
-            ApexTokenType type = lookup_keyword(identifier);        // determine if it's a keyword
+            SinterTokenType type = lookup_keyword(identifier);        // determine if it's a keyword
             add_token(tokenizer, type, identifier, line, col);  // emit identifier or keyword token
             free(identifier);                                   // free temporary identifier buffer
             continue;                                           // move to next iteration

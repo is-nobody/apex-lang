@@ -1,6 +1,6 @@
 // source/utils/error.h
-// Implementation of Errors for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Errors for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #ifndef ERROR_H

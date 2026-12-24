@@ -1,6 +1,6 @@
 // source/vm/vm_future.h
-// Futures/coroutines and the async scheduler API for the Apex VM
-// https://github.com/is-nobody/apex-lang
+// Futures/coroutines and the async scheduler API for the Sinter VM
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #ifndef VM_FUTURE_H

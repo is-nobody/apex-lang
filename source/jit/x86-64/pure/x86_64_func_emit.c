@@ -1,6 +1,6 @@
 // source/jit/x86-64/pure/x86_64_func_emit.c
 // Function emitter driver: prologue, body walk, cleanup
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "x86_64_func_internal.h"

@@ -1,6 +1,6 @@
 // source/utils/execute.h
-// Implementation of Execute for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Execute for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #ifndef EXECUTE_H

@@ -1,6 +1,6 @@
 // source/compiler/opt_linear_scan.c
 // Linear-scan register allocation over block-local live ranges
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "codegen_internal.h"

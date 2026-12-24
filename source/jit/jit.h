@@ -1,10 +1,10 @@
 // source/jit/jit.h
-// Implementation of JIT public API for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of JIT public API for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
-#ifndef APEX_JIT_H
-#define APEX_JIT_H
+#ifndef SINTER_JIT_H
+#define SINTER_JIT_H
 
 #include "bytecode.h"
 #include <stdbool.h>

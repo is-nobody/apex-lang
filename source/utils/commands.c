@@ -1,6 +1,6 @@
 // source/utils/commands.c
-// Implementation of Commands for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Commands for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "commands.h"
@@ -75,12 +75,12 @@ int handle_commands(int argc, char** argv) {
         char compiler_ver[64] = {0};
         get_compiler_version(compiler_ver, sizeof(compiler_ver));
 
-#if APEX_JIT_ENABLED
-        printf("Apex 27.03 JIT [%s %s] on %s %s\n",
+#if SINTER_JIT_ENABLED
+        printf("Sinter 27.03 JIT [%s %s] on %s %s\n",
             COMPILER_NAME, compiler_ver,
             platform_get_name(), get_arch_string());
 #else
-        printf("Apex 27.03 [%s %s] on %s %s\n",
+        printf("Sinter 27.03 [%s %s] on %s %s\n",
             COMPILER_NAME, compiler_ver,
             platform_get_name(), get_arch_string());
 #endif
@@ -99,12 +99,12 @@ int handle_commands(int argc, char** argv) {
         return emit_command(argc, argv);    // delegate to emit handler
     }
 
-#if APEX_JIT_ENABLED
+#if SINTER_JIT_ENABLED
     if (strcmp(argv[1], "jit") == 0) {                                          // jit command handler
         if (argc < 4) {                                                         // need <on|off> <filename>
             fprintf(stderr,
                 "\033[31mError: Missing arguments.\n"
-                "Usage: apex jit <on|off> <filename>\033[0m\n");
+                "Usage: sinter jit <on|off> <filename>\033[0m\n");
             return 1;                                                           // missing args error
         }
 
@@ -120,7 +120,7 @@ int handle_commands(int argc, char** argv) {
             return 1;                                                           // invalid mode error
         }
 
-        apex_jit_runtime_enabled = want_on;                                     // set global jit toggle
+        sinter_jit_runtime_enabled = want_on;                                     // set global jit toggle
 
         const char* filename = argv[3];                                         // script to run
 
@@ -141,8 +141,8 @@ int handle_commands(int argc, char** argv) {
 #else
     if (strcmp(argv[1], "jit") == 0) {
         fprintf(stderr,
-            "\033[31mError: This build of Apex was compiled without JIT support.\n"
-            "       The 'apex jit' command is unavailable.\033[0m\n");
+            "\033[31mError: This build of Sinter was compiled without JIT support.\n"
+            "       The 'sinter jit' command is unavailable.\033[0m\n");
         return 1;
     }
 #endif

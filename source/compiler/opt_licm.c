@@ -1,6 +1,6 @@
 // source/compiler/opt_licm.c
 // Loop-invariant code motion: hoisted constants and t[CONST] reads
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "codegen_internal.h"

@@ -1,6 +1,6 @@
 // source/libraries/os/os_module.h
-// Implementation of OS Module for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of OS Module for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #ifndef OS_MODULE_H

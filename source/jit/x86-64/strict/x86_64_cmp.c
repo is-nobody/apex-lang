@@ -1,6 +1,6 @@
 // source/jit/x86-64/strict/x86_64_cmp.c
 // Strict-tier comparisons: unchecked numeric compares
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "x86_64_emit_internal.h"

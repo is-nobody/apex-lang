@@ -1,16 +1,16 @@
-# Apex language QA
-- **Q**: Does Apex guarantee compatibility between versions?  
+# Sinter language QA
+- **Q**: Does Sinter guarantee compatibility between versions?  
 - **A**: Yes, but we don't promise 100% compatibility. In any case, breaking changes between versions should be minimal.
 
 ---
 
-- **Q**: Why is the orca the logo for Apex?
-- **A**: Because Apex means the peak — and the orca is the ocean's apex predator. But beyond the name, orcas represent exactly what we want the language to be: highly intelligent, incredibly fast, elegant in form, and ruthlessly efficient. They just do what they do perfectly.
+- **Q**: Why is the orca the logo for Sinter?
+- **A**: Because Sinter means the peak — and the orca is the ocean's sinter predator. But beyond the name, orcas represent exactly what we want the language to be: highly intelligent, incredibly fast, elegant in form, and ruthlessly efficient. They just do what they do perfectly.
 
 ---
 
-- **Q**: Why Apex have a JIT?
-- **A**: Because sooner or later a user will need to write something computationally intensive, and we don't want them to have to learn another language to do it — it should just be convenient to stay in Apex.
+- **Q**: Why Sinter have a JIT?
+- **A**: Because sooner or later a user will need to write something computationally intensive, and we don't want them to have to learn another language to do it — it should just be convenient to stay in Sinter.
 
 ---
 
@@ -19,7 +19,7 @@
 
 ---
 
-- **Q**: Will Apex have `try`/`catch`? And why errors as values?  
+- **Q**: Will Sinter have `try`/`catch`? And why errors as values?  
 - **A**: There won't be a `try`/`catch`. When we were considering how to make the error-handling system simple and fast, "errors as values" was the clear winner.
 
 ---

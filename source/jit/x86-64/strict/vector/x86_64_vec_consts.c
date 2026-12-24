@@ -1,6 +1,6 @@
 // source/jit/x86-64/strict/vector/x86_64_vec_consts.c
 // Vector constant pool staging and dataflow node emitters
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "x86_64_vec_internal.h"

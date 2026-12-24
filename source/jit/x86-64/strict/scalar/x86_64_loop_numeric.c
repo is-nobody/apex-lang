@@ -1,6 +1,6 @@
 // source/jit/x86-64/strict/scalar/x86_64_loop_numeric.c
 // Numeric-for native loop emitter (fast and slow variants)
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "x86_64_loop_internal.h"

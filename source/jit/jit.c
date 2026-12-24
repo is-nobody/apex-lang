@@ -1,6 +1,6 @@
 // source/jit/jit.c
-// Implementation of JIT core for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of JIT core for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "jit_internal.h"
@@ -15,17 +15,17 @@
 #include <stdlib.h>
 #include <stdio.h>
 
-#if defined(APEX_JIT_TRACE_BUILD) && APEX_JIT_TRACE_BUILD
+#if defined(SINTER_JIT_TRACE_BUILD) && SINTER_JIT_TRACE_BUILD
 #include "jit_disasm.h"
 #endif
 
 // lazy-cached env lookup: getenv is called once per process, not per loop entry
 static int jit_trace_env = -1;
 
-// returns true if APEX_JIT_TRACE is set; this does not require a trace build
+// returns true if SINTER_JIT_TRACE is set; this does not require a trace build
 static bool jit_trace_enabled(void) {
     if (jit_trace_env < 0) {
-        const char* value = getenv("APEX_JIT_TRACE");
+        const char* value = getenv("SINTER_JIT_TRACE");
         jit_trace_env = (value && value[0] && strcmp(value, "0") != 0) ? 1 : 0;
     }
     return jit_trace_env != 0;
@@ -256,7 +256,7 @@ JITContext* jit_create(BytecodeChunk* chunk) {
             ctx->func_table[i] = NULL;                           // clear partial slot
             continue;                                            // emit failed, move on
         }
-#if defined(APEX_JIT_TRACE_BUILD) && APEX_JIT_TRACE_BUILD
+#if defined(SINTER_JIT_TRACE_BUILD) && SINTER_JIT_TRACE_BUILD
         if (jit_trace_enabled()) {
             char lbl[96];
             snprintf(lbl, sizeof(lbl),
@@ -312,7 +312,7 @@ JITContext* jit_create(BytecodeChunk* chunk) {
         if (be->emit_loop_vec) {
             if (be->emit_loop_vec(ctx, &cb, info, (void**)&info->native_fn_vec)) {
                 any = true;
-#if defined(APEX_JIT_TRACE_BUILD) && APEX_JIT_TRACE_BUILD
+#if defined(SINTER_JIT_TRACE_BUILD) && SINTER_JIT_TRACE_BUILD
                 if (jit_trace_enabled()) {
                     char lbl[96];
                     snprintf(lbl, sizeof(lbl),
@@ -350,7 +350,7 @@ JITContext* jit_create(BytecodeChunk* chunk) {
                 if (emitted) {
                     info->native_fn = (void (*)(uint64_t*, uint64_t*))fn_pos;   // positive-step entry
                     any = true;
-#if defined(APEX_JIT_TRACE_BUILD) && APEX_JIT_TRACE_BUILD
+#if defined(SINTER_JIT_TRACE_BUILD) && SINTER_JIT_TRACE_BUILD
                     if (jit_trace_enabled()) {
                         char lbl[96];
                         snprintf(lbl, sizeof(lbl),
@@ -368,7 +368,7 @@ JITContext* jit_create(BytecodeChunk* chunk) {
                 if (emitted) {
                     info->native_fn_neg = (void (*)(uint64_t*, uint64_t*))fn_neg;  // negative-step entry
                     any = true;
-#if defined(APEX_JIT_TRACE_BUILD) && APEX_JIT_TRACE_BUILD
+#if defined(SINTER_JIT_TRACE_BUILD) && SINTER_JIT_TRACE_BUILD
                     if (jit_trace_enabled()) {
                         char lbl[96];
                         snprintf(lbl, sizeof(lbl),
@@ -389,7 +389,7 @@ JITContext* jit_create(BytecodeChunk* chunk) {
             if (emitted) {
                 info->native_fn = (void (*)(uint64_t*, uint64_t*))fn;       // single variant
                 any = true;
-#if defined(APEX_JIT_TRACE_BUILD) && APEX_JIT_TRACE_BUILD
+#if defined(SINTER_JIT_TRACE_BUILD) && SINTER_JIT_TRACE_BUILD
                 if (jit_trace_enabled()) {
                     char lbl[96];
                     snprintf(lbl, sizeof(lbl),
@@ -435,7 +435,7 @@ JITContext* jit_create(BytecodeChunk* chunk) {
                     fprintf(stderr, "[jit] loop #%d pc=%d gpr integer variant compiled (step=%+d)\n",
                             i, info->entry_pc,
                             info->kind == JIT_LOOP_CONDITION ? 0 : +1);
-#if defined(APEX_JIT_TRACE_BUILD) && APEX_JIT_TRACE_BUILD
+#if defined(SINTER_JIT_TRACE_BUILD) && SINTER_JIT_TRACE_BUILD
                 if (jit_trace_enabled()) {
                     char lbl[96];
                     snprintf(lbl, sizeof(lbl),
@@ -452,7 +452,7 @@ JITContext* jit_create(BytecodeChunk* chunk) {
                 if (jit_trace_enabled())
                     fprintf(stderr, "[jit] loop #%d pc=%d gpr integer variant compiled (step=%+d)\n",
                             i, info->entry_pc, -1);
-#if defined(APEX_JIT_TRACE_BUILD) && APEX_JIT_TRACE_BUILD
+#if defined(SINTER_JIT_TRACE_BUILD) && SINTER_JIT_TRACE_BUILD
                 if (jit_trace_enabled()) {
                     char lbl[96];
                     snprintf(lbl, sizeof(lbl),
@@ -733,11 +733,11 @@ static bool counter_write_prepare(Table* t, int end) {
     return true;
 }
 
-// ---- vec store prepare instrumentation (APEX_GROW_STATS=1) ----
+// ---- vec store prepare instrumentation (SINTER_GROW_STATS=1) ----
 extern uint64_t g_grow_fill_elems;
 uint64_t g_vsp_calls = 0, g_vsp_grows = 0, g_vsp_fill_elems = 0;
 __attribute__((destructor)) static void vsp_stats_dump(void) {
-    if (!getenv("APEX_GROW_STATS")) return;
+    if (!getenv("SINTER_GROW_STATS")) return;
     fprintf(stderr, "[vsp] prepare calls=%llu grows=%llu fill_elems=%llu\n",
             (unsigned long long)g_vsp_calls, (unsigned long long)g_vsp_grows,
             (unsigned long long)g_vsp_fill_elems);
@@ -749,7 +749,7 @@ bool jit_vec_row_store_prepare(Table* t, int64_t start, int64_t end, int kernel_
     g_vsp_calls++;
     if (!t->array_part) {                          // first array-part allocation
         int cap = (int)end;                        // size from the store bound
-        Value* fresh = apex_array_alloc(cap);      // hugepage arena
+        Value* fresh = sinter_array_alloc(cap);      // hugepage arena
         if (!fresh) return false;
         t->array_part = fresh;
         t->array_capacity = cap;
@@ -763,11 +763,11 @@ bool jit_vec_row_store_prepare(Table* t, int64_t start, int64_t end, int kernel_
         g_vsp_grows++;
         int new_cap = t->array_capacity > 0 ? t->array_capacity : 8;
         while (new_cap < (int)end) new_cap *= 2;
-        Value* fresh = apex_array_alloc(new_cap);  // hugepage arena, no per-4KiB faults
+        Value* fresh = sinter_array_alloc(new_cap);  // hugepage arena, no per-4KiB faults
         if (!fresh) return false;
         if (t->array_part) {
             memcpy(fresh, t->array_part, (size_t)t->array_count * sizeof(Value));
-            apex_array_free(t->array_part, t->array_capacity);
+            sinter_array_free(t->array_part, t->array_capacity);
         }
         for (int i = t->array_count; i < new_cap; i++)
             fresh[i] = MAKE_NONE();
@@ -787,10 +787,10 @@ bool jit_vec_row_store_prepare(Table* t, int64_t start, int64_t end, int kernel_
     return true;
 }
 
-// jam-build stats (APEX_GROW_STATS=1)
+// jam-build stats (SINTER_GROW_STATS=1)
 uint64_t g_jb_rows = 0, g_jb_fill_elems = 0;
 __attribute__((destructor)) static void jb_stats_dump(void) {
-    if (!getenv("APEX_GROW_STATS")) return;
+    if (!getenv("SINTER_GROW_STATS")) return;
     fprintf(stderr, "[jb] rows=%llu fill_elems=%llu\n",
             (unsigned long long)g_jb_rows, (unsigned long long)g_jb_fill_elems);
 }
@@ -803,7 +803,7 @@ Table* jit_vec_jam_build_row(Table* base, int64_t j0, int64_t k_start0,
     Table* row = table_create(8);                     // fresh row, ref_count = 1
     if (!row) return NULL;
     if (k_end > k_start0) {                          // fill window: size from it
-        Value* fresh = apex_array_alloc((int)k_end);   // hugepage arena
+        Value* fresh = sinter_array_alloc((int)k_end);   // hugepage arena
         if (!fresh) {                                // OOM: release and decline
             value_decref(MAKE_TABLE(row));             // unlinks + frees safely
             return NULL;
@@ -1036,7 +1036,7 @@ JitLoopResult jit_try_native_loop(JITContext* ctx, int pc, uint64_t* regs,
     // the simd variant handles any resume point itself
     static int vec_env_state = -1;
     if (vec_env_state < 0) {
-        const char* vec_env = getenv("APEX_VEC");
+        const char* vec_env = getenv("SINTER_VEC");
         vec_env_state = (vec_env && vec_env[0] == '0' && vec_env[1] == '\0') ? 0 : 1;
     }
     bool vec_on = vec_env_state != 0;
@@ -1205,7 +1205,7 @@ JitLoopResult jit_try_native_loop(JITContext* ctx, int pc, uint64_t* regs,
     if (info->native_fn_gpr || info->native_fn_gpr_neg) {
         static int gpr_env_state = -1;                          // lazy env lookup, once per process
         if (gpr_env_state < 0) {
-            const char* gpr_env = getenv("APEX_GPR");
+            const char* gpr_env = getenv("SINTER_GPR");
             gpr_env_state = (gpr_env && gpr_env[0] == '0' && gpr_env[1] == '\0') ? 0 : 1;
         }
         int gpr_sign = 1;

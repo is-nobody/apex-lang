@@ -1,10 +1,10 @@
 // source/jit/x86-64/strict/scalar/x86_64_loop_internal.h
 // Shared declarations for the split strict/scalar units
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
-#ifndef APEX_JIT_X86_64_LOOP_INTERNAL_H
-#define APEX_JIT_X86_64_LOOP_INTERNAL_H
+#ifndef SINTER_JIT_X86_64_LOOP_INTERNAL_H
+#define SINTER_JIT_X86_64_LOOP_INTERNAL_H
 
 #include "x86_64_emit_internal.h"
 #include "jit_ops.h"

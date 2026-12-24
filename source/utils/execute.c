@@ -1,6 +1,6 @@
 // source/utils/execute.c
-// Implementation of Execute for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Execute for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "execute.h"
@@ -41,7 +41,7 @@ void cleanup_all(Tokenizer* tok, Parser* par, ASTNode* ast,
     if (source) free(source);                            // free source copy
 }
 
-// executes apex source code from a file path
+// executes sinter source code from a file path
 bool execute_source(const char* filepath, const char* filename, int argc, char** argv, bool skip_script_name, int* out_exit_code) {
     if (!filepath || !filename) return false;            // validate arguments
     

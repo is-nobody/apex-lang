@@ -1,6 +1,6 @@
 // source/libraries/csv/csv_module.h
-// Implementation of CSV Module for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of CSV Module for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #ifndef CSV_MODULE_H

@@ -1,6 +1,6 @@
 // source/compiler/opt_inline.c
 // Inlining of small pure functions with parameter-only bodies
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "codegen_internal.h"

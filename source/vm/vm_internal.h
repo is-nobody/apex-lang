@@ -1,7 +1,7 @@
 // source/vm/vm_internal.h
 // Declarations shared between the vm_*.c implementation files; never included
 // by code outside the vm directory
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #ifndef VM_INTERNAL_H
@@ -26,15 +26,15 @@ typedef struct {
 } SavedVMContext;
 
 // thread-local current vm, set by vm_create
-extern __thread VM* apex_tls_cycle_vm;
-#define tls_cycle_vm apex_tls_cycle_vm
+extern __thread VM* sinter_tls_cycle_vm;
+#define tls_cycle_vm sinter_tls_cycle_vm
 
 // two mutually exclusive interpreters selected at build time
-#if !defined(APEX_ASM_VM)
+#if !defined(SINTER_ASM_VM)
 #if (defined(__x86_64__) || defined(_M_X64)) && !defined(_WIN32)
-#define APEX_ASM_VM 1
+#define SINTER_ASM_VM 1
 #else
-#define APEX_ASM_VM 0           // non-x86-64 / win64 without shims
+#define SINTER_ASM_VM 0           // non-x86-64 / win64 without shims
 #endif
 #endif
 
@@ -98,12 +98,12 @@ void wait_for_next_timer(VM* vm);
 
 // vm_jit_bridge.c
 
-#if APEX_JIT_ENABLED
+#if SINTER_JIT_ENABLED
 // wraps a raw jit return value into a tagged vm value based on the function's return kind
 Value jit_box_return(struct JITContext* jit, int func_idx, double r);
 #endif
 
-#if APEX_JIT_ENABLED && APEX_ASM_VM
+#if SINTER_JIT_ENABLED && SINTER_ASM_VM
 // asm-vm jit bridges: the pure-asm dispatcher runs compiled code through
 // these small C helpers instead of parking the whole program back to the c loop
 Instruction* vm_asm_jit_loop_bridge(VM* vm, Instruction* ip);
@@ -113,7 +113,7 @@ bool vm_asm_jit_call_2(VM* vm, int func_idx, int dest_reg, Value a1, Value a2);
 bool vm_asm_jit_call_many(VM* vm, int func_idx, int dest_reg, int arg_count);
 #endif
 
-#if APEX_JIT_ENABLED && APEX_ASM_VM
+#if SINTER_JIT_ENABLED && SINTER_ASM_VM
 // swaps the asm dispatcher's gate-affected opcode slots
 void vm_asm_set_jit_gates(bool jit_active);
 #endif

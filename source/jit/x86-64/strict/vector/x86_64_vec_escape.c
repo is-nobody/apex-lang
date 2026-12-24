@@ -1,6 +1,6 @@
 // source/jit/x86-64/strict/vector/x86_64_vec_escape.c
 // Escape-shape (iteration count) kernel emitter
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "x86_64_vec_internal.h"

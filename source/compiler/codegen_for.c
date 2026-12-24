@@ -1,6 +1,6 @@
 // source/compiler/codegen_for.c
 // For-loop codegen: numeric range and table iteration
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "codegen_internal.h"
@@ -404,7 +404,7 @@ static void collect_iv_candidates(CodeGenerator* cg, ASTNode* node, const char* 
                                    Opcode* ops, double* vals, int* count, int max) {
     if (!node || *count >= max) return;
     if (node->type == AST_BINARY) {
-        ApexTokenType bop = node->binary.op;
+        SinterTokenType bop = node->binary.op;
         Opcode red = (bop == TOKEN_STAR) ? OP_MUL :
                      (bop == TOKEN_PLUS) ? OP_ADD : OP_MOVE;
         if (red != OP_MOVE) {
@@ -591,7 +591,7 @@ static void collect_hoistable_exprs(ASTNode* node, ASTNode* body, const char* lo
     // comparisons and logical operators are never hoisted as whole atoms
     bool is_condition = false;
     if (node->type == AST_BINARY) {
-        ApexTokenType op = node->binary.op;
+        SinterTokenType op = node->binary.op;
         is_condition = (op == TOKEN_EQUAL_EQUAL || op == TOKEN_NOT_EQUAL ||
                         op == TOKEN_LESS         || op == TOKEN_GREATER ||
                         op == TOKEN_LESS_EQUAL   || op == TOKEN_GREATER_EQUAL ||
@@ -1320,7 +1320,7 @@ void codegen_for_statement(CodeGenerator* cg, ASTNode* node) {
 
         if (condition) {                                                            // has condition
             if (condition->type == AST_BINARY) {                                    // binary condition
-                ApexTokenType op = condition->binary.op;                            // operator
+                SinterTokenType op = condition->binary.op;                            // operator
                 bool both_numbers = is_number_expression(cg, condition->binary.left) &&  // check both operands known numeric
                                     is_number_expression(cg, condition->binary.right);
 

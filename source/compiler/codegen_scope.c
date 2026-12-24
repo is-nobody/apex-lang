@@ -1,6 +1,6 @@
 // source/compiler/codegen_scope.c
 // Locals table and register pool management
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "codegen_internal.h"

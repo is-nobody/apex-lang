@@ -1,10 +1,10 @@
 // source/jit/jit_ops.h
-// Standard (basic) opcode helpers for the Apex language JIT
-// https://github.com/is-nobody/apex-lang
+// Standard (basic) opcode helpers for the Sinter language JIT
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
-#ifndef APEX_JIT_OPS_H
-#define APEX_JIT_OPS_H
+#ifndef SINTER_JIT_OPS_H
+#define SINTER_JIT_OPS_H
 
 #include "vm_value.h"
 #include "vm_string.h"

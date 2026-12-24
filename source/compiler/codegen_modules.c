@@ -1,6 +1,6 @@
 // source/compiler/codegen_modules.c
 // Module-name resolution helpers
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "codegen_internal.h"

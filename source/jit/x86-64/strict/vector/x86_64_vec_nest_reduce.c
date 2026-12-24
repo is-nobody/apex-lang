@@ -1,6 +1,6 @@
 // source/jit/x86-64/strict/vector/x86_64_vec_nest_reduce.c
 // Nest-reduce (row walk) kernel emitter
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "x86_64_vec_internal.h"
@@ -360,7 +360,7 @@ bool emit_nest_reduce_shape(const X86_64Abi* abi, JITContext* ctx,
             // inner chunk loop for this row
             static int dualacc_state = -1;             // -1 = not yet resolved
             if (dualacc_state < 0) {
-                const char* e = getenv("APEX_DUALACC");
+                const char* e = getenv("SINTER_DUALACC");
                 dualacc_state = (e && e[0] >= '0' && e[0] <= '2' && e[1] == '\0')
                                    ? e[0] - '0' : 0;   // 0 legacy, 1 dual+rpd, 2 dual+rtrip
             }

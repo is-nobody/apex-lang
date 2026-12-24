@@ -1,6 +1,6 @@
 // source/libraries/os/os_module.c
-// Implementation of OS Module for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of OS Module for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "os_module.h"
@@ -146,7 +146,7 @@ static FutureObject* os_make_leaf_future(void) {
 }
 
 // global stdin mutex, initialized once via platform once-primitive
-static ApexMutex g_stdin_mutex;
+static SinterMutex g_stdin_mutex;
 
 #ifdef _WIN32
 static INIT_ONCE g_stdin_once = INIT_ONCE_STATIC_INIT;    // windows one-time init token
@@ -196,9 +196,9 @@ static void* os_generic_thread(void* p) {
 // spawn a detached worker thread that runs the blocking task off the main loop
 static void os_spawn_worker(VM* vm, FutureObject* fut, void* (*fn)(void*),
                             void* arg, void (*arg_free)(void*)) {
-    APEX_MUTEX_LOCK(&vm->completion_mutex);           // reserve a worker slot
+    SINTER_MUTEX_LOCK(&vm->completion_mutex);           // reserve a worker slot
     vm->pending_workers++;                            // count pending worker
-    APEX_MUTEX_UNLOCK(&vm->completion_mutex);         // release lock
+    SINTER_MUTEX_UNLOCK(&vm->completion_mutex);         // release lock
 
     bool ok = false;                                  // spawn success flag
 #ifdef _WIN32
@@ -439,12 +439,12 @@ static char* read_stdin_line(size_t* out_len) {
 static Value os_input_sync(void* p) {
     OsArgs* a = (OsArgs*)p;                             // unpack argument struct
     ensure_stdin_mutex();                               // one-time init of the stdin mutex
-    APEX_MUTEX_LOCK(&g_stdin_mutex);                    // serialize stdin access across workers
+    SINTER_MUTEX_LOCK(&g_stdin_mutex);                    // serialize stdin access across workers
     printf("%s", a->content ? a->content : "");         // print prompt
     fflush(stdout);                                     // flush output
     size_t len = 0;                                     // line length
     char* buffer = read_stdin_line(&len);               // read the whole line (never truncated)
-    APEX_MUTEX_UNLOCK(&g_stdin_mutex);                  // release stdin mutex
+    SINTER_MUTEX_UNLOCK(&g_stdin_mutex);                  // release stdin mutex
     if (!buffer) return MAKE_NONE();                    // OOM: report as none
     Value v = make_owned_string(buffer, (int)len);      // length-aware, preserves embedded NULs
     free(buffer);                                       // release the temp buffer
@@ -455,7 +455,7 @@ static Value os_input_sync(void* p) {
 static Value os_input_hidden_sync(void* p) {
     OsArgs* a = (OsArgs*)p;                             // unpack argument struct
     ensure_stdin_mutex();                               // one-time init of the stdin mutex
-    APEX_MUTEX_LOCK(&g_stdin_mutex);                    // serialize stdin access across workers
+    SINTER_MUTEX_LOCK(&g_stdin_mutex);                    // serialize stdin access across workers
     printf("%s", a->content ? a->content : "");         // print prompt
     fflush(stdout);                                     // flush output
 
@@ -496,7 +496,7 @@ static Value os_input_hidden_sync(void* p) {
         fflush(stdout);                                 // flush newline
     }
 
-    APEX_MUTEX_UNLOCK(&g_stdin_mutex);                  // release stdin mutex
+    SINTER_MUTEX_UNLOCK(&g_stdin_mutex);                  // release stdin mutex
     if (!buffer) return MAKE_NONE();                    // OOM: report as none
     Value v = make_owned_string(buffer, (int)len);      // length-aware
     free(buffer);                                       // release the temp buffer

@@ -1,6 +1,6 @@
 // source/utils/loader.h
-// Implementation of Bytecode Loader for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Bytecode Loader for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #ifndef LOADER_H
@@ -9,7 +9,7 @@
 #include "bytecode.h"
 #include <stdbool.h>
 
-// loads a bytecode chunk from a .apexc file, restoring all sections
+// loads a bytecode chunk from a .sinterc file, restoring all sections
 BytecodeChunk* bytecode_load(const char* path);
 
 // executes a bytecode file directly, bypassing tokenization and parsing

@@ -1,6 +1,6 @@
 // source/libraries/random/random_module.c
-// Implementation of Random Module for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Random Module for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "random_module.h"

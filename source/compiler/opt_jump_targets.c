@@ -1,6 +1,6 @@
 // source/compiler/opt_jump_targets.c
 // Jump-target bitset used by peephole fusion and patching
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "codegen_internal.h"

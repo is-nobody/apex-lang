@@ -1,6 +1,6 @@
 // source/vm/vm_string.c
-// Implementation of Virtual Machine for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Virtual Machine for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "vm_internal.h"

@@ -1,0 +1,66 @@
+// source/tests/run_all_tests.sinter
+// Implementation of Test Runner for Sinter Language
+// https://github.com/is-nobody/sinter-language
+// MIT license
+
+import os
+
+async function run(cmd)
+    await os.execute(cmd)
+
+// arithmetic tests
+run("sinter source/tests/arithmetic/whole_with_whole.sinter")
+run("sinter source/tests/arithmetic/decimal_with_decimal.sinter")
+run("sinter source/tests/arithmetic/whole_with_decimal.sinter")
+run("sinter source/tests/arithmetic/priority_without_parentheses.sinter")
+run("sinter source/tests/arithmetic/priority_parentheses.sinter")
+
+// conditionals - comparison operators
+run("sinter source/tests/conditionals/comparisons/whole.sinter")
+run("sinter source/tests/conditionals/comparisons/decimal.sinter")
+run("sinter source/tests/conditionals/comparisons/string.sinter")
+run("sinter source/tests/conditionals/comparisons/table.sinter")
+run("sinter source/tests/conditionals/comparisons/none.sinter")
+run("sinter source/tests/conditionals/comparisons/boolean.sinter")
+
+// conditionals - logical operators
+run("sinter source/tests/conditionals/logical/and.sinter")
+run("sinter source/tests/conditionals/logical/or.sinter")
+
+// loops - all iteration constructs
+run("sinter source/tests/loops/for_condition.sinter")
+run("sinter source/tests/loops/for_counter.sinter")
+run("sinter source/tests/loops/for_table.sinter")
+
+// type conversion
+run("sinter source/tests/type_conversion/number.sinter")
+run("sinter source/tests/type_conversion/string.sinter")
+
+// integration tests
+run("sinter source/tests/integration/if_else.sinter")
+run("sinter source/tests/integration/if_ternary.sinter")
+run("sinter source/tests/integration/function.sinter")
+run("sinter source/tests/integration/table.sinter")
+run("sinter source/tests/integration/import.sinter")
+run("sinter source/tests/integration/constant.sinter")
+run("sinter source/tests/integration/match.sinter")
+run("sinter source/tests/integration/match_or.sinter")
+run("sinter source/tests/integration/async_await.sinter")
+
+// standard library tests
+run("sinter source/tests/libraries/os.sinter first second")
+run("sinter source/tests/libraries/sys.sinter")
+run("sinter source/tests/libraries/math.sinter")
+run("sinter source/tests/libraries/random.sinter")
+run("sinter source/tests/libraries/json.sinter")
+run("sinter source/tests/libraries/xml.sinter")
+run("sinter source/tests/libraries/csv.sinter")
+run("sinter source/tests/libraries/base.sinter")
+run("sinter source/tests/libraries/table.sinter")
+run("sinter source/tests/libraries/string.sinter")
+run("sinter source/tests/libraries/regex.sinter")
+run("sinter source/tests/libraries/crypto.sinter")
+run("sinter source/tests/libraries/datetime.sinter")
+
+// network is optional
+// run("sinter source/tests/libraries/network.sinter")

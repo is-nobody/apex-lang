@@ -1,7 +1,7 @@
 {
-  "name": "apex-lang",
-  "displayName": "apex-lang",
-  "description": "Language support for the Apex programming language",
+  "name": "sinter-language",
+  "displayName": "sinter-language",
+  "description": "Language support for the Sinter programming language",
   "version": "26.1.1",
   "icon": "logo.png",
   "publisher": "is-nobody",
@@ -10,13 +10,13 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/is-nobody/apex-lang"
+    "url": "https://github.com/is-nobody/sinter-language"
   },
   "categories": [
     "Programming Languages"
   ],
   "activationEvents": [
-    "onLanguage:apex"
+    "onLanguage:sinter"
   ],
   "main": "./extension.js",
   "scripts": {
@@ -31,45 +31,45 @@
   "contributes": {
     "languages": [
       {
-        "id": "apex",
+        "id": "sinter",
         "aliases": [
-          "Apex",
-          "apex"
+          "Sinter",
+          "sinter"
         ],
         "extensions": [
-          ".apex"
+          ".sinter"
         ],
         "configuration": "./language-configuration.json"
       }
     ],
     "grammars": [
       {
-        "language": "apex",
-        "scopeName": "source.apex",
-        "path": "./syntaxes/apex.tmLanguage.json"
+        "language": "sinter",
+        "scopeName": "source.sinter",
+        "path": "./syntaxes/sinter.tmLanguage.json"
       }
     ],
     "commands": [
       {
-        "command": "apex.runFile",
-        "title": "Apex: Run Current File",
+        "command": "sinter.runFile",
+        "title": "Sinter: Run Current File",
         "icon": "$(play)"
       }
     ],
     "menus": {
       "editor/title": [
         {
-          "command": "apex.runFile",
+          "command": "sinter.runFile",
           "group": "navigation",
-          "when": "editorLangId == apex"
+          "when": "editorLangId == sinter"
         }
       ]
     },
     "keybindings": [
       {
-        "command": "apex.runFile",
+        "command": "sinter.runFile",
         "key": "f5",
-        "when": "editorLangId == apex"
+        "when": "editorLangId == sinter"
       }
     ]
   },

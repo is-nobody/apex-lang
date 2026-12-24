@@ -1,6 +1,6 @@
 // source/vm/vm_string.h
-// String objects and the intern table for the Apex VM
-// https://github.com/is-nobody/apex-lang
+// String objects and the intern table for the Sinter VM
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #ifndef VM_STRING_H

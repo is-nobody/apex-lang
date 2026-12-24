@@ -1,6 +1,6 @@
 // source/libraries/table/table_module.c
-// Implementation of Table Module for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Table Module for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "table_module.h"
@@ -125,7 +125,7 @@ bool table_call_builtin(VM* vm, const char* name, int arg_count, Value* args, Va
                 for (int i = 0; i < table->array_count; i++) {     // iterate over array elements
                     value_decref(table->array_part[i]);            // release each array element
                 }
-                apex_array_free(table->array_part, table->array_capacity);  // free array part memory
+                sinter_array_free(table->array_part, table->array_capacity);  // free array part memory
                 table->array_part = NULL;                          // clear pointer
                 table->array_capacity = 0;                         // reset capacity
                 table->array_count = 0;                            // reset count
@@ -143,7 +143,7 @@ bool table_call_builtin(VM* vm, const char* name, int arg_count, Value* args, Va
         if (table->array_count > 0) {                                                     // copy array part if exists
             dst->array_count = table->array_count;                                        // copy array count
             dst->array_capacity = table->array_capacity > 0 ? table->array_capacity : 8;  // copy capacity
-            dst->array_part = apex_array_alloc(dst->array_capacity);  // allocate array (arena-backed)
+            dst->array_part = sinter_array_alloc(dst->array_capacity);  // allocate array (arena-backed)
             for (int i = 0; i < table->array_count; i++) {                    // iterate over elements
                 dst->array_part[i] = table->array_part[i];                    // copy element
                 value_incref(dst->array_part[i]);                             // bump refcount for copied value
@@ -182,8 +182,8 @@ bool table_call_builtin(VM* vm, const char* name, int arg_count, Value* args, Va
             dst->array_count = total_array;                                        // set array count
             dst->array_capacity = total_array > 8 ? total_array : 8;               // set array capacity
             if (dst->array_part)
-                apex_array_free(dst->array_part, old_capacity);                     // free existing array
-            dst->array_part = apex_array_alloc(dst->array_capacity);               // allocate new array (arena-backed)
+                sinter_array_free(dst->array_part, old_capacity);                     // free existing array
+            dst->array_part = sinter_array_alloc(dst->array_capacity);               // allocate new array (arena-backed)
             
             for (int i = 0; i < src1->array_count; i++) {                      // copy first table array
                 dst->array_part[i] = src1->array_part[i];                      // copy element

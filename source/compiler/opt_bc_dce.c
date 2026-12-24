@@ -1,6 +1,6 @@
 // source/compiler/opt_bc_dce.c
 // Bytecode-level local dead-store elimination
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "codegen_internal.h"

@@ -1,6 +1,6 @@
 // source/vm/vm_table.h
-// Table (hash + array part) object and operations for the Apex VM
-// https://github.com/is-nobody/apex-lang
+// Table (hash + array part) object and operations for the Sinter VM
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #ifndef VM_TABLE_H

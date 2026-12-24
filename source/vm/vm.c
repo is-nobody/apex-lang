@@ -1,11 +1,11 @@
 // source/vm/vm.c
-// Implementation of Virtual Machine for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Virtual Machine for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "vm_internal.h"
 #include "array_arena.h"
-#if APEX_JIT_ENABLED
+#if SINTER_JIT_ENABLED
 #include "jit.h"
 #include "jit_ops.h"
 #endif
@@ -19,7 +19,7 @@
 // union for reinterpret double bits as uint64
 typedef union { uint64_t u; double d; } du64;
 
-#if APEX_ASM_VM
+#if SINTER_ASM_VM
 // the asm vm entry point
 Instruction* vm_asm_x86_64_run(VM* vm, Instruction* ip);
 #endif
@@ -160,19 +160,19 @@ bool vm_execute(VM* vm, BytecodeChunk* chunk) {
             }
         }
 
-#if APEX_JIT_ENABLED
+#if SINTER_JIT_ENABLED
         // the jit stays available to both dispatchers: the asm vm runs
         // compiled loops and native callees through its C bridges, and the
         // c vm hooks them at its own back edges
         jit_destroy(vm->jit);
         vm->jit = NULL;
 
-        if (apex_jit_runtime_enabled) {
+        if (sinter_jit_runtime_enabled) {
             vm->jit = jit_create(chunk);                  // compile numeric-pure functions
             if (vm->jit) jit_set_vm(vm->jit, vm);         // back-pointer for numeric-for reseed
         }
 #endif
-#if APEX_JIT_ENABLED && APEX_ASM_VM
+#if SINTER_JIT_ENABLED && SINTER_ASM_VM
         // align the asm dispatcher with the new jit state
         vm_asm_set_jit_gates(vm->jit != NULL);
 #endif
@@ -199,7 +199,7 @@ bool vm_execute(VM* vm, BytecodeChunk* chunk) {
     
     register Instruction* ip = top_level ? vm->code : &vm->code[vm->current_task->saved_ip];  // resume point or entry
     VM* prev_tls_vm = vm_tls_swap(vm);     // scope the tls tracker to this vm for the duration of the run
-#if APEX_ASM_VM
+#if SINTER_ASM_VM
     // pure-asm vm with c-interpreter fallback
     while (vm->running) {
         Instruction* parked = vm_asm_x86_64_run(vm, ip);
@@ -371,10 +371,10 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
         
         [OP_HALT]               = &&OP_HALT_LABEL,
     };
-#if APEX_JIT_ENABLED
-    #define APEX_TRY_JIT_LOOP() \
+#if SINTER_JIT_ENABLED
+    #define SINTER_TRY_JIT_LOOP() \
         do { \
-            if (unlikely(apex_jit_runtime_enabled && vm->jit != NULL)) { \
+            if (unlikely(sinter_jit_runtime_enabled && vm->jit != NULL)) { \
                 int _cur = (int)(ip - vm->code); \
                 if (likely(jit_loop_at(vm->jit, _cur))) { \
                     int _exit; \
@@ -402,7 +402,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
             } \
         } while (0)
 #else
-    #define APEX_TRY_JIT_LOOP() ((void)0)
+    #define SINTER_TRY_JIT_LOOP() ((void)0)
 #endif
 
     register Instruction* ip = start_ip;             // resume point passed by the caller
@@ -762,7 +762,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
     }
 
     OP_JUMP_LABEL:
-        APEX_TRY_JIT_LOOP();
+        SINTER_TRY_JIT_LOOP();
         ip = &vm->code[ip->operands[0]];          // jump to target address
         goto *dispatch_table[ip->opcode];         // dispatch next instruction
     OP_JUMP_IF_FALSE_LABEL: {
@@ -774,7 +774,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
         ip++; goto *dispatch_table[ip->opcode];   // fall through to next instruction
     }
     OP_JUMP_IF_EQ_LABEL: {
-        APEX_TRY_JIT_LOOP();
+        SINTER_TRY_JIT_LOOP();
         int target = ip->operands[0];         // jump target address
         Value left = regs[ip->operands[1]];   // left operand
         Value right = regs[ip->operands[2]];  // right operand
@@ -799,7 +799,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
         ip++; goto *dispatch_table[ip->opcode];  // fall through
     }
     OP_JUMP_IF_NEQ_LABEL: {
-        APEX_TRY_JIT_LOOP();
+        SINTER_TRY_JIT_LOOP();
         int target = ip->operands[0];         // jump target address
         Value left = regs[ip->operands[1]];   // left operand
         Value right = regs[ip->operands[2]];  // right operand
@@ -824,7 +824,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
         ip++; goto *dispatch_table[ip->opcode];  // fall through
     }
     OP_JUMP_IF_EQ_NUM_LABEL: {
-        APEX_TRY_JIT_LOOP();
+        SINTER_TRY_JIT_LOOP();
         int target = ip->operands[0];            // jump target address
         du64 a = {.u = regs[ip->operands[1]]};   // reinterpret left operand as double via union
         du64 b = {.u = regs[ip->operands[2]]};   // reinterpret right operand as double via union
@@ -835,7 +835,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
         ip++; goto *dispatch_table[ip->opcode];  // fall through to next instruction
     }
     OP_JUMP_IF_NEQ_NUM_LABEL: {
-        APEX_TRY_JIT_LOOP();
+        SINTER_TRY_JIT_LOOP();
         int target = ip->operands[0];            // jump target address
         du64 a = {.u = regs[ip->operands[1]]};   // reinterpret left operand as double via union
         du64 b = {.u = regs[ip->operands[2]]};   // reinterpret right operand as double via union
@@ -846,7 +846,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
         ip++; goto *dispatch_table[ip->opcode];  // fall through to next instruction
     }
     OP_JUMP_IF_LT_LABEL: {
-        APEX_TRY_JIT_LOOP();
+        SINTER_TRY_JIT_LOOP();
         int target = ip->operands[0];            // jump target address
         du64 a = {.u = regs[ip->operands[1]]};   // reinterpret left operand as double via union
         du64 b = {.u = regs[ip->operands[2]]};   // reinterpret right operand as double via union
@@ -857,7 +857,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
         ip++; goto *dispatch_table[ip->opcode];  // fall through
     }
     OP_JUMP_IF_LTE_LABEL: {
-        APEX_TRY_JIT_LOOP();
+        SINTER_TRY_JIT_LOOP();
         int target = ip->operands[0];            // jump target address
         du64 a = {.u = regs[ip->operands[1]]};   // reinterpret left operand as double via union
         du64 b = {.u = regs[ip->operands[2]]};   // reinterpret right operand as double via union
@@ -868,7 +868,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
         ip++; goto *dispatch_table[ip->opcode];  // fall through
     }
     OP_JUMP_IF_GT_LABEL: {
-        APEX_TRY_JIT_LOOP();
+        SINTER_TRY_JIT_LOOP();
         int target = ip->operands[0];            // jump target address
         du64 a = {.u = regs[ip->operands[1]]};   // reinterpret left operand as double via union
         du64 b = {.u = regs[ip->operands[2]]};   // reinterpret right operand as double via union
@@ -879,7 +879,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
         ip++; goto *dispatch_table[ip->opcode];  // fall through
     }
     OP_JUMP_IF_GTE_LABEL: {
-        APEX_TRY_JIT_LOOP();
+        SINTER_TRY_JIT_LOOP();
         int target = ip->operands[0];            // jump target address
         du64 a = {.u = regs[ip->operands[1]]};   // reinterpret left operand as double via union
         du64 b = {.u = regs[ip->operands[2]]};   // reinterpret right operand as double via union
@@ -890,7 +890,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
         ip++; goto *dispatch_table[ip->opcode];  // fall through
     }
     OP_JUMP_IF_EQ_IMM_LABEL: {
-        APEX_TRY_JIT_LOOP();
+        SINTER_TRY_JIT_LOOP();
         int target = ip->operands[0];            // jump target address
         du64 a = {.u = regs[ip->operands[1]]};   // reinterpret left operand as double via union
         double imm = (double)ip->operands[2];    // immediate as double
@@ -901,7 +901,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
         ip++; goto *dispatch_table[ip->opcode];  // fall through
     }
     OP_JUMP_IF_NEQ_IMM_LABEL: {
-        APEX_TRY_JIT_LOOP();
+        SINTER_TRY_JIT_LOOP();
         int target = ip->operands[0];            // jump target address
         du64 a = {.u = regs[ip->operands[1]]};   // reinterpret left operand as double via union
         double imm = (double)ip->operands[2];    // immediate as double
@@ -912,7 +912,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
         ip++; goto *dispatch_table[ip->opcode];  // fall through
     }
     OP_JUMP_IF_LT_IMM_LABEL: {
-        APEX_TRY_JIT_LOOP();
+        SINTER_TRY_JIT_LOOP();
         int target = ip->operands[0];            // jump target address
         du64 a = {.u = regs[ip->operands[1]]};   // reinterpret left operand as double via union
         double imm = (double)ip->operands[2];    // immediate as double
@@ -923,7 +923,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
         ip++; goto *dispatch_table[ip->opcode];  // fall through
     }
     OP_JUMP_IF_GT_IMM_LABEL: {
-        APEX_TRY_JIT_LOOP();
+        SINTER_TRY_JIT_LOOP();
         int target = ip->operands[0];            // jump target address
         du64 a = {.u = regs[ip->operands[1]]};   // reinterpret left operand as double via union
         double imm = (double)ip->operands[2];    // immediate as double
@@ -934,7 +934,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
         ip++; goto *dispatch_table[ip->opcode];  // fall through
     }
     OP_JUMP_IF_LTE_IMM_LABEL: {
-        APEX_TRY_JIT_LOOP();
+        SINTER_TRY_JIT_LOOP();
         int target = ip->operands[0];            // jump target address
         du64 a = {.u = regs[ip->operands[1]]};   // reinterpret left operand as double via union
         double imm = (double)ip->operands[2];    // immediate as double
@@ -945,7 +945,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
         ip++; goto *dispatch_table[ip->opcode];  // fall through
     }
     OP_JUMP_IF_GTE_IMM_LABEL: {
-        APEX_TRY_JIT_LOOP();
+        SINTER_TRY_JIT_LOOP();
         int target = ip->operands[0];            // jump target address
         du64 a = {.u = regs[ip->operands[1]]};   // reinterpret left operand as double via union
         double imm = (double)ip->operands[2];    // immediate as double
@@ -957,7 +957,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
     }
 
     OP_JUMP_IF_NONE_LABEL: {
-        APEX_TRY_JIT_LOOP();
+        SINTER_TRY_JIT_LOOP();
         int target = ip->operands[0];                    // jump target address
         Value v = regs[ip->operands[1]];                 // operand register
         if (v == MAKE_NONE()) {                          // single 64-bit compare, no type dispatch
@@ -967,7 +967,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
         ip++; goto *dispatch_table[ip->opcode];          // fall through
     }
     OP_JUMP_IF_NOT_NONE_LABEL: {
-        APEX_TRY_JIT_LOOP();
+        SINTER_TRY_JIT_LOOP();
         int target = ip->operands[0];                    // jump target address
         Value v = regs[ip->operands[1]];                 // operand register
         if (v != MAKE_NONE()) {                          // single 64-bit compare, no type dispatch
@@ -1031,7 +1031,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
         ip++; goto *dispatch_table[ip->opcode];    // no match, continue to next check
     }
     OP_JUMP_TABLE_LABEL: {
-        APEX_TRY_JIT_LOOP();
+        SINTER_TRY_JIT_LOOP();
         int subj_reg  = ip->operands[0];               // register holding the subject
         int min_val   = ip->operands[1];               // lowest case value
         int table_idx = ip->operands[2];               // constant pool index
@@ -1239,7 +1239,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
         ip++; goto *dispatch_table[ip->opcode];  // advance to next instruction
     }
     OP_FOR_NEXT_LABEL: {
-        APEX_TRY_JIT_LOOP();
+        SINTER_TRY_JIT_LOOP();
         int var_reg = ip->operands[0];          // loop variable register
         int end_or_size_reg = ip->operands[1];  // exit address when flag_or_exit == 0
         int flag_or_exit = ip->operands[2];     // 0 for numeric for, other for generic for
@@ -1262,7 +1262,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
         }
     }
     OP_FOR_NEXT_LOOP_LABEL: {
-        APEX_TRY_JIT_LOOP();
+        SINTER_TRY_JIT_LOOP();
         int var_reg = ip->operands[0];          // loop variable register
         int loop_addr = ip->operands[1];        // body start (back-edge target)
         double c = vm->iterator_stack[vm->iterator_depth].index;   // current index
@@ -1308,7 +1308,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
         goto *dispatch_table[ip->opcode];        // dispatch next instruction
     }
     OP_TABLE_ITER_NEXT_LABEL: {
-        APEX_TRY_JIT_LOOP();
+        SINTER_TRY_JIT_LOOP();
         int var_reg = ip->operands[0];           // register to store the key
         int exit_addr = ip->operands[2];         // address to jump when iteration ends
         TableIterState* iter = &vm->table_iters[vm->table_iter_depth];  // get current iterator state
@@ -1725,7 +1725,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
         Value val = vm->registers[val_reg];                 // fetch value to append
         if (table->array_part == NULL) {                    // lazy init of array part
             table->array_capacity = TABLE_ARRAY_INIT;       // set initial capacity
-            table->array_part = apex_array_alloc(TABLE_ARRAY_INIT);  // allocate array (uninitialized)
+            table->array_part = sinter_array_alloc(TABLE_ARRAY_INIT);  // allocate array (uninitialized)
             for (int i = 0; i < TABLE_ARRAY_INIT; i++) {
                 table->array_part[i] = MAKE_NONE();         // fill with none (empty slot marker)
             }
@@ -1924,7 +1924,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
         int func_idx = ip->operands[1];           // function index in chunk->functions[]
         int arg_count = ip->operands[2];          // number of arguments
         int dest_reg  = ip->operands[0];          // dest register for return value
-#if APEX_JIT_ENABLED
+#if SINTER_JIT_ENABLED
         if (vm->jit && arg_count <= JIT_MAX_CALL_ARITY &&    // stub covers up to eight args
             jit_has_native(vm->jit, func_idx) &&
             chunk->functions[func_idx].arity == arg_count) { // convention needs exact arity
@@ -2027,7 +2027,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
         }
         int func_idx = ip->operands[1];              // function index
         int dest_reg = ip->operands[0];              // dest register for return value
-#if APEX_JIT_ENABLED
+#if SINTER_JIT_ENABLED
         if (vm->jit && jit_has_native(vm->jit, func_idx)) {
             double r = jit_call_0(vm->jit, func_idx);
             value_decref(regs[dest_reg]);
@@ -2074,7 +2074,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
         int func_idx = ip->operands[1];              // function index
         int dest_reg = ip->operands[0];              // dest register for return value
         int arg_reg = ip->operands[2];               // register holding the single argument
-#if APEX_JIT_ENABLED
+#if SINTER_JIT_ENABLED
         if (vm->jit && jit_has_native(vm->jit, func_idx)) {
             Value av = regs[arg_reg];
             if (IS_NUMBER(av)) {
@@ -2132,7 +2132,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
         int dest_reg = ip->operands[0];              // dest register for return value
         int arg1_reg = ip->operands[2];              // register holding first argument
         int arg2_reg = arg1_reg + 1;                 // second argument is in the next register
-#if APEX_JIT_ENABLED
+#if SINTER_JIT_ENABLED
         if (vm->jit && jit_has_native(vm->jit, func_idx)) {
             Value a1 = regs[arg1_reg], a2 = regs[arg2_reg];
             if (IS_NUMBER(a1) && IS_NUMBER(a2)) {
@@ -2578,7 +2578,7 @@ void vm_asm_ic_set_slow(VM* vm, Table* table, StringObject* key_str, TableConstI
 void vm_asm_table_append(Table* table, Value val) {
     if (table->array_part == NULL) {                   // lazy init of the array part
         table->array_capacity = TABLE_ARRAY_INIT;
-        table->array_part = apex_array_alloc(TABLE_ARRAY_INIT);
+        table->array_part = sinter_array_alloc(TABLE_ARRAY_INIT);
         for (int i = 0; i < TABLE_ARRAY_INIT; i++) {
             table->array_part[i] = MAKE_NONE();        // fill with the empty marker
         }

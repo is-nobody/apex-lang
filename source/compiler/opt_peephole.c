@@ -1,6 +1,6 @@
 // source/compiler/opt_peephole.c
 // Peephole instruction fusion for adjacent bytecode pairs
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "codegen_internal.h"
@@ -248,7 +248,7 @@ int try_peephole_fuse(CodeGenerator* cg, Instruction* inst) {
             case OP_ADD_IMM: r = (double)k + (double)m; break;
             case OP_SUB_IMM: r = (double)k - (double)m; break;
             case OP_MUL_IMM: r = (double)k * (double)m; break;
-            case OP_DIV_IMM: if (m == 0) ok = false; else r = apex_fold_divide((double)k, (double)m); break;
+            case OP_DIV_IMM: if (m == 0) ok = false; else r = sinter_fold_divide((double)k, (double)m); break;
             case OP_MOD_IMM: if (m == 0) ok = false; else r = fmod((double)k, (double)m); break;
             default: ok = false; break;
         }

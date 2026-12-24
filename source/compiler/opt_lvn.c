@@ -1,6 +1,6 @@
 // source/compiler/opt_lvn.c
 // Local value numbering cache for arithmetic results
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "codegen_internal.h"

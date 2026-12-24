@@ -1,6 +1,6 @@
 // source/jit/x86-64/x86_64_linux.c
-// Implementation of SysV x86-64 ABI backend for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of SysV x86-64 ABI backend for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "x86_64_common.h"

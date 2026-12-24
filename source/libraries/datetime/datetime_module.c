@@ -1,6 +1,6 @@
 // source/libraries/datetime/datetime_module.c
-// Implementation of Datetime Module for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Datetime Module for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "datetime_module.h"
@@ -497,8 +497,8 @@ bool datetime_call_builtin(VM* vm, const char* name, int arg_count, Value* args,
 
         // bound |n| before any (long long) cast. 1e10 is ~10000x the largest
         // offset that can still land inside [1, 9999]
-        #define APEX_DT_OFFSET_MAX 1.0e10
-        if (!(n >= -APEX_DT_OFFSET_MAX && n <= APEX_DT_OFFSET_MAX)) {
+        #define SINTER_DT_OFFSET_MAX 1.0e10
+        if (!(n >= -SINTER_DT_OFFSET_MAX && n <= SINTER_DT_OFFSET_MAX)) {
             *result = MAKE_NONE();
             return true;
         }
@@ -536,7 +536,7 @@ bool datetime_call_builtin(VM* vm, const char* name, int arg_count, Value* args,
             *result = build_dt_table(vm, y, mo, d, h, mi, s, ms, wd);
             return true;                                            // builtin handled
         }
-        #undef APEX_DT_OFFSET_MAX
+        #undef SINTER_DT_OFFSET_MAX
         // year/month path landed here: recompute weekday from the adjusted y/m/d
         long long days = days_from_civil(y, mo, d);
         long long w = (4 + days) % 7;

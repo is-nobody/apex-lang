@@ -1,6 +1,6 @@
 // source/libraries/sys/sys_module.h
-// Implementation of Sys Module for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Sys Module for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #ifndef SYS_MODULE_H

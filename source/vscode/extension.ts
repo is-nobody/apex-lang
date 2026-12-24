@@ -1,6 +1,6 @@
 // source/vscode/extension.ts
-// Implementation of VS Code extension for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of VS Code extension for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 import * as vscode from 'vscode';  // `npx @vscode/vsce package` for build .vsix
@@ -27,27 +27,27 @@ const libDocs: Record<string, string> = {
 // extension activation entry point
 export function activate(context: vscode.ExtensionContext): void {
     // run current file using an integrated terminal
-    const runFile = vscode.commands.registerCommand('apex.runFile', async (): Promise<void> => {
+    const runFile = vscode.commands.registerCommand('sinter.runFile', async (): Promise<void> => {
         const editor = vscode.window.activeTextEditor;                // get active editor
-        if (!editor || editor.document.languageId !== 'apex') {       // check if apex file is open
-            vscode.window.showErrorMessage('No Apex file is open');   // show error message
+        if (!editor || editor.document.languageId !== 'sinter') {       // check if sinter file is open
+            vscode.window.showErrorMessage('No Sinter file is open');   // show error message
             return;
         }
 
         const filePath = editor.document.uri.fsPath;          // get absolute file path
         await editor.document.save();                         // save document before running
 
-        let terminal = vscode.window.terminals.find((t: vscode.Terminal) => t.name === 'Apex');   // find existing apex terminal
+        let terminal = vscode.window.terminals.find((t: vscode.Terminal) => t.name === 'Sinter');   // find existing sinter terminal
         if (!terminal) {                                      // terminal doesn't exist yet
-            terminal = vscode.window.createTerminal('Apex');  // create new terminal named Apex
+            terminal = vscode.window.createTerminal('Sinter');  // create new terminal named Sinter
         }
         
         terminal.show();                                      // bring terminal to front
-        terminal.sendText(`apex "${filePath}"`);              // execute apex interpreter on current file
+        terminal.sendText(`sinter "${filePath}"`);              // execute sinter interpreter on current file
     });
 
     // hover provider for documentation and type hints
-    const hover = vscode.languages.registerHoverProvider('apex', {
+    const hover = vscode.languages.registerHoverProvider('sinter', {
         provideHover(document: vscode.TextDocument, position: vscode.Position): vscode.Hover | null {   // called when user hovers over text
             const range = document.getWordRangeAtPosition(position);  // get simple word range at cursor
             const fullRange = document.getWordRangeAtPosition(position, /[a-zA-Z0-9_.]+/);  // get extended range with dots
@@ -57,29 +57,29 @@ export function activate(context: vscode.ExtensionContext): void {
 
             // documentation dictionary for keywords and language constructs
             const docs: Record<string, string> = {
-                'function': 'Declares a function.\n\n```apex\nfunction name(params)\n    // code\n    return value\n```',
-                'if': 'Conditional statement.\n\n```apex\nif condition\n    // code\nelse if other_condition\n    // code\nelse\n    // code\n```',
+                'function': 'Declares a function.\n\n```sinter\nfunction name(params)\n    // code\n    return value\n```',
+                'if': 'Conditional statement.\n\n```sinter\nif condition\n    // code\nelse if other_condition\n    // code\nelse\n    // code\n```',
                 'else': 'Default branch in conditional statements.',
-                'for': 'Numeric, table, and conditional loops.\n\n```apex\n// Numeric loop\nfor i = 1, 10\nfor i = 10, 1, -1\n\n// Table loop\nfor value in my_table\n\n// Conditional loop\nfor x < 10\n```',
-                'match': 'Constant pattern matching statement.\n\n```apex\nmatch variable\n    case 404\n        // code\n    case "error"\n        // code\n    case true\n        // code\n    case none\n        // code\n    case\n        // default branch\n```',
-                'case': 'Pattern branch inside match statement.\n\n```apex\nmatch value\n    case 1\n        // matched 1\n    case "text"\n        // matched "text"\n    case\n        // default\n```',
+                'for': 'Numeric, table, and conditional loops.\n\n```sinter\n// Numeric loop\nfor i = 1, 10\nfor i = 10, 1, -1\n\n// Table loop\nfor value in my_table\n\n// Conditional loop\nfor x < 10\n```',
+                'match': 'Constant pattern matching statement.\n\n```sinter\nmatch variable\n    case 404\n        // code\n    case "error"\n        // code\n    case true\n        // code\n    case none\n        // code\n    case\n        // default branch\n```',
+                'case': 'Pattern branch inside match statement.\n\n```sinter\nmatch value\n    case 1\n        // matched 1\n    case "text"\n        // matched "text"\n    case\n        // default\n```',
                 'return': 'Returns a value from a function.',
                 'break': 'Exits the current loop immediately.',
                 'continue': 'Skips the rest of the current loop iteration.',
-                'import': 'Imports a file or library.\n\n```apex\nimport os\nimport utils/math.apex\n```',
-                'as': 'Creates an alias for an imported file module.\n\n```apex\nimport utils/math.apex as math_utils\nmath_utils.power(2, 3)\n```\n\nCannot be used with built-in modules.',
-                'constant': 'Declares a constant variable that cannot be reassigned.\n\n```apex\nconstant name = "Apex"\n```',
-                'in': 'Keyword for table iteration in for loops.\n\n```apex\nfor value in table\n    os.output(value)\n```',
-                'async': 'Marks a function as asynchronous. Calling it does not run the body — the call returns a future.\n\n```apex\nasync function add(a, b)\n    return a + b\n```',
-                'await': 'Runs an async function body (if not started yet) and gives the result. Works inside `async function` or at top level.\n\n```apex\nresult = await add(2, 3)  // 5\nvalue = await 42          // 42\n```',
+                'import': 'Imports a file or library.\n\n```sinter\nimport os\nimport utils/math.sinter\n```',
+                'as': 'Creates an alias for an imported file module.\n\n```sinter\nimport utils/math.sinter as math_utils\nmath_utils.power(2, 3)\n```\n\nCannot be used with built-in modules.',
+                'constant': 'Declares a constant variable that cannot be reassigned.\n\n```sinter\nconstant name = "Sinter"\n```',
+                'in': 'Keyword for table iteration in for loops.\n\n```sinter\nfor value in table\n    os.output(value)\n```',
+                'async': 'Marks a function as asynchronous. Calling it does not run the body — the call returns a future.\n\n```sinter\nasync function add(a, b)\n    return a + b\n```',
+                'await': 'Runs an async function body (if not started yet) and gives the result. Works inside `async function` or at top level.\n\n```sinter\nresult = await add(2, 3)  // 5\nvalue = await 42          // 42\n```',
                 'and': 'Logical AND operator.',
                 'or': 'Logical OR operator.',
                 'none': 'Represents the absence of a value.',
                 'true': 'Boolean literal — true.',
                 'false': 'Boolean literal — false.',
-                'number': 'Converts a value to a number.\n\n```apex\nnumber("42")  // 42\n```',
-                'string': 'Converts a value to a string.\n\n```apex\nstring(42)  // "42"\n```',
-                'type': 'Returns the type name of a value as a string.\n\n```apex\ntype(10)  // "number"\n```',
+                'number': 'Converts a value to a number.\n\n```sinter\nnumber("42")  // 42\n```',
+                'string': 'Converts a value to a string.\n\n```sinter\nstring(42)  // "42"\n```',
+                'type': 'Returns the type name of a value as a string.\n\n```sinter\ntype(10)  // "number"\n```',
 
                 ...libDocs                                  // merge library documentation
             };
@@ -96,9 +96,9 @@ export function activate(context: vscode.ExtensionContext): void {
         }
     });
 
-    const completion = vscode.languages.registerCompletionItemProvider('apex', {
+    const completion = vscode.languages.registerCompletionItemProvider('sinter', {
         provideCompletionItems(): vscode.CompletionItem[] {   // called when user triggers autocomplete
-            const keywords: string[] = [             // apex language keywords
+            const keywords: string[] = [             // sinter language keywords
                 'function', 'if', 'else', 'for', 'in', 'break',
                 'continue', 'return', 'import', 'constant', 'and', 'or',
                 'match', 'case',
@@ -137,7 +137,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
                 'sys.platform',  'sys.architecture',
                 'sys.host',              'sys.user',
-                'sys.home',      'sys.apex_version',
+                'sys.home',      'sys.sinter_version',
                 'sys.executable', 'sys.environment',
                 'sys.disk',              'sys.temp',
                 'sys.is_terminal', 'sys.process_id',
@@ -245,7 +245,7 @@ export function activate(context: vscode.ExtensionContext): void {
     });
 
     // document symbols for outline view
-    const symbols = vscode.languages.registerDocumentSymbolProvider('apex', {
+    const symbols = vscode.languages.registerDocumentSymbolProvider('sinter', {
         provideDocumentSymbols(document: vscode.TextDocument): vscode.DocumentSymbol[] {   // called to build outline view
             const result: vscode.DocumentSymbol[] = [];        // array to hold symbol items
             const text = document.getText();                   // get entire document text

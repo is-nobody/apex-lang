@@ -1,6 +1,6 @@
 // source/jit/x86-64/x86_64_windows.c
-// Implementation of Microsoft x64 (Win64) ABI backend for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Microsoft x64 (Win64) ABI backend for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "x86_64_common.h"

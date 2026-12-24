@@ -1,6 +1,6 @@
 // source/jit/x86-64/x86_64_pool.c
 // Shared helper/constant pool for the x86-64 JIT backend
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "x86_64_emit_internal.h"

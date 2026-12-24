@@ -1,6 +1,6 @@
 // source/compiler/codegen.c
 // Codegen entry point, chunk emission, top-level API
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "codegen.h"
@@ -200,7 +200,7 @@ bool codegen_generate(CodeGenerator* cg, ASTNode* ast) {
     if (!cg || !ast) return false;                                           // validate
 
     cg->ast_root = ast;                                                      // expose AST for pre-passes
-    bytecode_add_function(cg->chunk, "__entry-apex__", 0);                   // add entry function
+    bytecode_add_function(cg->chunk, "__entry-sinter__", 0);                   // add entry function
     cg->current_function = 0;                                                // set current function
     cg->current_function = 0;                                                // set current function
     preregister_functions(cg, ast, NULL);                                    // pre-register all fns so forward calls resolve

@@ -1,6 +1,6 @@
 // main.c
-// Implementation of Main Entry Point for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Main Entry Point for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include <stdio.h>
@@ -38,7 +38,7 @@
 #include "commands.h"
 #include "loader.h"
 
-#define MARKER "__APEX_BIN_PAYLOAD__"  // magic marker identifying embedded payload in binary
+#define MARKER "__SINTER_BIN_PAYLOAD__"  // magic marker identifying embedded payload in binary
 
 // switches windows console to utf-8 and disables \n -> \r\n translation on stdout/stderr
 static void setup_utf8_console(void) {
@@ -74,7 +74,7 @@ static uint32_t read_u32_from_file(FILE* f) {
            ((uint32_t)buf[3] << 24);
 }
 
-// extracts and executes embedded bytecode from a compiled apex binary
+// extracts and executes embedded bytecode from a compiled sinter binary
 static int execute_embedded_bytecode(int argc, char** argv) {
     char exe_path[4096];                         // buffer for executable path
 #ifdef _WIN32
@@ -163,10 +163,10 @@ static int execute_embedded_bytecode(int argc, char** argv) {
     // generate a name ourselves and claim it atomically with CREATE_NEW
     HANDLE h = INVALID_HANDLE_VALUE;                        // exclusive handle to the temp file
     for (int attempt = 0; attempt < 64; attempt++) {        // retry on name collision
-        static LONG s_apex_temp_counter = 0;                // process-wide, incremented atomically
-        LONG counter = InterlockedIncrement(&s_apex_temp_counter);
+        static LONG s_sinter_temp_counter = 0;                // process-wide, incremented atomically
+        LONG counter = InterlockedIncrement(&s_sinter_temp_counter);
         snprintf(temp_path, sizeof(temp_path),
-                 "%s\\apex_bytecode_%lu_%llu_%ld.apexc",
+                 "%s\\sinter_bytecode_%lu_%llu_%ld.sinterc",
                  temp_base,
                  (unsigned long)GetCurrentProcessId(),
                  (unsigned long long)GetTickCount64(),
@@ -203,7 +203,7 @@ static int execute_embedded_bytecode(int argc, char** argv) {
 #else
     // mkstemp atomically creates the file with mode 0600 and a random suffix,
     // so no other process can pre-plant a symlink at the resulting path
-    snprintf(temp_path, sizeof(temp_path), "/tmp/apex_bytecode_XXXXXX");  // template for mkstemp
+    snprintf(temp_path, sizeof(temp_path), "/tmp/sinter_bytecode_XXXXXX");  // template for mkstemp
     int fd = mkstemp(temp_path);                    // atomically create and open the temp file
     if (fd == -1) {                                 // failed to create the temp file
         free(payload);
@@ -327,7 +327,7 @@ static bool has_extension(const char* filename, const char* ext) {
 int main(int argc, char** argv) {
     setup_allocator();
 #ifdef _WIN32
-    // a gui-subsystem build produced by "apex build" for a ui script has no console of its own
+    // a gui-subsystem build produced by "sinter build" for a ui script has no console of its own
     if (GetConsoleWindow() == NULL) {
         if (AttachConsole(ATTACH_PARENT_PROCESS)) {
             FILE* fp;
@@ -369,7 +369,7 @@ int main(int argc, char** argv) {
         const char* filename = argv[1];            // get filename
         int exit_code = -1;                        // reset per-call exit code
 
-        if (has_extension(filename, ".apexc")) {   // check if bytecode file
+        if (has_extension(filename, ".sinterc")) {   // check if bytecode file
             result = execute_bytecode_file(filename, argc, argv, true, &exit_code) ? 0 : 1;  // execute bytecode
         } else {
             result = execute_source(filename, filename, argc, argv, true, &exit_code) ? 0 : 1;  // execute source

@@ -1,6 +1,6 @@
 // source/libraries/table/table_module.h
-// Implementation of Table Module for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Table Module for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #ifndef TABLE_MODULE_H

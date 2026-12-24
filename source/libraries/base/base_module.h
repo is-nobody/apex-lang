@@ -1,6 +1,6 @@
 // source/libraries/base/base_module.h
-// Implementation of Base Module for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Base Module for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #ifndef BASE_MODULE_H

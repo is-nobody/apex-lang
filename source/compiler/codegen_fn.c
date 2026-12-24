@@ -1,6 +1,6 @@
 // source/compiler/codegen_fn.c
 // Function declaration codegen: frame setup, locals pre-declaration, prologue
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "codegen_internal.h"

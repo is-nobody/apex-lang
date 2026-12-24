@@ -1,6 +1,6 @@
 // source/compiler/codegen_match.c
 // Match statement codegen with fused constant checks
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "codegen_internal.h"

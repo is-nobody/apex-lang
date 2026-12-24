@@ -1,6 +1,6 @@
 // source/compiler/codegen_expr.c
 // Expression codegen (dispatch, literals, calls, tables, string interp)
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "codegen_internal.h"
@@ -690,7 +690,7 @@ int codegen_expression_into(CodeGenerator* cg, ASTNode* node, int dest_hint) {
     // iv strength reduction: substitute `loop_var OP c` with its accumulator
     if (cg->iv_reduce.loop_var && node->type == AST_BINARY &&
         node->binary.left && node->binary.right) {
-        ApexTokenType bop = node->binary.op;
+        SinterTokenType bop = node->binary.op;
         Opcode red = (bop == TOKEN_STAR) ? OP_MUL :
                      (bop == TOKEN_PLUS) ? OP_ADD : OP_MOVE;
         if (red != OP_MOVE) {
@@ -817,7 +817,7 @@ int codegen_expression_into(CodeGenerator* cg, ASTNode* node, int dest_hint) {
 
             // algebraic identities (run AFTER constant folding)
             {
-                ApexTokenType bop = node->binary.op;
+                SinterTokenType bop = node->binary.op;
                 double lv, rv;
                 bool lconst = try_fold_number(cg, node->binary.left,  &lv);
                 bool rconst = try_fold_number(cg, node->binary.right, &rv);

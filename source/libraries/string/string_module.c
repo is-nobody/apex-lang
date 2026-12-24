@@ -1,6 +1,6 @@
 // source/libraries/string/string_module.c
-// Implementation of String Module for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of String Module for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "string_module.h"

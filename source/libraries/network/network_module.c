@@ -1,6 +1,6 @@
 // source/libraries/network/network_module.c
-// Implementation of Network Module for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Network Module for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "network_module.h"
@@ -49,15 +49,15 @@
 
 #ifdef _WIN32
 typedef int socklen_t;                                // windows socklen compat
-typedef SOCKET ApexSocket;                            // windows socket handle
-#define APEX_INVALID_SOCKET INVALID_SOCKET            // invalid handle value
-#define apex_closesocket(s) closesocket(s)             // windows close
-#define apex_socket_error WSAGetLastError()             // wsa error code
+typedef SOCKET SinterSocket;                            // windows socket handle
+#define SINTER_INVALID_SOCKET INVALID_SOCKET            // invalid handle value
+#define sinter_closesocket(s) closesocket(s)             // windows close
+#define sinter_socket_error WSAGetLastError()             // wsa error code
 #else
-typedef int ApexSocket;                               // posix descriptor
-#define APEX_INVALID_SOCKET (-1)                       // invalid descriptor value
-#define apex_closesocket(s) close(s)                   // posix close
-#define apex_socket_error errno                        // errno translation
+typedef int SinterSocket;                               // posix descriptor
+#define SINTER_INVALID_SOCKET (-1)                       // invalid descriptor value
+#define sinter_closesocket(s) close(s)                   // posix close
+#define sinter_socket_error errno                        // errno translation
 #endif
 
 // one-time winsock startup guard
@@ -880,7 +880,7 @@ static bool x509_ec_pubkey(const unsigned char* der, size_t der_len,
 
 // active tls session state
 typedef struct {
-    ApexSocket sock;                                           // underlying socket
+    SinterSocket sock;                                           // underlying socket
     unsigned char client_write_key[16];                        // outbound gcm key
     unsigned char server_write_key[16];                        // inbound gcm key
     unsigned char client_write_iv[4];                          // outbound implicit iv
@@ -898,7 +898,7 @@ typedef struct {
 static int g_net_timeout = NET_DEFAULT_TIMEOUT;                // shared timeout
 
 // reads exactly n bytes from the socket with a deadline
-static bool sock_read_exact(ApexSocket s, unsigned char* buf, size_t n, int timeout_s) {
+static bool sock_read_exact(SinterSocket s, unsigned char* buf, size_t n, int timeout_s) {
     size_t got = 0;                                            // bytes so far
     while (got < n) {                                           // until complete
         fd_set fds;                                             // wait set
@@ -917,7 +917,7 @@ static bool sock_read_exact(ApexSocket s, unsigned char* buf, size_t n, int time
 }
 
 // writes exactly n bytes to the socket
-static bool sock_write_all(ApexSocket s, const unsigned char* buf, size_t n, int timeout_s) {
+static bool sock_write_all(SinterSocket s, const unsigned char* buf, size_t n, int timeout_s) {
     size_t sent = 0;                                           // bytes sent
     while (sent < n) {                                          // until complete
         fd_set fds;                                             // wait set
@@ -1532,7 +1532,7 @@ static void tls_close(TlsSession* s) {
     } else {                                                      // still plaintext
         tls_write_plain_record(s, 0x15, alert, 2);               // plaintext alert
     }
-    apex_closesocket(s->sock);                                   // close socket
+    sinter_closesocket(s->sock);                                   // close socket
     free(s->pending);                                            // free buffer
 }
 
@@ -1583,7 +1583,7 @@ static bool net_parse_url(const char* url, NetUrl* out) {
 }
 
 // opens a tcp connection to host:port with timeout; returns socket
-static ApexSocket net_connect(const char* host, int port, int timeout_s) {
+static SinterSocket net_connect(const char* host, int port, int timeout_s) {
     ensure_netsock();                                            // winsock up
     struct addrinfo hints;                                       // query hints
     memset(&hints, 0, sizeof(hints));                            // zero
@@ -1593,11 +1593,11 @@ static ApexSocket net_connect(const char* host, int port, int timeout_s) {
     char port_str[8];                                            // port text
     snprintf(port_str, sizeof(port_str), "%d", port);            // format
     struct addrinfo* list = NULL;                                // results
-    if (getaddrinfo(host, port_str, &hints, &list) != 0) return APEX_INVALID_SOCKET;  // dns fail
-    ApexSocket s = APEX_INVALID_SOCKET;                           // result socket
+    if (getaddrinfo(host, port_str, &hints, &list) != 0) return SINTER_INVALID_SOCKET;  // dns fail
+    SinterSocket s = SINTER_INVALID_SOCKET;                           // result socket
     for (struct addrinfo* ai = list; ai; ai = ai->ai_next) {     // each candidate
         s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);  // create
-        if (s == APEX_INVALID_SOCKET) continue;                  // try next
+        if (s == SINTER_INVALID_SOCKET) continue;                  // try next
         // non-blocking connect with select-based timeout
 #ifdef _WIN32
         unsigned long nonblock = 1;                              // flag value
@@ -1609,12 +1609,12 @@ static ApexSocket net_connect(const char* host, int port, int timeout_s) {
         int rc = connect(s, ai->ai_addr, (socklen_t)ai->ai_addrlen);  // begin connect
         if (rc != 0) {                                           // in progress or failed
 #ifdef _WIN32
-            if (apex_socket_error != WSAEWOULDBLOCK) {           // hard failure
-                apex_closesocket(s); s = APEX_INVALID_SOCKET; continue;
+            if (sinter_socket_error != WSAEWOULDBLOCK) {           // hard failure
+                sinter_closesocket(s); s = SINTER_INVALID_SOCKET; continue;
             }
 #else
             if (errno != EINPROGRESS && errno != EWOULDBLOCK) {  // hard failure
-                apex_closesocket(s); s = APEX_INVALID_SOCKET; continue;
+                sinter_closesocket(s); s = SINTER_INVALID_SOCKET; continue;
             }
 #endif
             fd_set wfds;                                         // write set
@@ -1623,13 +1623,13 @@ static ApexSocket net_connect(const char* host, int port, int timeout_s) {
             struct timeval tv = {timeout_s, 0};                  // budget
             rc = select((int)s + 1, NULL, &wfds, NULL, &tv);     // wait
             if (rc <= 0) {                                       // timeout
-                apex_closesocket(s); s = APEX_INVALID_SOCKET; continue;
+                sinter_closesocket(s); s = SINTER_INVALID_SOCKET; continue;
             }
             int err = 0;                                         // pending error
             socklen_t elen = sizeof(err);                         // size
             getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&err, &elen);  // fetch
             if (err != 0) {                                      // failed
-                apex_closesocket(s); s = APEX_INVALID_SOCKET; continue;
+                sinter_closesocket(s); s = SINTER_INVALID_SOCKET; continue;
             }
         }
         // back to blocking mode
@@ -1657,7 +1657,7 @@ static bool net_build_request(const NetUrl* u, const char* method,
     size_t len = 0;                                              // written bytes
     len += (size_t)snprintf(buf + len, cap - len, "%s %s HTTP/1.1\r\n", method, u->path);  // request line
     len += (size_t)snprintf(buf + len, cap - len, "Host: %s\r\n", u->host);  // host
-    len += (size_t)snprintf(buf + len, cap - len, "User-Agent: apex-lang/network\r\n");  // agent
+    len += (size_t)snprintf(buf + len, cap - len, "User-Agent: sinter-language/network\r\n");  // agent
     len += (size_t)snprintf(buf + len, cap - len, "Accept: */*\r\n");  // accept
     if (body && body_len > 0) {                                  // has body
         len += (size_t)snprintf(buf + len, cap - len, "Content-Length: %zu\r\n", body_len);  // length
@@ -1687,7 +1687,7 @@ typedef struct {
 } NetResponse;
 
 // reads a complete http response from a plain or tls stream
-static bool net_read_response(bool use_tls, TlsSession* tls, ApexSocket sock,
+static bool net_read_response(bool use_tls, TlsSession* tls, SinterSocket sock,
                               NetResponse* resp, int timeout_s) {
     unsigned char* raw = NULL;                                   // whole response
     size_t raw_len = 0, raw_cap = 0;                             // its bounds
@@ -1949,8 +1949,8 @@ static bool net_request(const char* url, const char* method,
     if (timeout_s <= 0) timeout_s = NET_DEFAULT_TIMEOUT;          // default
     NetUrl u;                                                      // parsed url
     if (!net_parse_url(url, &u)) return false;                     // bad url
-    ApexSocket sock = net_connect(u.host, u.port, timeout_s);      // connect
-    if (sock == APEX_INVALID_SOCKET) return false;                  // failed
+    SinterSocket sock = net_connect(u.host, u.port, timeout_s);      // connect
+    if (sock == SINTER_INVALID_SOCKET) return false;                  // failed
     TlsSession tls;                                                 // tls state
     bool use_tls = strcmp(u.scheme, "https") == 0;                 // secure?
     if (use_tls) {                                                  // handshake
@@ -1958,14 +1958,14 @@ static bool net_request(const char* url, const char* method,
         tls.pending = NULL; tls.pending_len = 0;                    // no buffer
         tls.pending_cap = 0; tls.pending_pos = 0;                   // no buffer
         if (!tls_handshake(&tls, u.host, NULL, 0)) {                // handshake
-            apex_closesocket(sock);                                 // close
+            sinter_closesocket(sock);                                 // close
             return false;                                           // failed
         }
     }
     char* req = NULL; size_t req_len = 0;                          // request bytes
     if (!net_build_request(&u, method, body, body_len,              // build
                            header_pairs, pair_count, &req, &req_len)) {
-        if (use_tls) tls_close(&tls); else apex_closesocket(sock);  // cleanup
+        if (use_tls) tls_close(&tls); else sinter_closesocket(sock);  // cleanup
         return false;                                               // failed
     }
     bool sent;                                                      // send result
@@ -1986,11 +1986,11 @@ static bool net_request(const char* url, const char* method,
     }
     free(req);                                                      // release request
     if (!sent) {                                                    // send failed
-        if (use_tls) tls_close(&tls); else apex_closesocket(sock);  // cleanup
+        if (use_tls) tls_close(&tls); else sinter_closesocket(sock);  // cleanup
         return false;                                               // failed
     }
     bool ok = net_read_response(use_tls, use_tls ? &tls : NULL, sock, resp, timeout_s);  // read
-    if (use_tls) tls_close(&tls); else apex_closesocket(sock);      // cleanup
+    if (use_tls) tls_close(&tls); else sinter_closesocket(sock);      // cleanup
     return ok;                                                      // result
 }
 
@@ -2065,7 +2065,7 @@ static bool net_json_encode(Value v, char** out, size_t* out_len) {
         // array-like (positions only) -> json array; else object
         bool is_array = t->hash_count == 0 && t->array_count > 0;   // pure array
         if (t->hash_count == 0 && t->array_count == 0) {           // empty
-            *out = strdup("{}");                                   // object per apex rule
+            *out = strdup("{}");                                   // object per sinter rule
             *out_len = 2;                                          // length
             return true;                                           // done
         }
@@ -2206,29 +2206,29 @@ static int dns_skip_name(const unsigned char* msg, size_t msg_len, size_t pos) {
 
 
 // opens a udp socket to a resolver; returns socket or invalid
-static ApexSocket dns_udp_open(const char* resolver_ip, int timeout_s) {
+static SinterSocket dns_udp_open(const char* resolver_ip, int timeout_s) {
     ensure_netsock();                                              // winsock up
-    ApexSocket s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);       // udp socket
-    if (s == APEX_INVALID_SOCKET) return APEX_INVALID_SOCKET;      // failed
+    SinterSocket s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);       // udp socket
+    if (s == SINTER_INVALID_SOCKET) return SINTER_INVALID_SOCKET;      // failed
     struct sockaddr_in sa;                                         // target
     memset(&sa, 0, sizeof(sa));                                    // zero
     sa.sin_family = AF_INET;                                       // v4
     sa.sin_port = htons(53);                                        // dns port
     sa.sin_addr.s_addr = inet_addr(resolver_ip);                   // resolver
     if (sa.sin_addr.s_addr == INADDR_NONE) {                       // bad ip
-        apex_closesocket(s);                                       // close
-        return APEX_INVALID_SOCKET;                                // failed
+        sinter_closesocket(s);                                       // close
+        return SINTER_INVALID_SOCKET;                                // failed
     }
     (void)timeout_s;                                               // unused for udp send
     if (connect(s, (struct sockaddr*)&sa, sizeof(sa)) != 0) {       // connect udp
-        apex_closesocket(s);                                       // close
-        return APEX_INVALID_SOCKET;                                // failed
+        sinter_closesocket(s);                                       // close
+        return SINTER_INVALID_SOCKET;                                // failed
     }
     return s;                                                      // ready
 }
 
 // performs one udp dns exchange against a resolver; returns response size or -1
-static int dns_exchange_udp(ApexSocket s, const unsigned char* q, size_t q_len,
+static int dns_exchange_udp(SinterSocket s, const unsigned char* q, size_t q_len,
                             unsigned char* out, size_t out_size, int timeout_s) {
     if (send(s, (const char*)q, (int)q_len, 0) != (int)q_len) return -1;  // query out
     fd_set fds;                                                    // wait set
@@ -2426,10 +2426,10 @@ static bool dns_resolve_host(const char* hostname, char ips[][46], int max_ips, 
         // v4 query
         size_t qn = dns_build_query(q, sizeof(q), hostname);        // build
         if (qn > 0) {                                               // built
-            ApexSocket s = dns_udp_open(RESOLVERS[r], 2);           // open
-            if (s != APEX_INVALID_SOCKET) {                          // ready
+            SinterSocket s = dns_udp_open(RESOLVERS[r], 2);           // open
+            if (s != SINTER_INVALID_SOCKET) {                          // ready
                 int rn = dns_exchange_udp(s, q, qn, resp, sizeof(resp), 2);  // exchange
-                apex_closesocket(s);                                // close
+                sinter_closesocket(s);                                // close
                 if (rn > 12) {                                      // got response
                     unsigned rcode = resp[3] & 0x0f;                // rcode
                     if (rcode == 0) {                               // success
@@ -2446,10 +2446,10 @@ static bool dns_resolve_host(const char* hostname, char ips[][46], int max_ips, 
         if (el2 > FALLBACK_BUDGET_MS) break;                        // out of budget
         qn = dns_build_query_aaaa(q, sizeof(q), hostname);          // build
         if (qn > 0 && n < max_ips) {                                // built
-            ApexSocket s = dns_udp_open(RESOLVERS[r], 2);           // open
-            if (s != APEX_INVALID_SOCKET) {                          // ready
+            SinterSocket s = dns_udp_open(RESOLVERS[r], 2);           // open
+            if (s != SINTER_INVALID_SOCKET) {                          // ready
                 int rn = dns_exchange_udp(s, q, qn, resp, sizeof(resp), 2);  // exchange
-                apex_closesocket(s);                                // close
+                sinter_closesocket(s);                                // close
                 if (rn > 12) {                                      // response
                     unsigned rcode2 = resp[3] & 0x0f;              // rcode
                     if (rcode2 == 0) {                              // success
@@ -2470,10 +2470,10 @@ static bool dns_resolve_host(const char* hostname, char ips[][46], int max_ips, 
 static double tcp_probe_ms(const char* host, int port, int timeout_s) {
     struct timespec t0, t1;                                       // timestamps
     clock_gettime(CLOCK_MONOTONIC, &t0);                          // start
-    ApexSocket s = net_connect(host, port, timeout_s);           // connect
+    SinterSocket s = net_connect(host, port, timeout_s);           // connect
     clock_gettime(CLOCK_MONOTONIC, &t1);                          // stop
-    if (s == APEX_INVALID_SOCKET) return -1.0;                    // failed
-    apex_closesocket(s);                                           // close
+    if (s == SINTER_INVALID_SOCKET) return -1.0;                    // failed
+    sinter_closesocket(s);                                           // close
     double ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 +        // seconds
                 (double)(t1.tv_nsec - t0.tv_nsec) / 1000000.0;    // nanoseconds
     return ms;                                                    // latency
@@ -2709,9 +2709,9 @@ static void* net_generic_thread(void* p) {
 // spawn a detached worker thread that runs the blocking task off the main loop
 static void net_spawn_worker(VM* vm, FutureObject* fut, void* (*fn)(void*),
                             void* arg, void (*arg_free)(void*)) {
-    APEX_MUTEX_LOCK(&vm->completion_mutex);                    // reserve a worker slot
+    SINTER_MUTEX_LOCK(&vm->completion_mutex);                    // reserve a worker slot
     vm->pending_workers++;                                     // count pending worker
-    APEX_MUTEX_UNLOCK(&vm->completion_mutex);                  // release lock
+    SINTER_MUTEX_UNLOCK(&vm->completion_mutex);                  // release lock
     bool ok = false;                                             // spawn success flag
 #ifdef _WIN32
     uintptr_t h = _beginthreadex(NULL, 0,                       // windows thread
@@ -2762,7 +2762,7 @@ static bool net_run_async_or_sync(VM* vm, Value (*fn)(void*),
 // streams a response body to a file: reads headers, then writes body bytes
 // to disk chunk by chunk (both identity and chunked transfer); returns true
 // when the body was received completely
-static bool net_stream_to_file(TlsSession* tls, ApexSocket sock, FILE* out, int timeout_s) {
+static bool net_stream_to_file(TlsSession* tls, SinterSocket sock, FILE* out, int timeout_s) {
     bool use_tls = tls != NULL;                                   // encrypted?
     unsigned char buf[NET_CHUNK + 32];                            // raw buffer
     bool header_done = false;                                      // headers parsed
@@ -3119,8 +3119,8 @@ static Value download_kernel(void* p) {
     if (a->timeout_s <= 0) a->timeout_s = NET_DEFAULT_TIMEOUT;   // default
     NetUrl u;                                                     // parsed url
     if (!net_parse_url(a->url, &u)) return MAKE_BOOL(false);      // bad url
-    ApexSocket sock = net_connect(u.host, u.port, a->timeout_s);  // connect
-    if (sock == APEX_INVALID_SOCKET) return MAKE_BOOL(false);     // failed
+    SinterSocket sock = net_connect(u.host, u.port, a->timeout_s);  // connect
+    if (sock == SINTER_INVALID_SOCKET) return MAKE_BOOL(false);     // failed
     TlsSession tls;                                               // tls state
     bool use_tls = strcmp(u.scheme, "https") == 0;                // secure?
     if (use_tls) {                                                // handshake
@@ -3128,13 +3128,13 @@ static Value download_kernel(void* p) {
         tls.pending = NULL; tls.pending_len = 0;                   // no buffer
         tls.pending_cap = 0; tls.pending_pos = 0;                  // no buffer
         if (!tls_handshake(&tls, u.host, NULL, 0)) {               // handshake
-            apex_closesocket(sock);                                // close
+            sinter_closesocket(sock);                                // close
             return MAKE_BOOL(false);                              // failed
         }
     }
     char* req = NULL; size_t req_len = 0;                         // request
     if (!net_build_request(&u, "GET", NULL, 0, NULL, 0, &req, &req_len)) {  // build
-        if (use_tls) tls_close(&tls); else apex_closesocket(sock);  // cleanup
+        if (use_tls) tls_close(&tls); else sinter_closesocket(sock);  // cleanup
         return MAKE_BOOL(false);                                  // failed
     }
     bool sent = use_tls ? tls_send_app(&tls, (const unsigned char*)req, req_len > 16384 ? 16384 : req_len)  // tls send (url fits in one record)
@@ -3149,18 +3149,18 @@ static Value download_kernel(void* p) {
                 // net_parse_url length limits upstream
             }
         }
-        if (use_tls) tls_close(&tls); else apex_closesocket(sock);  // cleanup
+        if (use_tls) tls_close(&tls); else sinter_closesocket(sock);  // cleanup
         if (!sent) return MAKE_BOOL(false);                        // failed
     }
     FILE* out = fopen(a->path, "wb");                             // output file
     if (!out) {                                                    // cannot write
-        if (use_tls) tls_close(&tls); else apex_closesocket(sock);  // cleanup
+        if (use_tls) tls_close(&tls); else sinter_closesocket(sock);  // cleanup
         return MAKE_BOOL(false);                                   // failed
     }
     // stream: read until headers end, then stream body to disk
     bool ok = net_stream_to_file(use_tls ? &tls : NULL, sock, out, a->timeout_s);  // stream
     fclose(out);                                                   // close file
-    if (use_tls) tls_close(&tls); else apex_closesocket(sock);     // cleanup
+    if (use_tls) tls_close(&tls); else sinter_closesocket(sock);     // cleanup
     return MAKE_BOOL(ok);                                          // result
 }
 
@@ -3212,8 +3212,8 @@ static Value upload_kernel(void* p) {
     free(data);                                                    // release file bytes
     NetUrl u;                                                      // parsed url
     if (!net_parse_url(a->url, &u)) { free(body); return MAKE_NONE(); }  // bad url
-    ApexSocket sock = net_connect(u.host, u.port, a->timeout_s);   // connect
-    if (sock == APEX_INVALID_SOCKET) { free(body); return MAKE_NONE(); }  // failed
+    SinterSocket sock = net_connect(u.host, u.port, a->timeout_s);   // connect
+    if (sock == SINTER_INVALID_SOCKET) { free(body); return MAKE_NONE(); }  // failed
     TlsSession tls;                                                // tls state
     bool use_tls = strcmp(u.scheme, "https") == 0;                 // secure?
     if (use_tls) {                                                 // handshake
@@ -3221,7 +3221,7 @@ static Value upload_kernel(void* p) {
         tls.pending = NULL; tls.pending_len = 0;                    // no buffer
         tls.pending_cap = 0; tls.pending_pos = 0;                   // no buffer
         if (!tls_handshake(&tls, u.host, NULL, 0)) {                // handshake
-            apex_closesocket(sock);                                 // close
+            sinter_closesocket(sock);                                 // close
             free(body); return MAKE_NONE();                         // failed
         }
     }
@@ -3233,7 +3233,7 @@ static Value upload_kernel(void* p) {
     if (!net_build_request(&u, "POST", body, body_len,             // build
                            (const char* const*)pairs, 1, &req, &req_len)) {
         free(body);                                                // release
-        if (use_tls) tls_close(&tls); else apex_closesocket(sock);  // cleanup
+        if (use_tls) tls_close(&tls); else sinter_closesocket(sock);  // cleanup
         return MAKE_NONE();                                         // failed
     }
     free(body);                                                     // release body
@@ -3254,13 +3254,13 @@ static Value upload_kernel(void* p) {
     }
     free(req);                                                      // release
     if (!sent) {                                                    // failed
-        if (use_tls) tls_close(&tls); else apex_closesocket(sock);  // cleanup
+        if (use_tls) tls_close(&tls); else sinter_closesocket(sock);  // cleanup
         return MAKE_NONE();                                         // none
     }
     NetResponse resp;                                               // response
     memset(&resp, 0, sizeof(resp));                                // zero
     bool ok = net_read_response(use_tls, use_tls ? &tls : NULL, sock, &resp, a->timeout_s);  // read
-    if (use_tls) tls_close(&tls); else apex_closesocket(sock);      // cleanup
+    if (use_tls) tls_close(&tls); else sinter_closesocket(sock);      // cleanup
     if (!ok) return MAKE_NONE();                                    // failed
     // reuse the table construction from the http kernel by building inline
     Table* t = table_create(8);                                    // result table
@@ -3663,8 +3663,8 @@ bool network_call_builtin(VM* vm, const char* name, int arg_count, Value* args, 
             }
         }
         // fallback: udp connect trick to a public address
-        ApexSocket s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);     // udp socket
-        if (s != APEX_INVALID_SOCKET) {                              // created
+        SinterSocket s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);     // udp socket
+        if (s != SINTER_INVALID_SOCKET) {                              // created
             struct sockaddr_in sa;                                    // target
             memset(&sa, 0, sizeof(sa));                              // zero
             sa.sin_family = AF_INET;                                  // v4
@@ -3677,13 +3677,13 @@ bool network_call_builtin(VM* vm, const char* name, int arg_count, Value* args, 
                     char ip[46] = {0};                                // ip text
                     inet_ntop(AF_INET, &local.sin_addr, ip, sizeof(ip));  // format
                     if (ip[0]) {                                      // got it
-                        apex_closesocket(s);                          // close
+                        sinter_closesocket(s);                          // close
                         *result = make_string_val(vm, ip);          // interned
                         return true;                                 // handled
                     }
                 }
             }
-            apex_closesocket(s);                                      // close
+            sinter_closesocket(s);                                      // close
         }
         *result = MAKE_NONE();                                        // failed
         return true;                                                  // handled

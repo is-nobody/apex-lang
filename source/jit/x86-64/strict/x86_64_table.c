@@ -1,6 +1,6 @@
 // source/jit/x86-64/strict/x86_64_table.c
 // Strict-tier table ops: fast array_part paths and inline walkers
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "x86_64_emit_internal.h"
@@ -11,14 +11,14 @@
 #include "jit_ops.h"
 #include <stddef.h>
 
-#define APEX_SO_HASH_COMPUTED ((int32_t)offsetof(StringObject, hash_computed))
-#define APEX_SO_HASH          ((int32_t)offsetof(StringObject, hash))
-#define APEX_TBL_CAPACITY     ((int32_t)offsetof(Table, capacity))
-#define APEX_TBL_ENTRIES      ((int32_t)offsetof(Table, entries))
-#define APEX_TE_HASH          ((int32_t)offsetof(TableEntry, hash))
-#define APEX_TE_KEY           ((int32_t)offsetof(TableEntry, key))
-#define APEX_TE_VALUE         ((int32_t)offsetof(TableEntry, value))
-#define APEX_TE_NEXT          ((int32_t)offsetof(TableEntry, next))
+#define SINTER_SO_HASH_COMPUTED ((int32_t)offsetof(StringObject, hash_computed))
+#define SINTER_SO_HASH          ((int32_t)offsetof(StringObject, hash))
+#define SINTER_TBL_CAPACITY     ((int32_t)offsetof(Table, capacity))
+#define SINTER_TBL_ENTRIES      ((int32_t)offsetof(Table, entries))
+#define SINTER_TE_HASH          ((int32_t)offsetof(TableEntry, hash))
+#define SINTER_TE_KEY           ((int32_t)offsetof(TableEntry, key))
+#define SINTER_TE_VALUE         ((int32_t)offsetof(TableEntry, value))
+#define SINTER_TE_NEXT          ((int32_t)offsetof(TableEntry, next))
 
 #if !defined(_WIN32) && !defined(_WIN64)                            // only sysv call sites use this
 // loads the vm pointer into an argument register (sysv flavour)
@@ -372,17 +372,17 @@ static void loop_table_get_const(X86LoopBodyState* st) {
 
     x86_emit_clear_high16_rax(cb);                                   // strip tag: rax = Table*
     x86_loop_mov_imm64(st, X86_R11, (uint64_t)(uintptr_t)key_str);   // r11 = key pointer (staged?)
-    x86_emit_movzx_r32_m8(cb, X86_RDX, X86_R11, APEX_SO_HASH_COMPUTED);  // rdx = key->hash_computed
+    x86_emit_movzx_r32_m8(cb, X86_RDX, X86_R11, SINTER_SO_HASH_COMPUTED);  // rdx = key->hash_computed
     x86_emit_test_r32(cb, X86_RDX, X86_RDX);                         // hash already computed?
     size_t jz_slow_hash = emit_jcc32_placeholder(cb, 0x84);          // jz .slow
-    x86_emit_load_r32_base(cb, X86_R8, X86_R11, APEX_SO_HASH);       // r8d = key->hash
-    x86_emit_load_r32_base(cb, X86_RDX, X86_RAX, APEX_TBL_CAPACITY); // edx = capacity
+    x86_emit_load_r32_base(cb, X86_R8, X86_R11, SINTER_SO_HASH);       // r8d = key->hash
+    x86_emit_load_r32_base(cb, X86_RDX, X86_RAX, SINTER_TBL_CAPACITY); // edx = capacity
     emit_u8(cb, 0x8D); emit_u8(cb, 0x72); emit_u8(cb, 0xFF);         // lea esi, [rdx-1]
     x86_emit_test_r32(cb, X86_RSI, X86_RDX);                         // capacity power-of-two?
     size_t jnz_slow_cap = emit_jcc32_placeholder(cb, 0x85);          // jnz .slow
     x86_emit_mov_r64_r64(cb, X86_RDX, X86_R8);                       // rdx = hash
     x86_emit_and_r32(cb, X86_RDX, X86_RSI);                          // bucket = hash & (cap-1)
-    x86_emit_load_r64_base(cb, X86_R9, X86_RAX, APEX_TBL_ENTRIES);   // r9 = entries
+    x86_emit_load_r64_base(cb, X86_R9, X86_RAX, SINTER_TBL_ENTRIES);   // r9 = entries
     x86_emit_test_r64(cb, X86_R9, X86_R9);                           // entries non-null?
     size_t jz_slow_nohash = emit_jcc32_placeholder(cb, 0x84);        // jz .slow
     x86_emit_load_r64_idx8(cb, X86_R10, X86_R9, X86_RDX);            // r10 = entries[bucket]
@@ -390,16 +390,16 @@ static void loop_table_get_const(X86LoopBodyState* st) {
     size_t jz_slow_empty = emit_jcc32_placeholder(cb, 0x84);         // jz .slow
 
     size_t walk_off = cb->len;                                       // .walk label
-    x86_emit_load_r32_base(cb, X86_RDX, X86_R10, APEX_TE_HASH);      // rdx = entry->hash
+    x86_emit_load_r32_base(cb, X86_RDX, X86_R10, SINTER_TE_HASH);      // rdx = entry->hash
     x86_emit_cmp_r32(cb, X86_RDX, X86_R8);                           // hash match?
     size_t jne_next = emit_jcc32_placeholder(cb, 0x85);              // jne .next
-    x86_emit_load_r64_base(cb, X86_RSI, X86_R10, APEX_TE_KEY);       // rsi = entry->key
+    x86_emit_load_r64_base(cb, X86_RSI, X86_R10, SINTER_TE_KEY);       // rsi = entry->key
     x86_emit_clear_high16_rsi(cb);                                   // strip tag
     x86_emit_cmp_r64(cb, X86_RSI, X86_R11);                          // pointer match?
     size_t je_hit = emit_jcc32_placeholder(cb, 0x84);                // je .hit
 
     patch_rel32(cb, jne_next, cb->len);                              // .next:
-    x86_emit_load_r64_base(cb, X86_R10, X86_R10, APEX_TE_NEXT);      // r10 = entry->next
+    x86_emit_load_r64_base(cb, X86_R10, X86_R10, SINTER_TE_NEXT);      // r10 = entry->next
     x86_emit_test_r64(cb, X86_R10, X86_R10);                         // next non-null?
     emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                            // jnz .walk
     { int32_t rel = (int32_t)walk_off - (int32_t)(cb->len + 4);
@@ -430,7 +430,7 @@ static void loop_table_get_const(X86LoopBodyState* st) {
 
     size_t hit_off = cb->len;                                        // .hit:
     patch_rel32(cb, je_hit, hit_off);
-    x86_emit_load_r64_base(cb, X86_RAX, X86_R10, APEX_TE_VALUE);     // rax = entry->value
+    x86_emit_load_r64_base(cb, X86_RAX, X86_R10, SINTER_TE_VALUE);     // rax = entry->value
     // fall through to .store
 
     size_t store_off = cb->len;                                      // .store:
@@ -637,17 +637,17 @@ static void loop_table_set_const(X86LoopBodyState* st) {
 
     x86_emit_clear_high16_rax(cb);                                   // strip tag: rax = Table*
     x86_loop_mov_imm64(st, X86_R11, (uint64_t)(uintptr_t)key_str);   // r11 = key pointer (staged?)
-    x86_emit_movzx_r32_m8(cb, X86_RDX, X86_R11, APEX_SO_HASH_COMPUTED);  // rdx = key->hash_computed
+    x86_emit_movzx_r32_m8(cb, X86_RDX, X86_R11, SINTER_SO_HASH_COMPUTED);  // rdx = key->hash_computed
     x86_emit_test_r32(cb, X86_RDX, X86_RDX);                         // hash already computed?
     size_t jz_slow_hash = emit_jcc32_placeholder(cb, 0x84);          // jz .slow
-    x86_emit_load_r32_base(cb, X86_R8, X86_R11, APEX_SO_HASH);       // r8d = key->hash
-    x86_emit_load_r32_base(cb, X86_RDX, X86_RAX, APEX_TBL_CAPACITY); // edx = capacity
+    x86_emit_load_r32_base(cb, X86_R8, X86_R11, SINTER_SO_HASH);       // r8d = key->hash
+    x86_emit_load_r32_base(cb, X86_RDX, X86_RAX, SINTER_TBL_CAPACITY); // edx = capacity
     emit_u8(cb, 0x8D); emit_u8(cb, 0x72); emit_u8(cb, 0xFF);         // lea esi, [rdx-1]
     x86_emit_test_r32(cb, X86_RSI, X86_RDX);                         // capacity power-of-two?
     size_t jnz_slow_cap = emit_jcc32_placeholder(cb, 0x85);          // jnz .slow
     x86_emit_mov_r64_r64(cb, X86_RDX, X86_R8);                       // rdx = hash
     x86_emit_and_r32(cb, X86_RDX, X86_RSI);                          // bucket = hash & (cap-1)
-    x86_emit_load_r64_base(cb, X86_R9, X86_RAX, APEX_TBL_ENTRIES);   // r9 = entries
+    x86_emit_load_r64_base(cb, X86_R9, X86_RAX, SINTER_TBL_ENTRIES);   // r9 = entries
     x86_emit_test_r64(cb, X86_R9, X86_R9);                           // entries non-null?
     size_t jz_slow_nohash = emit_jcc32_placeholder(cb, 0x84);        // jz .slow
     x86_emit_load_r64_idx8(cb, X86_R10, X86_R9, X86_RDX);            // r10 = entries[bucket]
@@ -655,16 +655,16 @@ static void loop_table_set_const(X86LoopBodyState* st) {
     size_t jz_slow_empty = emit_jcc32_placeholder(cb, 0x84);         // jz .slow
 
     size_t walk_off = cb->len;                                       // .walk label
-    x86_emit_load_r32_base(cb, X86_RDX, X86_R10, APEX_TE_HASH);      // rdx = entry->hash
+    x86_emit_load_r32_base(cb, X86_RDX, X86_R10, SINTER_TE_HASH);      // rdx = entry->hash
     x86_emit_cmp_r32(cb, X86_RDX, X86_R8);                           // hash match?
     size_t jne_next = emit_jcc32_placeholder(cb, 0x85);              // jne .next
-    x86_emit_load_r64_base(cb, X86_RSI, X86_R10, APEX_TE_KEY);       // rsi = entry->key
+    x86_emit_load_r64_base(cb, X86_RSI, X86_R10, SINTER_TE_KEY);       // rsi = entry->key
     x86_emit_clear_high16_rsi(cb);                                   // strip tag
     x86_emit_cmp_r64(cb, X86_RSI, X86_R11);                          // pointer match?
     size_t je_hit = emit_jcc32_placeholder(cb, 0x84);                // je .hit
 
     patch_rel32(cb, jne_next, cb->len);                              // .next:
-    x86_emit_load_r64_base(cb, X86_R10, X86_R10, APEX_TE_NEXT);      // r10 = entry->next
+    x86_emit_load_r64_base(cb, X86_R10, X86_R10, SINTER_TE_NEXT);      // r10 = entry->next
     x86_emit_test_r64(cb, X86_R10, X86_R10);                         // next non-null?
     emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                            // jnz .walk
     { int32_t rel = (int32_t)walk_off - (int32_t)(cb->len + 4);
@@ -706,9 +706,9 @@ static void loop_table_set_const(X86LoopBodyState* st) {
     patch_rel32(cb, je_hit, hit_off);
     x86_emit_store_r64_rbp(cb, st->abi->frame_reg, x86_slot_disp(st->save_slot));
 #if defined(_WIN32) || defined(_WIN64)
-    x86_emit_lea_r64_base(cb, X86_RCX, X86_R10, APEX_TE_VALUE);      // win64: rcx = &entry->value
+    x86_emit_lea_r64_base(cb, X86_RCX, X86_R10, SINTER_TE_VALUE);      // win64: rcx = &entry->value
 #else
-    x86_emit_lea_r64_base(cb, X86_RDI, X86_R10, APEX_TE_VALUE);      // sysv: rdi = &entry->value
+    x86_emit_lea_r64_base(cb, X86_RDI, X86_R10, SINTER_TE_VALUE);      // sysv: rdi = &entry->value
 #endif
     {
         int xv = cache->slot_reg[b];                                 // value in cache?
@@ -759,17 +759,17 @@ bool x86_func_emit_table_get_const_inline(X86FuncEmitState* st) {
 
     x86_emit_clear_high16_rax(cb);                                   // rax = Table*
     x86_emit_movabs_r64(cb, X86_R11, (uint64_t)(uintptr_t)key);      // r11 = interned key
-    x86_emit_movzx_r32_m8(cb, X86_RDX, X86_R11, APEX_SO_HASH_COMPUTED);
+    x86_emit_movzx_r32_m8(cb, X86_RDX, X86_R11, SINTER_SO_HASH_COMPUTED);
     x86_emit_test_r32(cb, X86_RDX, X86_RDX);                         // hash already computed?
     size_t jz_slow_hash = emit_jcc32_placeholder(cb, 0x84);          // jz .slow
-    x86_emit_load_r32_base(cb, X86_R8, X86_R11, APEX_SO_HASH);       // r8d = key->hash
-    x86_emit_load_r32_base(cb, X86_RDX, X86_RAX, APEX_TBL_CAPACITY); // edx = capacity
+    x86_emit_load_r32_base(cb, X86_R8, X86_R11, SINTER_SO_HASH);       // r8d = key->hash
+    x86_emit_load_r32_base(cb, X86_RDX, X86_RAX, SINTER_TBL_CAPACITY); // edx = capacity
     emit_u8(cb, 0x8D); emit_u8(cb, 0x72); emit_u8(cb, 0xFF);         // lea esi, [rdx-1]
     x86_emit_test_r32(cb, X86_RSI, X86_RDX);                         // capacity power-of-two?
     size_t jnz_slow_cap = emit_jcc32_placeholder(cb, 0x85);          // jnz .slow
     x86_emit_mov_r64_r64(cb, X86_RDX, X86_R8);                       // rdx = hash
     x86_emit_and_r32(cb, X86_RDX, X86_RSI);                          // bucket = hash & (cap-1)
-    x86_emit_load_r64_base(cb, X86_R9, X86_RAX, APEX_TBL_ENTRIES);   // r9 = entries
+    x86_emit_load_r64_base(cb, X86_R9, X86_RAX, SINTER_TBL_ENTRIES);   // r9 = entries
     x86_emit_test_r64(cb, X86_R9, X86_R9);                           // entries non-null?
     size_t jz_slow_nohash = emit_jcc32_placeholder(cb, 0x84);        // jz .slow
     x86_emit_load_r64_idx8(cb, X86_R10, X86_R9, X86_RDX);            // r10 = entries[bucket]
@@ -777,16 +777,16 @@ bool x86_func_emit_table_get_const_inline(X86FuncEmitState* st) {
     size_t jz_slow_empty = emit_jcc32_placeholder(cb, 0x84);         // jz .slow
 
     size_t walk_off = cb->len;                                       // .walk label
-    x86_emit_load_r32_base(cb, X86_RDX, X86_R10, APEX_TE_HASH);      // edx = entry->hash
+    x86_emit_load_r32_base(cb, X86_RDX, X86_R10, SINTER_TE_HASH);      // edx = entry->hash
     x86_emit_cmp_r32(cb, X86_RDX, X86_R8);                           // hash match?
     size_t jne_next = emit_jcc32_placeholder(cb, 0x85);               // jne .next
-    x86_emit_load_r64_base(cb, X86_RSI, X86_R10, APEX_TE_KEY);       // rsi = entry->key
+    x86_emit_load_r64_base(cb, X86_RSI, X86_R10, SINTER_TE_KEY);       // rsi = entry->key
     x86_emit_clear_high16_rsi(cb);                                   // strip tag
     x86_emit_cmp_r64(cb, X86_RSI, X86_R11);                          // pointer match?
     size_t je_hit = emit_jcc32_placeholder(cb, 0x84);                // je .hit
 
     patch_rel32(cb, jne_next, cb->len);                              // .next:
-    x86_emit_load_r64_base(cb, X86_R10, X86_R10, APEX_TE_NEXT);      // r10 = entry->next
+    x86_emit_load_r64_base(cb, X86_R10, X86_R10, SINTER_TE_NEXT);      // r10 = entry->next
     x86_emit_test_r64(cb, X86_R10, X86_R10);                         // next non-null?
     emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                            // jnz .walk
     { int32_t rel = (int32_t)walk_off - (int32_t)(cb->len + 4);
@@ -820,7 +820,7 @@ bool x86_func_emit_table_get_const_inline(X86FuncEmitState* st) {
 
     size_t hit_off = cb->len;                                         // .hit:
     patch_rel32(cb, je_hit, hit_off);
-    x86_emit_load_r64_base(cb, X86_RAX, X86_R10, APEX_TE_VALUE);     // rax = entry->value
+    x86_emit_load_r64_base(cb, X86_RAX, X86_R10, SINTER_TE_VALUE);     // rax = entry->value
     emit_u8(cb, 0xE9);                                               // jmp .store_rax
     size_t jmp_store_from_hit = cb->len;
     emit_i32(cb, 0);
@@ -904,17 +904,17 @@ bool x86_func_emit_table_set_const_inline(X86FuncEmitState* st) {
 
     x86_emit_clear_high16_rax(cb);                                   // rax = Table*
     x86_emit_movabs_r64(cb, X86_R11, (uint64_t)(uintptr_t)key);      // r11 = interned key
-    x86_emit_movzx_r32_m8(cb, X86_RDX, X86_R11, APEX_SO_HASH_COMPUTED);
+    x86_emit_movzx_r32_m8(cb, X86_RDX, X86_R11, SINTER_SO_HASH_COMPUTED);
     x86_emit_test_r32(cb, X86_RDX, X86_RDX);                         // hash already computed?
     size_t jz_slow_hash = emit_jcc32_placeholder(cb, 0x84);          // jz .slow
-    x86_emit_load_r32_base(cb, X86_R8, X86_R11, APEX_SO_HASH);       // r8d = key->hash
-    x86_emit_load_r32_base(cb, X86_RDX, X86_RAX, APEX_TBL_CAPACITY); // edx = capacity
+    x86_emit_load_r32_base(cb, X86_R8, X86_R11, SINTER_SO_HASH);       // r8d = key->hash
+    x86_emit_load_r32_base(cb, X86_RDX, X86_RAX, SINTER_TBL_CAPACITY); // edx = capacity
     emit_u8(cb, 0x8D); emit_u8(cb, 0x72); emit_u8(cb, 0xFF);         // lea esi, [rdx-1]
     x86_emit_test_r32(cb, X86_RSI, X86_RDX);                         // capacity power-of-two?
     size_t jnz_slow_cap = emit_jcc32_placeholder(cb, 0x85);          // jnz .slow
     x86_emit_mov_r64_r64(cb, X86_RDX, X86_R8);                       // rdx = hash
     x86_emit_and_r32(cb, X86_RDX, X86_RSI);                          // bucket = hash & (cap-1)
-    x86_emit_load_r64_base(cb, X86_R9, X86_RAX, APEX_TBL_ENTRIES);   // r9 = entries
+    x86_emit_load_r64_base(cb, X86_R9, X86_RAX, SINTER_TBL_ENTRIES);   // r9 = entries
     x86_emit_test_r64(cb, X86_R9, X86_R9);                           // entries non-null?
     size_t jz_slow_nohash = emit_jcc32_placeholder(cb, 0x84);        // jz .slow
     x86_emit_load_r64_idx8(cb, X86_R10, X86_R9, X86_RDX);            // r10 = entries[bucket]
@@ -922,16 +922,16 @@ bool x86_func_emit_table_set_const_inline(X86FuncEmitState* st) {
     size_t jz_slow_empty = emit_jcc32_placeholder(cb, 0x84);         // jz .slow
 
     size_t walk_off = cb->len;                                       // .walk label
-    x86_emit_load_r32_base(cb, X86_RDX, X86_R10, APEX_TE_HASH);      // edx = entry->hash
+    x86_emit_load_r32_base(cb, X86_RDX, X86_R10, SINTER_TE_HASH);      // edx = entry->hash
     x86_emit_cmp_r32(cb, X86_RDX, X86_R8);                           // hash match?
     size_t jne_next = emit_jcc32_placeholder(cb, 0x85);               // jne .next
-    x86_emit_load_r64_base(cb, X86_RSI, X86_R10, APEX_TE_KEY);       // rsi = entry->key
+    x86_emit_load_r64_base(cb, X86_RSI, X86_R10, SINTER_TE_KEY);       // rsi = entry->key
     x86_emit_clear_high16_rsi(cb);                                   // strip tag
     x86_emit_cmp_r64(cb, X86_RSI, X86_R11);                          // pointer match?
     size_t je_hit = emit_jcc32_placeholder(cb, 0x84);                // je .hit
 
     patch_rel32(cb, jne_next, cb->len);                              // .next:
-    x86_emit_load_r64_base(cb, X86_R10, X86_R10, APEX_TE_NEXT);      // r10 = entry->next
+    x86_emit_load_r64_base(cb, X86_R10, X86_R10, SINTER_TE_NEXT);      // r10 = entry->next
     x86_emit_test_r64(cb, X86_R10, X86_R10);                         // next non-null?
     emit_u8(cb, 0x0F); emit_u8(cb, 0x85);                            // jnz .walk
     { int32_t rel = (int32_t)walk_off - (int32_t)(cb->len + 4);
@@ -970,10 +970,10 @@ bool x86_func_emit_table_set_const_inline(X86FuncEmitState* st) {
     size_t hit_off = cb->len;                                        // .hit: update in place
     patch_rel32(cb, je_hit, hit_off);
     // the incref/decref calls below clobber every volatile register
-    x86_emit_load_r64_base(cb, X86_RAX, X86_R10, APEX_TE_VALUE);    // rax = old entry value
+    x86_emit_load_r64_base(cb, X86_RAX, X86_R10, SINTER_TE_VALUE);    // rax = old entry value
     x86_emit_store_r64_rbp(cb, X86_RAX, x86_slot_disp(st->pair_slot));  // scratch = old
     x86_emit_load_r64_rbp(cb, X86_RAX, x86_slot_disp(b));            // rax = new (frame[b])
-    x86_emit_store_r64_base(cb, X86_R10, X86_RAX, APEX_TE_VALUE);   // entry->value = new
+    x86_emit_store_r64_base(cb, X86_R10, X86_RAX, SINTER_TE_VALUE);   // entry->value = new
     int m = x86_func_mask_reg(st);                                   // rbx lives across calls
 #if defined(_WIN32) || defined(_WIN64)
     x86_emit_load_r64_rbp(cb, X86_RCX, x86_slot_disp(b));            // win64: rcx = new value

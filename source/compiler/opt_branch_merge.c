@@ -1,6 +1,6 @@
 // source/compiler/opt_branch_merge.c
 // Per-local numeric-ness snapshots and merge points
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "codegen_internal.h"

@@ -1,6 +1,6 @@
 // source/utils/platform.c
-// Implementation of Platform for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Platform for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #define _GNU_SOURCE
@@ -101,10 +101,10 @@ char* platform_create_temp_file(const char* data, size_t len) {
     // generate our own name and claim it atomically with create_new
     HANDLE h = INVALID_HANDLE_VALUE;           // exclusive handle to the temp file
     for (int attempt = 0; attempt < 64; attempt++) {        // retry on name collision
-        static LONG s_apex_temp_counter = 0;                // process-wide, incremented atomically
-        LONG counter = InterlockedIncrement(&s_apex_temp_counter);
+        static LONG s_sinter_temp_counter = 0;                // process-wide, incremented atomically
+        LONG counter = InterlockedIncrement(&s_sinter_temp_counter);
         snprintf(temp_file, sizeof(temp_file),
-                 "%s\\apex_%lu_%llu_%ld.tmp",
+                 "%s\\sinter_%lu_%llu_%ld.tmp",
                  temp_path,
                  (unsigned long)GetCurrentProcessId(),
                  (unsigned long long)GetTickCount64(),
@@ -242,7 +242,7 @@ const char* platform_get_name(void) {
 
 // creates a temporary file in /tmp with the given data
 char* platform_create_temp_file(const char* data, size_t len) {
-    char temp_file[] = "/tmp/apex_XXXXXX";     // template for temp file
+    char temp_file[] = "/tmp/sinter_XXXXXX";     // template for temp file
     int fd = mkstemp(temp_file);               // create unique temp file
     if (fd == -1) return NULL;                 // creation failed
     

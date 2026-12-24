@@ -1,6 +1,6 @@
 // source/jit/x86-64/basic/x86_64_move_base.c
 // Basic-tier moves: pooled literals and raw copies
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "x86_64_emit_internal.h"

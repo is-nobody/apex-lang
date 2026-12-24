@@ -1,6 +1,6 @@
 // source/libraries/datetime/datetime_module.h
-// Implementation of Datetime Module for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Datetime Module for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #ifndef DATETIME_MODULE_H

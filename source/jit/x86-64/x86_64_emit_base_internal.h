@@ -1,10 +1,10 @@
 // source/jit/x86-64/x86_64_emit_base_internal.h
 // Declarations shared between tier base paths and fast paths
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
-#ifndef APEX_JIT_X86_64_EMIT_BASE_INTERNAL_H
-#define APEX_JIT_X86_64_EMIT_BASE_INTERNAL_H
+#ifndef SINTER_JIT_X86_64_EMIT_BASE_INTERNAL_H
+#define SINTER_JIT_X86_64_EMIT_BASE_INTERNAL_H
 
 #include "x86_64_emit_internal.h"
 

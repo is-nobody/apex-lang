@@ -1,6 +1,6 @@
 // source/libraries/regex/regex_module.h
-// Implementation of Regex Module for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Regex Module for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #ifndef REGEX_MODULE_H

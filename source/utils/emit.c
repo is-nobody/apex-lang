@@ -1,6 +1,6 @@
 // source/utils/emit.c
-// Implementation of Bytecode Disassembler for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Bytecode Disassembler for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "emit.h"
@@ -568,11 +568,11 @@ static void emit_instruction(BytecodeChunk* chunk, int offset, FILE* out) {  // 
     fputc('\n', out);                                             // end of line
 }
 
-// main entry for the `apex emit` command
+// main entry for the `sinter emit` command
 int emit_command(int argc, char** argv) {                         // argc/argv: cli arguments
     if (argc < 3) {                                               // need at least one filename
         fputs(C_RED "Error: Missing filename.\n"                  // print usage
-                    "Usage: apex emit <filename.apex>\n" C_RESET, stderr);
+                    "Usage: sinter emit <filename.sinter>\n" C_RESET, stderr);
         return 1;                                                 // error exit code
     }
 
@@ -639,7 +639,7 @@ int emit_command(int argc, char** argv) {                         // argc/argv: 
 
     // linear code stream, marking each named function start as we pass it
     for (int i = 0; i < chunk->code_count; i++) {                 // iterate all instructions
-        // skip fi == 0 (the __entry-apex__ wrapper) since it starts at offset 0
+        // skip fi == 0 (the __entry-sinter__ wrapper) since it starts at offset 0
         for (int fi = 1; fi < chunk->func_count; fi++) {          // check each non-entry function
             if (chunk->functions[fi].address == i) {              // function begins here
                 printf("\n" C_BOLD C_YELLOW "function %s" C_RESET // function name header

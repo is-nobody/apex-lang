@@ -1,6 +1,6 @@
 // source/jit/jit_vec_analysis.c
-// Implementation of auto-vectorization pattern analysis for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of auto-vectorization pattern analysis for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "jit_vec.h"

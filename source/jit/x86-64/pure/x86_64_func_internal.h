@@ -1,10 +1,10 @@
 // source/jit/x86-64/pure/x86_64_func_internal.h
 // Shared declarations for the split pure units
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
-#ifndef APEX_JIT_X86_64_FUNC_INTERNAL_H
-#define APEX_JIT_X86_64_FUNC_INTERNAL_H
+#ifndef SINTER_JIT_X86_64_FUNC_INTERNAL_H
+#define SINTER_JIT_X86_64_FUNC_INTERNAL_H
 
 #include "x86_64_emit_internal.h"
 #include "vm_value.h"

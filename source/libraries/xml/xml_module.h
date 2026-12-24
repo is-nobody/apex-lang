@@ -1,6 +1,6 @@
 // source/libraries/xml/xml_module.h
-// Implementation of XML Module for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of XML Module for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #ifndef XML_MODULE_H

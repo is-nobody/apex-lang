@@ -1,10 +1,10 @@
 // source/jit/jit_internal.h
-// Implementation of shared JIT internal types for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of shared JIT internal types for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
-#ifndef APEX_JIT_INTERNAL_H
-#define APEX_JIT_INTERNAL_H
+#ifndef SINTER_JIT_INTERNAL_H
+#define SINTER_JIT_INTERNAL_H
 
 #include "jit.h"
 #include <stdint.h>
@@ -187,7 +187,7 @@ typedef struct {
     size_t*  bail_patch_at;   // offset of each pending bail rel32 field
     int      n_bail_patches;  // number of pending bail jumps
 
-    bool trace_entered;  // APEX_JIT_TRACE_BUILD: first-entry dump already printed?
+    bool trace_entered;  // SINTER_JIT_TRACE_BUILD: first-entry dump already printed?
 
     bool iter_live_xmm;  // numeric-for: iterator stays in xmm15
 

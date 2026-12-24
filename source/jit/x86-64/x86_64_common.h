@@ -1,10 +1,10 @@
 // source/jit/x86-64/x86_64_common.h
-// Implementation of shared x86-64 SSE emitters and XmmCache for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of shared x86-64 SSE emitters and XmmCache for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
-#ifndef APEX_JIT_X86_64_COMMON_H
-#define APEX_JIT_X86_64_COMMON_H
+#ifndef SINTER_JIT_X86_64_COMMON_H
+#define SINTER_JIT_X86_64_COMMON_H
 
 #include "jit_internal.h"
 
@@ -728,4 +728,4 @@ void x86_cache_flush_keep(XmmCache* c, CodeBuf* cb, uint64_t keep);
 // merge-point flush: spills and evicts only the dirty (divergent) slots
 void x86_cache_flush_dirty_evict(XmmCache* c, CodeBuf* cb);
 
-#endif // APEX_JIT_X86_64_COMMON_H
+#endif // SINTER_JIT_X86_64_COMMON_H

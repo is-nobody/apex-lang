@@ -1,6 +1,6 @@
 // source/libraries/crypto/crypto_module.h
-// Implementation of Crypto Module for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Crypto Module for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #ifndef CRYPTO_MODULE_H

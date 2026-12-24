@@ -1,6 +1,6 @@
 // source/jit/x86-64/basic/x86_64_basic_helpers.c
 // Basic-tier runtime checks, refcount stores and inline helpers
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "x86_64_basic_internal.h"

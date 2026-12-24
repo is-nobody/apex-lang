@@ -1,8 +1,8 @@
 // source/jit/jit_disasm.h
-// Minimal x86-64 disassembler for APEX_JIT_TRACE output.
+// Minimal x86-64 disassembler for SINTER_JIT_TRACE output.
 // MIT license
-#ifndef APEX_JIT_DISASM_H
-#define APEX_JIT_DISASM_H
+#ifndef SINTER_JIT_DISASM_H
+#define SINTER_JIT_DISASM_H
 
 #include <stddef.h>
 #include <stdint.h>

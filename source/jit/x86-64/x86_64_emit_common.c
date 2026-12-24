@@ -1,6 +1,6 @@
 // source/jit/x86-64/x86_64_emit_common.c
 // Shared helpers for the split x86-64 emit translation units
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "x86_64_emit_internal.h"

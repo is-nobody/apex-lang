@@ -1,6 +1,6 @@
 // source/jit/jit_ops.c
-// Standard (basic) opcode helpers for the Apex language JIT
-// https://github.com/is-nobody/apex-lang
+// Standard (basic) opcode helpers for the Sinter language JIT
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "jit_ops.h"
@@ -467,7 +467,7 @@ void jit_op_pop_table_iter(VM* vm) {
 
 // OP_CALL: many-argument call driven through the coroutine scheduler
 void jit_op_call(VM* vm, Value* dst, int func_idx, int arg_count) {
-#if APEX_JIT_ENABLED
+#if SINTER_JIT_ENABLED
     // compiled callee with a matching arity
     if (vm->jit && arg_count <= JIT_MAX_CALL_ARITY &&       // stub covers up to eight args
         jit_has_native(vm->jit, func_idx) &&

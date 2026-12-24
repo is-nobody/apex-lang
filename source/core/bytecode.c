@@ -1,6 +1,6 @@
 // source/core/bytecode.c
-// Implementation of Bytecode for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Bytecode for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #include "bytecode.h"

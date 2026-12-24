@@ -1,10 +1,10 @@
 // source/jit/x86-64/strict/vector/x86_64_vec_internal.h
 // Shared declarations for the split strict/vector units
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
-#ifndef APEX_JIT_X86_64_VEC_INTERNAL_H
-#define APEX_JIT_X86_64_VEC_INTERNAL_H
+#ifndef SINTER_JIT_X86_64_VEC_INTERNAL_H
+#define SINTER_JIT_X86_64_VEC_INTERNAL_H
 
 #include "x86_64_emit_internal.h"
 #include "jit_vec.h"

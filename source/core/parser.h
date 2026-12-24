@@ -1,6 +1,6 @@
 // source/core/parser.h
-// Implementation of Parser for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Parser for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #ifndef PARSER_H

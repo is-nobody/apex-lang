@@ -1,6 +1,6 @@
 // source/libraries/math/math_module.h
-// Implementation of Math Module for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Math Module for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #ifndef MATH_MODULE_H

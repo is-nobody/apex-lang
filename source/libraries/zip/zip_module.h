@@ -1,6 +1,6 @@
 // source/libraries/zip/zip_module.h
-// Implementation of Zip Module for Apex language
-// https://github.com/is-nobody/apex-lang
+// Implementation of Zip Module for Sinter language
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
 #ifndef ZIP_MODULE_H

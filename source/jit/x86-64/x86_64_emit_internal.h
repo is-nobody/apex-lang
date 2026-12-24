@@ -1,10 +1,10 @@
 // source/jit/x86-64/x86_64_emit_internal.h
 // Internal declarations shared by the split x86-64 emit translation units
-// https://github.com/is-nobody/apex-lang
+// https://github.com/is-nobody/sinter-language
 // MIT license
 
-#ifndef APEX_JIT_X86_64_EMIT_INTERNAL_H
-#define APEX_JIT_X86_64_EMIT_INTERNAL_H
+#ifndef SINTER_JIT_X86_64_EMIT_INTERNAL_H
+#define SINTER_JIT_X86_64_EMIT_INTERNAL_H
 
 #include "x86_64_common.h"
 #include "x86_64_abi.h"
@@ -516,4 +516,4 @@ bool x86_64_emit_table_iter_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf*
 bool x86_64_emit_cond_enter_loop(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
                                  JitLoopInfo* info, int step_sign, void** out_fn);
 
-#endif // APEX_JIT_X86_64_EMIT_INTERNAL_H
+#endif // SINTER_JIT_X86_64_EMIT_INTERNAL_H

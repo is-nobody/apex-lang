@@ -85,18 +85,18 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          cp build/apex.exe "apex_${{ steps.ver.outputs.v }}_${{ matrix.target }}.exe"
+          cp build/sinter.exe "sinter_${{ steps.ver.outputs.v }}_${{ matrix.target }}.exe"
 
       - name: Prepare binary (Linux/macOS)
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          cp build/apex "apex_${{ steps.ver.outputs.v }}_${{ matrix.target }}"
+          cp build/sinter "sinter_${{ steps.ver.outputs.v }}_${{ matrix.target }}"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: apex_${{ steps.ver.outputs.v }}_${{ matrix.target }}${{ contains(matrix.target, 'windows') && '.exe' || '' }}
-          path: apex_${{ steps.ver.outputs.v }}_${{ matrix.target }}${{ contains(matrix.target, 'windows') && '.exe' || '' }}
+          name: sinter_${{ steps.ver.outputs.v }}_${{ matrix.target }}${{ contains(matrix.target, 'windows') && '.exe' || '' }}
+          path: sinter_${{ steps.ver.outputs.v }}_${{ matrix.target }}${{ contains(matrix.target, 'windows') && '.exe' || '' }}
 
   release:
     name: Create Release
@@ -118,5 +118,5 @@ jobs:
 
       - uses: softprops/action-gh-release@v2
         with:
-          name: "Apex ${{ steps.ver.outputs.v }}"
+          name: "Sinter ${{ steps.ver.outputs.v }}"
           files: artifacts/*
