@@ -30,6 +30,7 @@
 #endif
 
 #define MARKER "__SINTER_BIN_PAYLOAD__"  // marker to locate payload in binary
+#define MARKER_LEN (sizeof(MARKER) - 1)  // marker byte count without the null terminator (22)
 #define SINTERC_MAGIC 0x41504558         // "SINTER" magic, mirrors compile.c / loader.c
 
 // flips the subsystem field
@@ -329,7 +330,7 @@ int build_command(int argc, char** argv) {
     uint32_t payload_size = (uint32_t)bytecode_size;               // payload size
     write_u32(out, payload_size);                                  // write size
 
-    fwrite(MARKER, 1, 20, out);                                    // write marker
+    fwrite(MARKER, 1, MARKER_LEN, out);                               // write full marker
     fclose(out);                                                   // close output
     remove(bytecode_path);                                         // delete temporary bytecode file
 

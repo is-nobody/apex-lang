@@ -39,6 +39,8 @@
 #include "loader.h"
 
 #define MARKER "__SINTER_BIN_PAYLOAD__"  // magic marker identifying embedded payload in binary
+#define MARKER_LEN (sizeof(MARKER) - 1)  // marker byte count without the null terminator (22)
+#define TRAILER_SIZE (MARKER_LEN + 4)     // payload trailer: 4-byte size + marker
 
 // switches windows console to utf-8 and disables \n -> \r\n translation on stdout/stderr
 static void setup_utf8_console(void) {
@@ -95,32 +97,32 @@ static int execute_embedded_bytecode(int argc, char** argv) {
     fseek(f, 0, SEEK_END);            // seek to end of file
     long file_size = ftell(f);        // get total file size
     
-    if (file_size < 24) {             // too small to contain embedded payload
+    if (file_size < TRAILER_SIZE) {      // too small to contain embedded payload
         fclose(f);
         return -1;
     }
-    
-    fseek(f, file_size - 20, SEEK_SET);   // seek to marker position (20 bytes from end)
-    char marker[21] = {0};                // buffer for marker string + null
-    if (fread(marker, 1, 20, f) != 20) {  // read marker
+
+    fseek(f, file_size - MARKER_LEN, SEEK_SET);   // seek to marker position at end of file
+    char marker[MARKER_LEN + 1] = {0};            // buffer for marker string + null
+    if (fread(marker, 1, MARKER_LEN, f) != MARKER_LEN) {  // read marker
         fclose(f);
         return -1;
     }
-    
+
     if (strcmp(marker, MARKER) != 0) {    // verify marker matches
         fclose(f);
         return -1;                        // marker mismatch, not an embedded binary
     }
-    
-    fseek(f, file_size - 24, SEEK_SET);             // seek to payload size field (4 bytes before marker)
-    uint32_t payload_size = read_u32_from_file(f);  // read payload size
-    
-    if (payload_size == 0 || (uint64_t)payload_size > (uint64_t)(file_size - 24)) {
+
+    fseek(f, file_size - TRAILER_SIZE, SEEK_SET);       // seek to payload size field (4 bytes before marker)
+    uint32_t payload_size = read_u32_from_file(f);      // read payload size
+
+    if (payload_size == 0 || (uint64_t)payload_size > (uint64_t)(file_size - TRAILER_SIZE)) {
         fclose(f);
         return -1;
     }
-    
-    long payload_start = file_size - 24 - payload_size;  // calculate start offset of payload data
+
+    long payload_start = file_size - TRAILER_SIZE - payload_size;  // calculate start offset of payload data
     if (payload_start < 0) {                             // invalid payload start
         fclose(f);
         return -1;
