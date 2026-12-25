@@ -112,6 +112,7 @@ enum {
     X86_POOL_JIT_VALUES_EQUAL, // &jit_op_values_equal (type-dispatched equality)
     X86_POOL_JIT_STORE_NUMERIC, // &jit_store_numeric_slot (numeric writeback)
     X86_POOL_JIT_PUBLISH_SLOT, // &jit_publish_slot (decref-aware span publish)
+    X86_POOL_OP_TABLE_ITER_NEXT_KV, // &jit_op_table_iter_next_kv
     X86_POOL__COUNT
 };
 

@@ -3014,7 +3014,31 @@ static ASTNode* parse_for_statement(Parser* parser) {
 
     bool is_range_loop = false;
     bool is_table_loop = false;
-    if (check_next(parser, TOKEN_EQUAL)) {
+    char* key_name = NULL;                          // optional "for k, v in table" key variable
+    int key_line = var_line, key_col = var_col;    // key variable source position
+    if (check_next(parser, TOKEN_COMMA)) {          // "for k, v in table" key-value form
+        if (peek(parser, 2)->type != TOKEN_IDENTIFIER ||
+            peek(parser, 3)->type != TOKEN_IN) {   // shape must be ident , ident in
+            Token* bad = peek(parser, 1);
+            parser_error_at(parser, bad->line, bad->column, bad->value ? (int)utf8_char_len(bad->value) : 1,
+                            "Expected 'variable, in' after 'for' key variable");
+            while (!check(parser, TOKEN_NEWLINE) && !check(parser, TOKEN_EOF)) {
+                advance(parser);
+            }
+            return NULL;
+        }
+        is_table_loop = true;
+        Token* key_tok = advance(parser);            // consume key variable name
+        key_line = key_tok->line;
+        key_col = key_tok->column;
+        key_name = strdup(key_tok->value);
+        advance(parser);                            // consume ','
+        Token* id_tok = advance(parser);            // consume value variable name
+        var_line = id_tok->line;
+        var_col = id_tok->column;
+        var_name = strdup(id_tok->value);
+        advance(parser);                            // consume 'in'
+    } else if (check_next(parser, TOKEN_EQUAL)) {
         is_range_loop = true;
         Token* id_tok = advance(parser);            // consume variable name
         var_line = id_tok->line;
@@ -3123,13 +3147,17 @@ static ASTNode* parse_for_statement(Parser* parser) {
         ValueType vtype = is_table_iter ? TYPE_ANY : TYPE_NUMBER;
         parser_declare_symbol(parser, var_name, PARSER_SYM_VARIABLE, vtype, 0, var_line, var_col);  // declare variable
     }
+    if (key_name) {                                // "for k, v in table": key declared alongside value
+        parser_declare_symbol(parser, key_name, PARSER_SYM_VARIABLE, TYPE_ANY, 0, key_line, key_col);  // declare key
+    }
     parser->expecting_indented_block = true;
     ASTNode* body = parse_block(parser, true, "for");  // parse loop body
     parser_exit_scope(parser);                     // exit loop scope
     parser->loop_depth--;                           // exit loop
 
-    ASTNode* result = ast_create_for(var_name, var_expr, condition, start, end, step, body, for_kw->line, for_kw->column);
+    ASTNode* result = ast_create_for(var_name, key_name, var_expr, condition, start, end, step, body, for_kw->line, for_kw->column);
     if (var_name) free(var_name);                   // free variable name
+    if (key_name) free(key_name);                   // free key variable name
     return result;
 }
 
@@ -3287,10 +3315,10 @@ static ASTNode* parse_import_statement(Parser* parser) {
         dot_name = (char*)malloc(strlen(module_path) + 1);
         strcpy(dot_name, module_path);
         if (!is_builtin) {
-            dot_name[strlen(dot_name) - 5] = '\0';  // remove '.sinter'
+            dot_name[strlen(dot_name) - strlen(".sinter")] = '\0';  // remove '.sinter'
         }
     }
-    
+
     for (char* p = dot_name; *p; p++) {
         if (*p == '/') *p = '.';                    // convert '/' to '.'
     }

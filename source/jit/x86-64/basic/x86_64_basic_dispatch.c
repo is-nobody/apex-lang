@@ -174,6 +174,11 @@ void x86_func_emit_basic(X86FuncEmitState* st) {
                                   st->d, st->b, false);            // jz -> exit target
             break;
         }
+        case OP_TABLE_ITER_NEXT_KV: {                               // advance, yield key+value
+            func_emit_iter_branch_kv(st, (uint64_t)(uintptr_t)&jit_op_table_iter_next_kv,
+                                     st->d, st->a, st->b);         // jz -> exit target
+            break;
+        }
         case OP_POP_TABLE_ITER: {                                   // pop table iterator
             func_emit_pop_table_iter_inline(st);                   // native guarded decrement
             break;

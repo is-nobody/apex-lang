@@ -80,6 +80,7 @@ static void x86_func_dispatch(X86FuncEmitState* st) {
         case OP_LOAD_GLOBAL: case OP_STORE_GLOBAL:                    // globals
         case OP_FOR_INIT: case OP_FOR_NEXT: case OP_FOR_NEXT_LOOP:    // numeric loops
         case OP_TABLE_ITER_INIT: case OP_TABLE_ITER_NEXT:             // table iteration
+        case OP_TABLE_ITER_NEXT_KV:                                   // key-value table iteration
         case OP_POP_ITER: case OP_POP_TABLE_ITER:                     // iterator cleanup
         case OP_CALL: case OP_ASYNC_CALL:                             // coroutine-driven calls
             x86_func_emit_basic(st);                                 // standard-opcode helpers
@@ -219,6 +220,7 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
                     case OP_TABLE_SET_KEY_STR: case OP_TABLE_APPEND:
                     case OP_LOAD_GLOBAL: case OP_STORE_GLOBAL:  // increfed global slots
                     case OP_TABLE_ITER_NEXT:                     // element may be a mortal ref
+                    case OP_TABLE_ITER_NEXT_KV:                 // key or value may be a mortal ref
                     case OP_CALL: case OP_ASYNC_CALL:           // coroutine results / futures
                         needs_cleanup = true;
                         break;
@@ -422,7 +424,8 @@ bool x86_64_emit_function(const X86_64Abi* abi, JITContext* ctx, CodeBuf* cb,
             op == OP_JUMP_MATCH_NUM || op == OP_JUMP_MATCH_STR ||
             op == OP_JUMP_MATCH_BOOL || op == OP_JUMP_MATCH_NONE ||
             op == OP_FOR_NEXT_LOOP ||                                 // loop back edges
-            op == OP_TABLE_ITER_NEXT) {                               // iter exit branches
+            op == OP_TABLE_ITER_NEXT ||                               // iter exit branches
+            op == OP_TABLE_ITER_NEXT_KV) {                            // kv iter exit branches
             func_has_backward_jump = true; break;
         }
     }

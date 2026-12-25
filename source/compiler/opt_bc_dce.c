@@ -136,7 +136,7 @@ void compact_bytecode(CodeGenerator* cg) {
             int old = in->operands[1];
             if (old >= 0 && old <= total) in->operands[1] = map[old];
         }
-        if (in->opcode == OP_TABLE_ITER_NEXT) {
+        if (in->opcode == OP_TABLE_ITER_NEXT || in->opcode == OP_TABLE_ITER_NEXT_KV) {
             int old = in->operands[2];
             if (old >= 0 && old <= total) in->operands[2] = map[old];
         }
@@ -180,7 +180,7 @@ void compact_bytecode(CodeGenerator* cg) {
             if (op_has_pc_in_op0(in->opcode)) mark_jump_target(cg, in->operands[0]);
             if (in->opcode == OP_FOR_NEXT || in->opcode == OP_FOR_NEXT_LOOP)
                 mark_jump_target(cg, in->operands[1]);
-            if (in->opcode == OP_TABLE_ITER_NEXT)
+            if (in->opcode == OP_TABLE_ITER_NEXT || in->opcode == OP_TABLE_ITER_NEXT_KV)
                 mark_jump_target(cg, in->operands[2]);
         }
         for (int i = 0; i < cg->chunk->const_count; i++) {

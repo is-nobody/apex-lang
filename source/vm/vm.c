@@ -328,6 +328,7 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
         [OP_FOR_NEXT_LOOP]      = &&OP_FOR_NEXT_LOOP_LABEL,
         [OP_TABLE_ITER_INIT]    = &&OP_TABLE_ITER_INIT_LABEL,
         [OP_TABLE_ITER_NEXT]    = &&OP_TABLE_ITER_NEXT_LABEL,
+        [OP_TABLE_ITER_NEXT_KV] = &&OP_TABLE_ITER_NEXT_KV_LABEL,
         [OP_POP_ITER]           = &&OP_POP_ITER_LABEL,
         [OP_POP_TABLE_ITER]     = &&OP_POP_TABLE_ITER_LABEL,
 
@@ -1354,6 +1355,61 @@ static bool vm_c_loop(VM* vm, BytecodeChunk* chunk, Instruction* start_ip) {
             value_incref(regs[var_reg]);              // bump refcount for the stored key
             ip++;                                     // advance to loop body
             goto *dispatch_table[ip->opcode];         // dispatch next instruction
+        }
+        vm->table_iter_depth--;              // no more entries, pop iterator frame
+        ip = &vm->code[exit_addr];           // jump to exit
+        goto *dispatch_table[ip->opcode];    // dispatch next instruction
+    }
+    OP_TABLE_ITER_NEXT_KV_LABEL: {
+        SINTER_TRY_JIT_LOOP();
+        int key_reg = ip->operands[0];               // register to store the key
+        int var_reg = ip->operands[1];               // register to store the value
+        int exit_addr = ip->operands[2];             // address to jump when iteration ends
+        TableIterState* iter = &vm->table_iters[vm->table_iter_depth];  // get current iterator state
+        Table* t = iter->table;                      // fetch table pointer
+        if (t == NULL) {                             // empty or invalid table
+            vm->table_iter_depth--;                  // pop iterator frame
+            ip = &vm->code[exit_addr];               // jump to exit
+            goto *dispatch_table[ip->opcode];        // dispatch next instruction
+        }
+        if (t->generation != iter->start_generation) {  // mutated during iteration
+            vm->table_iter_depth--;                  // pop iterator frame
+            ip = &vm->code[exit_addr];               // jump to exit
+            goto *dispatch_table[ip->opcode];        // dispatch next instruction
+        }
+        while (iter->array_index < t->array_count) {  // iterate over array part
+            int idx = iter->array_index++;             // get current index and advance
+            if (!IS_NONE(t->array_part[idx])) {        // slot is occupied
+                value_decref(regs[key_reg]);           // release old key in key reg
+                regs[key_reg] = MAKE_NUMBER(idx + 1);  // array key is the 1-based position
+                value_decref(regs[var_reg]);           // release old value in var reg
+                regs[var_reg] = t->array_part[idx];    // store the value
+                value_incref(regs[var_reg]);            // bump refcount for stored value
+                ip++;                                  // advance to loop body
+                goto *dispatch_table[ip->opcode];      // dispatch next instruction
+            }
+        }
+        // hash part: same bucket-walk as the value-only variant
+        while (iter->bucket_index < t->capacity || iter->current_entry != NULL) {
+            if (t->entries == NULL) {                 // no hash part allocated (lazy init)
+                vm->table_iter_depth--;               // pop iterator frame
+                ip = &vm->code[exit_addr];             // jump to exit
+                goto *dispatch_table[ip->opcode];     // dispatch next instruction
+            }
+            if (iter->current_entry == NULL) {        // need to advance to next bucket
+                iter->current_entry = t->entries[iter->bucket_index++];  // get first entry in bucket
+                continue;                             // retry with the new entry
+            }
+            TableEntry* entry = iter->current_entry;  // get current entry
+            iter->current_entry = entry->next;        // advance to next entry in chain
+            value_decref(regs[key_reg]);              // release old key in key reg
+            regs[key_reg] = entry->key;               // store the string key
+            value_incref(regs[key_reg]);              // bump refcount for stored key
+            value_decref(regs[var_reg]);              // release old value in var reg
+            regs[var_reg] = entry->value;             // store the value
+            value_incref(regs[var_reg]);              // bump refcount for stored value
+            ip++;                                     // advance to loop body
+            goto *dispatch_table[ip->opcode];        // dispatch next instruction
         }
         vm->table_iter_depth--;              // no more entries, pop iterator frame
         ip = &vm->code[exit_addr];           // jump to exit

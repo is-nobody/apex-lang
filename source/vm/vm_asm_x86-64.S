@@ -57,17 +57,17 @@ EXT(vm_asm_x86_64_handles):
     je     8f
     cmpl   $22, %ecx
     je     8f
-    cmpl   $61, %ecx  # OP_TABLE_GET_INT (61)
+    cmpl   $62, %ecx  # OP_TABLE_GET_INT (62)
     je     8f
-    cmpl   $64, %ecx  # OP_TABLE_SET_INT (64)
+    cmpl   $65, %ecx  # OP_TABLE_SET_INT (65)
     je     8f
-    cmpl   $75, %ecx  # OP_PUSH_ARG (75)
+    cmpl   $76, %ecx  # OP_PUSH_ARG (76)
     je     8f
-5:  cmpl   $69, %ecx  # OP_TABLE_APPEND (69)
+5:  cmpl   $70, %ecx  # OP_TABLE_APPEND (70)
     je     8f
-    cmpl   $73, %ecx  # OP_AND (73)
+    cmpl   $74, %ecx  # OP_AND (74)
     je     8f
-    cmpl   $74, %ecx  # OP_OR (74)
+    cmpl   $75, %ecx  # OP_OR (75)
     je     8f
 6:  cmpl   $38, %ecx  # OP_JUMP_MATCH_STR (38)
     je     8f
@@ -75,49 +75,51 @@ EXT(vm_asm_x86_64_handles):
     je     8f
     cmpl   $56, %ecx  # OP_TABLE_ITER_NEXT (56)
     je     8f
+    cmpl   $57, %ecx  # OP_TABLE_ITER_NEXT_KV (57)
+    je     8f
     cmpl   $38, %ecx  # OP_JUMP_MATCH_STR (38)
     je     8f
     cmpl   $42, %ecx  # OP_SWITCH_STR (42)
     je     8f
     cmpl   $43, %ecx  # OP_SWITCH_NUM (43)
     je     8f
-    cmpl   $81, %ecx  # OP_RETURN (81)
+    cmpl   $82, %ecx  # OP_RETURN (82)
     je     8f
-    cmpl   $82, %ecx  # OP_RETURN_NUM (82)
+    cmpl   $83, %ecx  # OP_RETURN_NUM (83)
     je     8f
-    cmpl   $83, %ecx  # OP_RETURN_NUM_IMM (83)
+    cmpl   $84, %ecx  # OP_RETURN_NUM_IMM (84)
     je     8f
-    cmpl   $84, %ecx  # OP_RETURN_BOOL (84)
+    cmpl   $85, %ecx  # OP_RETURN_BOOL (85)
     je     8f
-    cmpl   $85, %ecx  # OP_RETURN_NONE (85)
+    cmpl   $86, %ecx  # OP_RETURN_NONE (86)
     je     8f
-    cmpl   $89, %ecx  # OP_LOAD_GLOBAL (89)
+    cmpl   $90, %ecx  # OP_LOAD_GLOBAL (90)
     je     8f
-    cmpl   $90, %ecx  # OP_STORE_GLOBAL (90)
+    cmpl   $91, %ecx  # OP_STORE_GLOBAL (91)
     je     8f
-    cmpl   $78, %ecx  # OP_CALL_0 (78)
+    cmpl   $79, %ecx  # OP_CALL_0 (79)
     je     8f
-    cmpl   $79, %ecx  # OP_CALL_1 (79)
+    cmpl   $80, %ecx  # OP_CALL_1 (80)
     je     8f
-    cmpl   $80, %ecx  # OP_CALL_2 (80)
+    cmpl   $81, %ecx  # OP_CALL_2 (81)
     je     8f
     cmpl   $55, %ecx  # OP_TABLE_ITER_INIT (55)
     je     8f
     cmpl   $56, %ecx  # OP_TABLE_ITER_NEXT (56)
     je     8f
-    cmpl   $66, %ecx  # OP_TABLE_SET_INT (66)
+    cmpl   $67, %ecx  # OP_TABLE_SET_INT (67)
     je     8f
-    cmpl   $91, %ecx  # OP_HALT (91)
+    cmpl   $92, %ecx  # OP_HALT (92)
     je     8f
-    cmpl   $57, %ecx  # OP_POP_ITER (57)
+    cmpl   $58, %ecx  # OP_POP_ITER (58)
     je     8f
-    cmpl   $58, %ecx  # OP_POP_TABLE_ITER (58)
+    cmpl   $59, %ecx  # OP_POP_TABLE_ITER (59)
     je     8f
-    cmpl   $62, %ecx  # OP_TABLE_GET_NUM (62)
+    cmpl   $63, %ecx  # OP_TABLE_GET_NUM (63)
     je     8f
-    cmpl   $67, %ecx  # OP_TABLE_SET_NUM (67)
+    cmpl   $68, %ecx  # OP_TABLE_SET_NUM (68)
     je     8f
-    cmpl   $70, %ecx  # OP_NEW_TABLE (70)
+    cmpl   $71, %ecx  # OP_NEW_TABLE (71)
     je     8f
     ret
 3:  # 37..45: 37, 39, 40, 44, 45 ours
@@ -2099,7 +2101,198 @@ asm_kernel_done:
 2:  mov    %r12, (%r15,%rcx,8)
     NEXTI
 
-# OP_POP_ITER (57) / OP_POP_TABLE_ITER (58)
+# OP_TABLE_ITER_NEXT_KV (59) — "for k, v in table": key into op0, value into op1
+    .p2align 4
+.Lop_table_iter_next_kv:
+    TRY_JIT_LOOP table_iter_next_kv
+    movl   VM_table_iter_depth(%r14), %eax
+    shl    $5, %eax
+    mov    VM_table_iters(%r14), %rdi
+    add    %rdi, %rax                          # iter
+    mov    TI_table(%rax), %r10                # t
+    testq  %r10, %r10
+    je     .Ltkv_exit                         # empty: pop + exit
+    # generation guard
+    mov    TBL_generation(%r10), %ecx
+    cmp    TI_start_gen(%rax), %ecx
+    jne    .Ltkv_exit                         # mutated: pop + exit
+    # array part loop
+    movl   TI_array_index(%rax), %ecx
+    cmpl   TBL_array_count(%r10), %ecx
+    jae    .Ltkv_hash                         # exhausted: hash part
+    # idx = array_index++
+    leal   1(%ecx), %edx
+    movl   %edx, TI_array_index(%rax)
+    mov    TBL_array_part(%r10), %rdi
+    mov    (%rdi,%rcx,8), %r12                 # candidate value
+    # NONE slot? (bits == TAG_NONE_ENC)
+    movabs $TAG_NONE_ENC, %r11
+    cmp    %r11, %r12
+    je     .Ltkv_next_slot                    # skip hole
+    # publish key = idx + 1 (1-based) into regs[op0]: a plain double, no refcount,
+    # but the old key in the register may be a tagged value: release it first
+    vcvtsi2sd %ecx, %xmm0, %xmm0               # xmm0 = (double)(idx)
+    movl   4(%rbx), %ecx                      # key reg
+    mov    (%r15,%rcx,8), %r8                 # old key
+    mov    %rsi, %r11
+    mov    %r8, %rdi
+    and    %r11, %rdi
+    cmp    %r11, %rdi
+    jne    1f                                  # old key plain: no decref
+    call   .Ldec_ref
+    movl   4(%rbx), %ecx                       # key reg reload after the call
+1:  vaddsd .Lone(%rip), %xmm0, %xmm0          # xmm0 = (double)(idx + 1)
+    vmovq  %xmm0, %r8                         # raw double bits of the key
+    mov    %r8, (%r15,%rcx,8)                 # store the key
+    # publish value into regs[op1]: release the old BEFORE the store
+    movl   8(%rbx), %ecx                      # var (value) reg
+    mov    (%r15,%rcx,8), %r8                 # old value
+    mov    %rsi, %r11
+    mov    %r8, %rdi
+    and    %r11, %rdi
+    cmp    %r11, %rdi
+    jne    1f
+    call   .Ldec_ref
+    movl   8(%rbx), %ecx                       # value reg reload after the call
+1:  mov    %r12, (%r15,%rcx,8)                # slot = candidate value
+    # value tagged? incref
+    mov    %rsi, %r11
+    mov    %r12, %r10
+    and    %r11, %r10
+    cmp    %r11, %r10
+    jne    1f
+    mov    %r12, %rdi
+    call   .Linc_ref
+1:  NEXTI
+.Ltkv_next_slot:
+    # advance array_index past a hole: loop back to the array-part check
+    movl   VM_table_iter_depth(%r14), %eax
+    shl    $5, %eax
+    mov    VM_table_iters(%r14), %rdi
+    add    %rdi, %rax
+    mov    TI_table(%rax), %r10
+    mov    TBL_generation(%r10), %ecx
+    cmp    TI_start_gen(%rax), %ecx
+    jne    .Ltkv_exit
+    movl   TI_array_index(%rax), %ecx
+    cmpl   TBL_array_count(%r10), %ecx
+    jae    .Ltkv_hash
+    leal   1(%ecx), %edx
+    movl   %edx, TI_array_index(%rax)
+    mov    TBL_array_part(%r10), %rdi
+    mov    (%rdi,%rcx,8), %r12
+    movabs $TAG_NONE_ENC, %r11
+    cmp    %r11, %r12
+    je     .Ltkv_next_slot
+    # occupied slot after a hole: re-run the main array publish path
+    movl   VM_table_iter_depth(%r14), %eax
+    shl    $5, %eax
+    mov    VM_table_iters(%r14), %rdi
+    add    %rdi, %rax
+    mov    TI_array_index(%rax), %ecx
+    vcvtsi2sd %ecx, %xmm0, %xmm0
+    movl   4(%rbx), %ecx
+    mov    (%r15,%rcx,8), %r8
+    mov    %rsi, %r11
+    mov    %r8, %rdi
+    and    %r11, %rdi
+    cmp    %r11, %rdi
+    jne    1f
+    call   .Ldec_ref
+    movl   4(%rbx), %ecx
+1:  vaddsd .Lone(%rip), %xmm0, %xmm0
+    vmovq  %xmm0, %r8
+    mov    %r8, (%r15,%rcx,8)
+    movl   8(%rbx), %ecx
+    mov    (%r15,%rcx,8), %r8
+    mov    %rsi, %r11
+    mov    %r8, %rdi
+    and    %r11, %rdi
+    cmp    %r11, %rdi
+    jne    1f
+    call   .Ldec_ref
+    movl   8(%rbx), %ecx
+1:  mov    %r12, (%r15,%rcx,8)
+    mov    %rsi, %r11
+    mov    %r12, %r10
+    and    %r11, %r10
+    cmp    %r11, %r10
+    jne    1f
+    mov    %r12, %rdi
+    call   .Linc_ref
+1:  NEXTI
+.Ltkv_hash:
+    # hash part: the same bucket-walk the c handler runs, yielding key + value
+    mov    TBL_entries(%r10), %r11
+    test   %r11, %r11
+    jz     .Ltkv_exit                          # no hash part: pop + exit
+.Ltkv_hloop:
+    movl   TI_bucket_index(%rax), %ecx         # while (bi < cap || ce)
+    cmpl   TBL_capacity(%r10), %ecx
+    jl     .Ltkv_hbody
+    cmpq   $0, TI_current_entry(%rax)
+    jne    .Ltkv_hbody
+    jmp    .Ltkv_exit                          # scan finished: pop + exit
+.Ltkv_hbody:
+    cmpq   $0, TI_current_entry(%rax)
+    jne    .Ltkv_hyield
+    mov    (%r11,%rcx,8), %r8                  # ce = entries[bi]
+    mov    %r8, TI_current_entry(%rax)
+    incl   TI_bucket_index(%rax)               # bi++
+    jmp    .Ltkv_hloop
+.Ltkv_hyield:
+    mov    TI_current_entry(%rax), %r11        # entry
+    mov    TE_next(%r11), %r8
+    mov    %r8, TI_current_entry(%rax)         # advance the chain cursor
+    mov    TE_key(%r11), %r9                   # string key in r9: survives helpers
+    mov    TE_value(%r11), %r12                # value in r12: survives helpers
+    mov    %rsi, %r10                          # t is dead from here on
+    # publish key into regs[op0]: string keys are tagged, incref the new key first
+    mov    %r9, %rdi
+    and    %r10, %rdi
+    cmp    %r10, %rdi
+    jne    1f                                  # plain key: no incref (defensive)
+    mov    %r9, %rdi                           # the test clobbered rdi: reload
+    call   .Linc_ref
+1:  movl   4(%rbx), %ecx                       # key reg
+    mov    (%r15,%rcx,8), %r8                  # old key
+    mov    %rsi, %r11
+    mov    %r8, %rdi
+    and    %r11, %rdi
+    cmp    %r11, %rdi
+    jne    2f                                  # old key plain: no decref
+    mov    %r8, %rdi                           # the test clobbered rdi: reload
+    call   .Ldec_ref
+    movl   4(%rbx), %ecx                       # key reg reload after the call
+2:  mov    %r9, (%r15,%rcx,8)                   # slot = string key
+    # publish value into regs[op1]
+    mov    %r12, %rdi
+    and    %r10, %rdi
+    cmp    %r10, %rdi
+    jne    1f                                  # plain value: no incref
+    mov    %r12, %rdi                          # the test clobbered rdi: reload
+    call   .Linc_ref
+1:  movl   8(%rbx), %ecx                       # var (value) reg
+    mov    (%r15,%rcx,8), %r8                  # old value
+    mov    %rsi, %r11
+    mov    %r8, %rdi
+    and    %r11, %rdi
+    cmp    %r11, %rdi
+    jne    2f                                  # old plain: no decref
+    mov    %r8, %rdi                           # the test clobbered rdi: reload
+    call   .Ldec_ref
+    movl   8(%rbx), %ecx                       # var reg reload after the call
+2:  mov    %r12, (%r15,%rcx,8)                 # slot = value
+    NEXTI
+.Ltkv_exit:
+    # pop iterator frame and jump to exit_addr (op2)
+    subl   $1, VM_table_iter_depth(%r14)
+    movl   12(%rbx), %ecx                      # exit addr
+    shl    $4, %ecx
+    lea    (%rbp,%rcx), %rbx                   # code base cached in rbp
+    mov    (%rbx), %eax                # dispatch from the jump target
+    jmp    *(%r13,%rax,8)
+# OP_POP_ITER (58) / OP_POP_TABLE_ITER (59)
     .p2align 4
 .Lop_pop_iter:
     movb   $0, VM_asm_for_flags(%r14)      # popped frame: cached copy dies
@@ -5440,42 +5633,42 @@ EXT(vm_asm_opcode_table):
     .quad .Lop_for_next_loop       # 54
     .quad .Lop_table_iter_init     # 55
     .quad .Lop_table_iter_next     # 56
-    .quad .Lop_pop_iter            # 57
-    .quad .Lop_pop_table_iter      # 58
-    .quad .Lop_table_get           # 59
-    .quad .Lop_table_get_const     # 60
-    .quad .Lop_table_get_int       # 61
-    .quad .Lop_table_get_num       # 62
-    .quad .Lop_get_key_str         # 63
-    .quad .Lop_table_set           # 64
-    .quad .Lop_table_set_const     # 65
-    .quad .Lop_table_set_int       # 66
-    .quad .Lop_table_set_num       # 67
-    .quad .Lop_set_key_str         # 68
-    .quad .Lop_table_append        # 69
-    .quad .Lop_new_table           # 70
-    .quad .Lop_load_table          # 71
-    .quad .Lop_concat              # 72
-    .quad .Lop_and                 # 73
-    .quad .Lop_or                  # 74
-    .quad .Lop_push_arg            # 75
-    .quad .Lop_call                # 76
-    .quad .Lop_call_builtin        # 77
-    .quad .Lop_call_0              # 78
-    .quad .Lop_call_1              # 79
-    .quad .Lop_call_2              # 80
-    .quad .Lop_return              # 81
-    .quad .Lop_return_num          # 82
-    .quad .Lop_return_num_imm      # 83
-    .quad .Lop_return_bool         # 84
-    .quad .Lop_return_none         # 85
-    .quad .Lop_await               # 86
-    .quad .Lop_async_call_builtin  # 87
-    .quad .Lop_async_call          # 88
-    .quad .Lop_load_global         # 89
-    .quad .Lop_store_global        # 90
-    .quad .Lop_halt                # 91
-    .quad .Lop_bail             # 92
+    .quad .Lop_table_iter_next_kv  # 57
+    .quad .Lop_pop_iter            # 59
+    .quad .Lop_pop_table_iter      # 59
+    .quad .Lop_table_get           # 60
+    .quad .Lop_table_get_const     # 61
+    .quad .Lop_table_get_int       # 62
+    .quad .Lop_table_get_num       # 63
+    .quad .Lop_get_key_str         # 64
+    .quad .Lop_table_set           # 65
+    .quad .Lop_table_set_const     # 66
+    .quad .Lop_table_set_int       # 67
+    .quad .Lop_table_set_num       # 68
+    .quad .Lop_set_key_str         # 69
+    .quad .Lop_table_append        # 70
+    .quad .Lop_new_table           # 71
+    .quad .Lop_load_table          # 72
+    .quad .Lop_concat              # 73
+    .quad .Lop_and                 # 74
+    .quad .Lop_or                  # 75
+    .quad .Lop_push_arg            # 76
+    .quad .Lop_call                # 77
+    .quad .Lop_call_builtin        # 78
+    .quad .Lop_call_0              # 79
+    .quad .Lop_call_1              # 80
+    .quad .Lop_call_2              # 81
+    .quad .Lop_return              # 82
+    .quad .Lop_return_num          # 83
+    .quad .Lop_return_num_imm      # 84
+    .quad .Lop_return_bool         # 85
+    .quad .Lop_return_none         # 86
+    .quad .Lop_await               # 87
+    .quad .Lop_async_call_builtin  # 88
+    .quad .Lop_async_call          # 89
+    .quad .Lop_load_global         # 90
+    .quad .Lop_store_global        # 91
+    .quad .Lop_halt                # 92
     .quad .Lop_bail             # 93
     .quad .Lop_bail             # 94
     .quad .Lop_bail             # 95
@@ -5666,10 +5859,11 @@ EXT(vm_asm_gate_pairs):
     .quad 53,  .Lop_for_next,           .Lop_for_next_ngate
     .quad 54,  .Lop_for_next_loop,      .Lop_for_next_loop_ngate
     .quad 56,  .Lop_table_iter_next,    .Lop_table_iter_next_ngate
-    .quad 76,  .Lop_call,               .Lop_call_ngate
-    .quad 78,  .Lop_call_0,             .Lop_call_0_njit
-    .quad 79,  .Lop_call_1,             .Lop_call_1_njit
-    .quad 80,  .Lop_call_2,             .Lop_call_2_njit
+    .quad 57,  .Lop_table_iter_next_kv, .Lop_table_iter_next_kv_ngate
+    .quad 77,  .Lop_call,               .Lop_call_ngate
+    .quad 79,  .Lop_call_0,             .Lop_call_0_njit
+    .quad 80,  .Lop_call_1,             .Lop_call_1_njit
+    .quad 81,  .Lop_call_2,             .Lop_call_2_njit
     .quad -1,  0, 0
 # endif
 

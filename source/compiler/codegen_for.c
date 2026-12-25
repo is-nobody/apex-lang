@@ -833,12 +833,17 @@ void codegen_for_statement(CodeGenerator* cg, ASTNode* node) {
             LocalNumSnap table_entry = snap_numbers(cg);                           // snapshot before body
             int table_reg = codegen_expression(cg, node->for_stmt.start);          // evaluate table
             int var_reg = add_local(cg, node->for_stmt.var_name);                  // add loop variable
+            int key_reg = -1;                                                       // "for k, v in table": key register
+            if (node->for_stmt.key_name) {
+                key_reg = add_local(cg, node->for_stmt.key_name);                   // add key variable
+            }
 
             emit(cg, INST(OP_TABLE_ITER_INIT, table_reg, 0, 0), node->line);       // init iterator
 
             // pin table_reg across the body
             int pin_floor = table_reg + 1;
             if (pin_floor < var_reg + 1) pin_floor = var_reg + 1;
+            if (key_reg >= 0 && pin_floor < key_reg + 1) pin_floor = key_reg + 1;  // key must survive too
             if (pin_floor < prev_loop_floor) pin_floor = prev_loop_floor;
             cg->register_floor = pin_floor;
 
@@ -846,7 +851,11 @@ void codegen_for_statement(CodeGenerator* cg, ASTNode* node) {
             cg->loop_stack.continue_addr = loop_start;                             // set continue
 
             int iter_next_instr = bytecode_current_offset(cg->chunk);              // iter instruction
-            emit(cg, INST(OP_TABLE_ITER_NEXT, var_reg, 0, 0), node->line);         // get next item
+            if (key_reg >= 0) {                                                     // key-value iteration
+                emit(cg, INST(OP_TABLE_ITER_NEXT_KV, key_reg, var_reg, 0), node->line);  // get next key+value
+            } else {                                                               // value-only iteration
+                emit(cg, INST(OP_TABLE_ITER_NEXT, var_reg, 0, 0), node->line);     // get next item
+            }
 
             int saved_num_cache = cg->num_cache.count;                             // snapshot caches at loop entry
             int saved_str_cache = cg->str_cache.count;
@@ -862,7 +871,7 @@ void codegen_for_statement(CodeGenerator* cg, ASTNode* node) {
             emit(cg, INST(OP_JUMP, loop_start, 0, 0), node->line);                 // jump back
 
             int exit_addr = bytecode_current_offset(cg->chunk);                    // exit address
-            cg->chunk->code[iter_next_instr].operands[2] = exit_addr;              // patch exit
+            cg->chunk->code[iter_next_instr].operands[2] = exit_addr;              // patch exit (both variants)
             mark_jump_target(cg, exit_addr);                                       // record in bitset
 
             cg->for_scope_depth--;                                                  // exit for-scope

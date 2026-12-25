@@ -49,6 +49,7 @@ static uint64_t x86_pool_slot_value(int slot) {
         case X86_POOL_OP_POP_ITER:         return (uint64_t)(uintptr_t)&jit_op_pop_iter;
         case X86_POOL_OP_TABLE_ITER_INIT:  return (uint64_t)(uintptr_t)&jit_op_table_iter_init;
         case X86_POOL_OP_TABLE_ITER_NEXT:  return (uint64_t)(uintptr_t)&jit_op_table_iter_next;
+        case X86_POOL_OP_TABLE_ITER_NEXT_KV: return (uint64_t)(uintptr_t)&jit_op_table_iter_next_kv;
         case X86_POOL_OP_POP_TABLE_ITER:   return (uint64_t)(uintptr_t)&jit_op_pop_table_iter;
         case X86_POOL_OP_CALL:             return (uint64_t)(uintptr_t)&jit_op_call;
         case X86_POOL_OP_ASYNC_CALL:       return (uint64_t)(uintptr_t)&jit_op_async_call;

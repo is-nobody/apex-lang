@@ -288,7 +288,7 @@ static bool esc_writes_dest(Opcode op) {
         case OP_CALL: case OP_ASYNC_CALL:
         case OP_CALL_BUILTIN: case OP_ASYNC_CALL_BUILTIN:
         case OP_AWAIT: case OP_FOR_NEXT: case OP_FOR_NEXT_LOOP:
-        case OP_TABLE_ITER_NEXT:
+        case OP_TABLE_ITER_NEXT: case OP_TABLE_ITER_NEXT_KV:
             return true;                                   // operands[0] is a writer
         default:
             return false;                                  // branches / stores read
@@ -1490,7 +1490,7 @@ static bool vec_match_nest_reduce(BytecodeChunk* chunk, int entry_pc,
 // true when the op encodes a branch or loop control
 static bool jb_is_branch_op(Opcode op) {
     if (op == OP_JUMP || op == OP_JUMP_IF_FALSE || op == OP_FOR_NEXT ||
-        op == OP_FOR_NEXT_LOOP || op == OP_TABLE_ITER_NEXT ||
+        op == OP_FOR_NEXT_LOOP || op == OP_TABLE_ITER_NEXT || op == OP_TABLE_ITER_NEXT_KV ||
         op == OP_JUMP_MATCH_NUM || op == OP_JUMP_MATCH_STR ||
         op == OP_JUMP_MATCH_BOOL || op == OP_JUMP_MATCH_NONE)
         return true;

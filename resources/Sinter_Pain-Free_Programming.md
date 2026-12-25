@@ -3323,7 +3323,26 @@ Here, `result` becomes `"30 Dubai Alice "` (or some other order — key-value ta
 
 This is important: **key-value tables do not preserve insertion order.** If you insert `"name"` first and `"age"` second, you might get `"age"` before `"name"` when iterating. If you need a specific order, you should sort or restructure your data first.
 
-The key thing to remember: **for table iteration gives you the values, not the keys**. If you want the keys, Sinter provides ways to get them, but that's a topic for later.
+The key thing to remember: **plain table iteration gives you the values, not the keys**. When you need both, use the key-value form below.
+
+#### Iterating With Keys and Values Together
+If you want the key alongside each value, write **two variables** after `for`, separated by a comma:
+
+```sinter
+user = ["name" = "Alice", "age" = 30, "city" = "Dubai"]
+for key, value in user
+    // key is the string key, value is the value
+```
+
+For positional tables the key is the 1-based position:
+
+```sinter
+fruits = ["apple", "banana", "cherry"]
+for i, fruit in fruits
+    // i is 1, 2, 3; fruit is "apple", "banana", "cherry"
+```
+
+The two-variable form only works for table iteration. With one variable you get the values only, exactly as before.
 
 #### Iterating Over Mixed Tables
 If a table has both positional values and key-value pairs, iteration visits all of them. But the order is not guaranteed for the key-value part.

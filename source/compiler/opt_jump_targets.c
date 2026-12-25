@@ -63,7 +63,7 @@ void thread_jumps(CodeGenerator* cg) {
             slot = 0;
         } else if (in->opcode == OP_FOR_NEXT || in->opcode == OP_FOR_NEXT_LOOP) {
             slot = 1;
-        } else if (in->opcode == OP_TABLE_ITER_NEXT) {
+        } else if (in->opcode == OP_TABLE_ITER_NEXT || in->opcode == OP_TABLE_ITER_NEXT_KV) {
             slot = 2;
         } else {
             continue;

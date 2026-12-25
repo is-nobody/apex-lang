@@ -39,6 +39,8 @@ void jit_op_pop_iter(VM* vm);                                                   
 void jit_op_table_iter_init(VM* vm, Value tbl);                                             // OP_TABLE_ITER_INIT
 bool jit_op_table_iter_next(VM* vm, Value* var_dst);                                        // pops on exit
 bool jit_op_table_iter_next_keep(VM* vm, Value* var_dst);                                   // native-loop variant, no pop
+bool jit_op_table_iter_next_kv(VM* vm, Value* key_dst, Value* var_dst);                     // KV, pops on exit
+bool jit_op_table_iter_next_kv_keep(VM* vm, Value* key_dst, Value* var_dst);                // KV native-loop variant
 void jit_op_pop_table_iter(VM* vm);                                                         // OP_POP_TABLE_ITER
 void jit_op_call(VM* vm, Value* dst, int func_idx, int arg_count);                          // OP_CALL via coroutines
 void jit_op_async_call(VM* vm, Value* dst, int func_idx, int arg_count);                    // OP_ASYNC_CALL

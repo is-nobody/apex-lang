@@ -80,6 +80,7 @@ static bool is_pure_loop_instr(JITContext* ctx, int pc) {
         case OP_TABLE_SET_CONST:                             // interned string key, hash part
             return true;
         case OP_TABLE_ITER_NEXT:                             // loop entry for table iteration
+        case OP_TABLE_ITER_NEXT_KV:                          // loop entry for k,v iteration
             return true;
         case OP_TABLE_GET_KEY_STR:                           // fresh string key + get
         case OP_TABLE_SET_KEY_STR:                           // fresh string key + set
@@ -290,6 +291,7 @@ static bool function_is_initially_pure(JITContext* ctx, int func_idx) {
             case OP_TABLE_SET_KEY_STR: case OP_TABLE_APPEND:
             case OP_LOAD_GLOBAL: case OP_STORE_GLOBAL:        // globals
             case OP_TABLE_ITER_NEXT:                          // table-iteration entry
+            case OP_TABLE_ITER_NEXT_KV:                       // key-value iteration entry
             case OP_CALL: case OP_ASYNC_CALL:                 // coroutine-driven calls
                 break;
 
@@ -323,6 +325,7 @@ static bool op_is_basic_lowerable(Opcode op) {
         case OP_NEW_TABLE: case OP_LOAD_TABLE:
         case OP_FOR_INIT: case OP_FOR_NEXT: case OP_FOR_NEXT_LOOP:  // loops via helpers
         case OP_TABLE_ITER_INIT: case OP_TABLE_ITER_NEXT:
+        case OP_TABLE_ITER_NEXT_KV:
         case OP_POP_ITER: case OP_POP_TABLE_ITER:
         case OP_LOAD_GLOBAL: case OP_STORE_GLOBAL:                  // globals
         case OP_PUSH_ARG: case OP_CALL_BUILTIN:                     // builtins
@@ -370,6 +373,7 @@ static int branch_target_of(Instruction* inst) {
         case OP_FOR_NEXT_LOOP:                                      // body target in op2
             return inst->operands[1];
         case OP_TABLE_ITER_NEXT:                                    // exit address in op3
+        case OP_TABLE_ITER_NEXT_KV:                               // exit address in op3
             return inst->operands[2];
         default:
             return -1;                                              // not a branch
@@ -423,6 +427,7 @@ static bool loop_prefix_op_writes_dest(Opcode op) {
         case OP_ASYNC_CALL: case OP_AWAIT:
         case OP_FOR_NEXT: case OP_FOR_NEXT_LOOP:
         case OP_TABLE_ITER_NEXT:                         // loop var holds an element
+        case OP_TABLE_ITER_NEXT_KV:                     // loop key/value in op0/op1
             return true;                                         // destination is operands[0]
         default:
             return false;                                        // no frame destination
@@ -824,6 +829,16 @@ static void type_flow_analyze(JITContext* ctx, int func_idx, bool params_numeric
                 break;
             }
 
+            case OP_TABLE_ITER_NEXT_KV: {                       // kv iteration entry
+                tf_iter_d   = d;                                // key slot splits per edge
+                tf_iter_pre = tf_get(cur, d);                   // exit edge keeps the old key
+                if (tf_iter_pre == SP_UNASSIGNED) tf_iter_pre = SP_UNK;
+                tf_set(cur, d, SP_UNK);                         // body edge: key is unprovable
+                tf_set(cur, inst->operands[1], SP_UNK);         // value slot also unprovable
+                tf_iter_edges = true;                           // custom cfg edges below
+                break;
+            }
+
             case OP_POP_ITER:                                   // iterator frame cleanup
             case OP_POP_TABLE_ITER:
                 break;                                          // depth bookkeeping only
@@ -1157,6 +1172,7 @@ static bool infer_loop_entry_types(JITContext* ctx, int function_start,
 static bool is_loop_entry_op(Opcode op) {
     return op == OP_FOR_NEXT ||
            op == OP_TABLE_ITER_NEXT ||
+           op == OP_TABLE_ITER_NEXT_KV ||
            (op >= OP_JUMP_IF_EQ && op <= OP_JUMP_IF_NOT_NONE); // widened: includes imm and none variants
 }
 
@@ -1292,6 +1308,20 @@ static void analyze_loop_regs(JITContext* ctx, JitLoopInfo* info,
                 info->table.used     = true;                     // marks loop as table-touching
                 info->touches_tables = true;
                 break;
+            case OP_TABLE_ITER_NEXT_KV: {                        // key and value written each iteration
+                int kv = inst->operands[1];                       // value register (op1)
+                if (d >= 0 && d < 64) {
+                    pc_writes |= 1ULL << d;
+                    info->ref_writes |= 1ULL << d;               // key may be a heap string
+                }
+                if (kv >= 0 && kv < 64) {
+                    pc_writes |= 1ULL << kv;
+                    info->ref_writes |= 1ULL << kv;              // value may be heap-allocated
+                }
+                info->table.used     = true;                     // marks loop as table-touching
+                info->touches_tables = true;
+                break;
+            }
             case OP_LOAD_GLOBAL:                                 // d = dest, a = global idx
                 if (d >= 0 && d < 64) pc_writes |= 1ULL << d;
                 info->uses_globals = true;
@@ -1513,8 +1543,9 @@ static void analyze_loop_regs(JITContext* ctx, JitLoopInfo* info,
                 uint64_t g = guar[i] | writes_at[i];               // guaranteed after this pc
                 int tgt = branch_target_of(inst);                  // internal forward branch?
                 if ((inst->opcode == OP_FOR_NEXT ||                 // loop headers fall
-                     inst->opcode == OP_TABLE_ITER_NEXT) &&          // through into the
-                    pc == info->entry_pc)                            // body, no branch edge
+                     inst->opcode == OP_TABLE_ITER_NEXT ||           // through into the
+                     inst->opcode == OP_TABLE_ITER_NEXT_KV) &&      // body, no branch edge
+                    pc == info->entry_pc)                            // through into the
                     tgt = -1;
                 if (tgt > pc && tgt <= info->back_edge_pc) {       // forward internal edge
                     int t = tgt - info->entry_pc;
@@ -1826,13 +1857,15 @@ static void add_loop(JITContext* ctx, int function_start, int function_end,
 
 // checks whether a table-iter body uses no table ops beyond the loop iterator
 static bool table_iter_body_is_clean(BytecodeChunk* chunk, int entry, int back_edge) {
+    if (chunk->code[entry].opcode == OP_TABLE_ITER_NEXT_KV) return false;  // kv shape: no scalar native loop
     for (int pc = entry + 1; pc < back_edge; pc++) {               // skip entry instr itself
         Opcode op = chunk->code[pc].opcode;
         switch (op) {
             // rejects — rbx holds the iterated table's array_part for fast paths
             case OP_TABLE_GET_INT: case OP_TABLE_SET_INT:          // rbx would hold another table
             // rejects — nested iteration needs internal branches
-            case OP_TABLE_ITER_NEXT: case OP_TABLE_ITER_INIT:
+            case OP_TABLE_ITER_NEXT: case OP_TABLE_ITER_NEXT_KV:
+            case OP_TABLE_ITER_INIT:
                 return false;
             default:
                 break;                                             // helpers keep rbx/r12/r14/r15 intact
@@ -1937,6 +1970,9 @@ static void detect_loops_in_function(JITContext* ctx, int func_idx) {
             exit_pc = chunk->code[entry].operands[1];            // exit address in op2
             kind = JIT_LOOP_NUMERIC_FOR;
         } else if (entry_op == OP_TABLE_ITER_NEXT) {             // table iteration loop
+            exit_pc = chunk->code[entry].operands[2];            // exit address in op3
+            kind = JIT_LOOP_TABLE_ITER;
+        } else if (entry_op == OP_TABLE_ITER_NEXT_KV) {           // key-value iteration loop
             exit_pc = chunk->code[entry].operands[2];            // exit address in op3
             kind = JIT_LOOP_TABLE_ITER;
         } else if (is_loop_entry_op(entry_op)) {                 // classic condition-entry
@@ -2102,6 +2138,7 @@ static void detect_loops_in_function(JITContext* ctx, int func_idx) {
                 continue;
             }
             if (op == OP_TABLE_ITER_NEXT ||                      // nested table iter
+                op == OP_TABLE_ITER_NEXT_KV ||                   // nested kv iter
                 op == OP_JUMP_MATCH_NUM || op == OP_JUMP_MATCH_STR ||
                 op == OP_JUMP_MATCH_BOOL || op == OP_JUMP_MATCH_NONE) {
                 ok = false;                                      // nested loop or match dispatch

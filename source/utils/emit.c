@@ -418,6 +418,9 @@ static void emit_instruction(BytecodeChunk* chunk, int offset, FILE* out) {  // 
         case OP_TABLE_ITER_NEXT:                                  // advance table iterator
             REG(a); fputs("  " C_BLUE "exit" C_RESET "=" C_GRAY, out); fprintf(out, "%d" C_RESET, c);  // var exit=target
             break;
+        case OP_TABLE_ITER_NEXT_KV:                             // advance table iterator (key+value)
+            REG(a); fputs(" val=", out); REG(b); fputs("  " C_BLUE "exit" C_RESET "=" C_GRAY, out); fprintf(out, "%d" C_RESET, c);
+            break;
         case OP_POP_ITER:                                         // pop iterator on break
             break;
         case OP_POP_TABLE_ITER:                                   // pop iterator table on break

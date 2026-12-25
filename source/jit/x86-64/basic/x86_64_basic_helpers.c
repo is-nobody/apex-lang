@@ -195,6 +195,23 @@ void func_emit_iter_branch(X86FuncEmitState* st, uint64_t fn,
     st->did_flush = true;                                          // helper cleared the cache
 }
 
+// function tier: emits TABLE_ITER_NEXT_KV as a helper call writing key + value slots
+void func_emit_iter_branch_kv(X86FuncEmitState* st, uint64_t fn,
+                              int key_slot, int var_slot, int target_pc) {
+    CodeBuf* cb = st->cb;
+    x86_cache_flush(st->cache, cb);                                // spill before the call
+    emit_load_vm(st, BARG0);                                       // arg0 = vm
+    emit_lea_frame(cb, BARG1, key_slot);                           // arg1 = &frame[key]
+    emit_lea_frame(cb, BARG2, var_slot);                           // arg2 = &frame[value]
+    emit_call_helper(st, fn);                                      // al = continue?
+    x86_cache_clear(st->cache);                                    // callee clobbered all xmm
+    emit_u8(cb, 0x84); emit_u8(cb, 0xC0);                          // test al, al
+    emit_u8(cb, 0x0F); emit_u8(cb, 0x84);                          // jz rel32 -> exit target
+    x86_func_jump_fixup(st, cb->len, target_pc);                   // resolve against the label
+    emit_i32(cb, 0);                                               // rel32 placeholder
+    st->did_flush = true;                                          // helper cleared the cache
+}
+
 // basic tier: releases the value currently held by the destination slot
 void x86_func_emit_pre_decref(X86FuncEmitState* st) {
     CodeBuf* cb = st->cb;

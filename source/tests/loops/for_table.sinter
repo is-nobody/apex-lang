@@ -91,5 +91,48 @@ for_table_sum()
 for_table_nested()
 for_table_break_inside_numeric()
 
+
+// test: key-value iteration over array part yields 1-based numeric keys
+function for_table_kv_array()
+    result = ""
+    items = ["apple", "banana", "cherry"]
+    for k, v in items
+        result = "{result}{k}={v} "
+    assert_equal(result, "1=apple 2=banana 3=cherry ", "kv array iteration")
+
+// test: key-value iteration over string keys yields the keys themselves
+function for_table_kv_string_keys()
+    result = ""
+    data = ["name" = "Alice", "age" = 30]
+    count = 0
+    for key, value in data
+        count = count + 1
+    assert_equal(count, 2, "kv string-key count")
+
+// test: key-value iteration with break and continue
+function for_table_kv_break_continue()
+    total = 0
+    items = [1, 2, 3, 4, 5]
+    for i, n in items
+        if n == 3
+            continue
+        if n == 5
+            break
+        total = total + n * 10 + i
+    assert_equal(total, 77, "kv break/continue")
+
+// test: key-value iteration over empty table runs zero times
+function for_table_kv_empty()
+    count = 0
+    for k, v in []
+        count = count + 1
+    assert_equal(count, 0, "kv empty table")
+
+// execute all kv iteration test cases
+for_table_kv_array()
+for_table_kv_string_keys()
+for_table_kv_break_continue()
+for_table_kv_empty()
+
 // report completion of table for loop tests
 os.output("[PASS] loops/for_table.sinter")

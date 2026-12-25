@@ -101,6 +101,7 @@ bool stmt_references_local(ASTNode* node, const char* name) {
                    stmt_references_local(node->if_stmt.else_branch, name);
         case AST_FOR_STMT:
             if (node->for_stmt.var_name && strcmp(node->for_stmt.var_name, name) == 0) return true;
+            if (node->for_stmt.key_name && strcmp(node->for_stmt.key_name, name) == 0) return true;
             if (ast_references_local(node->for_stmt.start, name)) return true;
             if (ast_references_local(node->for_stmt.end, name)) return true;
             if (ast_references_local(node->for_stmt.step, name)) return true;

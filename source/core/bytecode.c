@@ -83,6 +83,7 @@ static const char* opcode_names[] = {
     [OP_FOR_NEXT_LOOP]      = "FOR_NEXT_LOOP",
     [OP_TABLE_ITER_INIT]    = "TABLE_ITER_INIT",
     [OP_TABLE_ITER_NEXT]    = "TABLE_ITER_NEXT",
+    [OP_TABLE_ITER_NEXT_KV] = "TABLE_ITER_NEXT_KV",
     [OP_POP_ITER]           = "POP_ITER",
     [OP_POP_TABLE_ITER]     = "POP_TABLE_ITER",
 

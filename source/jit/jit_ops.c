@@ -460,6 +460,62 @@ bool jit_op_table_iter_next_keep(VM* vm, Value* var_dst) {
     return table_iter_advance(vm, var_dst, false);                 // pop deferred to the caller
 }
 
+// shared core of the TABLE_ITER_NEXT_KV variants; writes key and value in one step
+static bool table_iter_advance_kv(VM* vm, Value* key_dst, Value* var_dst, bool pop_on_exit) {
+    TableIterState* iter = &vm->table_iters[vm->table_iter_depth]; // current iterator state
+    Table* t = iter->table;                                        // fetch table pointer
+    if (t == NULL) {                                               // empty or invalid table
+        if (pop_on_exit) vm->table_iter_depth--;                   // pop iterator frame
+        return false;                                              // iteration ended
+    }
+    if (t->generation != iter->start_generation) {                 // mutated during iteration
+        if (pop_on_exit) vm->table_iter_depth--;                   // bail out cleanly
+        return false;                                              // iteration ended
+    }
+    while (iter->array_index < t->array_count) {                   // iterate over array part
+        int idx = iter->array_index++;                             // current index, then advance
+        if (!IS_NONE(t->array_part[idx])) {                        // slot is occupied
+            value_decref(*key_dst);                                // release old key
+            *key_dst = MAKE_NUMBER(idx + 1);                       // array key is the 1-based position
+            value_decref(*var_dst);                                // release old value in var
+            *var_dst = t->array_part[idx];                         // store the element
+            value_incref(*var_dst);                                // bump refcount for stored value
+            return true;                                           // body should run
+        }
+    }
+    while (iter->bucket_index < t->capacity) {                     // iterate over hash part
+        if (t->entries == NULL) {                                  // no hash part allocated
+            if (pop_on_exit) vm->table_iter_depth--;               // pop iterator frame
+            return false;                                          // iteration ended
+        }
+        if (iter->current_entry == NULL) {                         // advance to next bucket
+            iter->current_entry = t->entries[iter->bucket_index++];
+            continue;                                              // retry with the new entry
+        }
+        TableEntry* entry = iter->current_entry;                   // current entry
+        iter->current_entry = entry->next;                         // advance within the chain
+        value_decref(*key_dst);                                    // release old key
+        *key_dst = entry->key;                                     // store the string key
+        value_incref(*key_dst);                                    // bump refcount for stored key
+        value_decref(*var_dst);                                    // release old value in var
+        *var_dst = entry->value;                                   // store the value
+        value_incref(*var_dst);                                    // bump refcount for stored value
+        return true;                                               // body should run
+    }
+    if (pop_on_exit) vm->table_iter_depth--;                       // no more entries, pop frame
+    return false;                                                  // iteration ended
+}
+
+// OP_TABLE_ITER_NEXT_KV: advance the iterator, pop the frame when it ends
+bool jit_op_table_iter_next_kv(VM* vm, Value* key_dst, Value* var_dst) {
+    return table_iter_advance_kv(vm, key_dst, var_dst, true);      // interpreter semantics
+}
+
+// native-loop variant; the vm-side hook pops the frame at exit
+bool jit_op_table_iter_next_kv_keep(VM* vm, Value* key_dst, Value* var_dst) {
+    return table_iter_advance_kv(vm, key_dst, var_dst, false);      // pop deferred to the caller
+}
+
 // OP_POP_TABLE_ITER: pop one table iterator frame if any exist
 void jit_op_pop_table_iter(VM* vm) {
     if (vm->table_iter_depth >= 0) vm->table_iter_depth--;         // pop if non-negative

@@ -30,6 +30,7 @@ void emit_lea_frame(CodeBuf* cb, int dst, int slot);
 void func_emit_running_check(X86FuncEmitState* st);
 void loop_emit_running_check(X86LoopBodyState* st);
 void func_emit_iter_branch(X86FuncEmitState* st, uint64_t fn, int var_slot, int target_pc, bool jump_on_true);
+void func_emit_iter_branch_kv(X86FuncEmitState* st, uint64_t fn, int key_slot, int var_slot, int target_pc);
 size_t func_emit_tagged_branch(X86FuncEmitState* st, int reg, uint8_t jcc);
 void func_drop_slot_cache(X86FuncEmitState* st, int slot);
 void func_emit_owned_store_body(X86FuncEmitState* st, int v_reg, int new_slot);

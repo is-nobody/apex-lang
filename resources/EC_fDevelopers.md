@@ -832,6 +832,7 @@ Sinter gives you the `for` loop with three different syntaxes to handle all thes
 |-----------------------|--------------------------------|------------------|
 | `for r = start, end`  | You know the exact range       | `for r = 1, 5`   |
 | `for v in table`      | Iterate over table items       | `for v in table` |
+| `for k, v in table`  | Iterate over keys and values   | `for k, v in t`  |
 | `for c == true`       | Repeat while condition is true | `for c == true`  |
 
 ### Blocks and Scoping
@@ -892,6 +893,20 @@ fruits = ["apple", "banana", "cherry"]
 for fruit in fruits
     os.output(fruit)
 ```
+
+### Key-Value Iteration
+When you also need the key, put two variables after `for` separated by a comma:
+
+```sinter
+import os
+
+user = ["name" = "Alice", "age" = 30]
+
+for key, value in user
+    os.output("{key} = {value}")
+```
+
+For positional items the key is the 1-based index; for `"key" = value` pairs the key is the string key itself.
 
 ## 5.3 For Condition
 When you don't know how many times you need to repeat, use a condition loop. As long as the condition is `true`, the loop keeps running.

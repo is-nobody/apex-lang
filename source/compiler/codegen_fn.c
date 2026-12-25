@@ -126,6 +126,7 @@ static void collect_local_names(CodeGenerator* cg, ASTNode* node) {
             break;
         case AST_FOR_STMT:
             if (node->for_stmt.var_name) add_local(cg, node->for_stmt.var_name);  // loop var is a local
+            if (node->for_stmt.key_name) add_local(cg, node->for_stmt.key_name);  // key var is a local too
             collect_local_names(cg, node->for_stmt.start);                  // walk range start
             collect_local_names(cg, node->for_stmt.end);                    // walk range end
             collect_local_names(cg, node->for_stmt.step);                   // walk range step

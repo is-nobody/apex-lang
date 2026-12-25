@@ -679,6 +679,9 @@ bool slot_read_before_write(BytecodeChunk* chunk, int pc_after, int end, int s) 
             case OP_TABLE_ITER_NEXT:                             // old var value is released
                 reads = (d == s);
                 break;
+            case OP_TABLE_ITER_NEXT_KV:                          // old key and value released
+                reads = (d == s || a == s);
+                break;
             case OP_STORE_GLOBAL:                                // source value register
                 reads = (d == s);
                 break;

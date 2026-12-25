@@ -45,6 +45,7 @@ int branch_target_of(Instruction* inst) {
         case OP_FOR_NEXT_LOOP:                                      // body target in op2
             return inst->operands[1];
         case OP_TABLE_ITER_NEXT:                                    // exit address in op3
+        case OP_TABLE_ITER_NEXT_KV:                                 // exit address in op3
             return inst->operands[2];
         default:
             return -1;                                              // not a branch
@@ -144,6 +145,7 @@ static uint64_t nonref_transfer(BytecodeChunk* chunk, int pc, int end, uint64_t 
         case OP_TABLE_GET_CONST: case OP_TABLE_GET_KEY_STR:
         case OP_LOAD_GLOBAL:
         case OP_TABLE_ITER_NEXT:                                     // element unknown; exit keeps old
+        case OP_TABLE_ITER_NEXT_KV:                                  // key slot unknown; exit keeps old
             return in & ~(1ULL << d);
         case OP_FOR_NEXT: case OP_FOR_NEXT_LOOP:
             return in;                                               // number on entry, old value on zero-trip exit
@@ -192,6 +194,7 @@ static uint64_t mustref_transfer(BytecodeChunk* chunk, int pc, int end, uint64_t
         case OP_TABLE_GET_CONST: case OP_TABLE_GET_KEY_STR:
         case OP_LOAD_GLOBAL:
         case OP_TABLE_ITER_NEXT:
+        case OP_TABLE_ITER_NEXT_KV:
         case OP_FOR_NEXT: case OP_FOR_NEXT_LOOP:
             return in & ~(1ULL << d);
         default:
@@ -481,6 +484,12 @@ static void pure_use_def_masks(Instruction* inst, uint64_t* use, uint64_t* def) 
         case OP_TABLE_ITER_NEXT:                                 // var reg rewritten
             USE_BIT(d); DEF_BIT(d);
             break;
+        case OP_TABLE_ITER_NEXT_KV: {                            // key and value regs rewritten
+            int kv = inst->operands[1];                          // value register (op1)
+            USE_BIT(d); DEF_BIT(d);                              // key register (op0)
+            USE_BIT(kv); DEF_BIT(kv);
+            break;
+        }
         case OP_CALL: case OP_ASYNC_CALL:                        // coroutine calls: args staged
             DEF_BIT(d);
             break;
@@ -693,6 +702,12 @@ static void basic_use_def_masks(Instruction* inst, uint64_t* use, uint64_t* def)
         case OP_TABLE_ITER_NEXT:                                 // var reg rewritten
             USE_BIT(d); DEF_BIT(d);
             break;
+        case OP_TABLE_ITER_NEXT_KV: {                            // key and value regs rewritten
+            int kv = inst->operands[1];                          // value register (op1)
+            USE_BIT(d); DEF_BIT(d);                              // key register (op0)
+            USE_BIT(kv); DEF_BIT(kv);
+            break;
+        }
         case OP_POP_ITER: case OP_POP_TABLE_ITER:                // depth bookkeeping only
             break;
         case OP_CALL_0:                                          // writes d
@@ -815,7 +830,8 @@ bool body_has_loop_opcodes(BytecodeChunk* chunk, int start, int end) {
         switch (chunk->code[pc].opcode) {
             case OP_FOR_INIT: case OP_FOR_NEXT: case OP_FOR_NEXT_LOOP:
             case OP_POP_ITER:
-            case OP_TABLE_ITER_INIT: case OP_TABLE_ITER_NEXT: case OP_POP_TABLE_ITER:
+            case OP_TABLE_ITER_INIT: case OP_TABLE_ITER_NEXT: case OP_TABLE_ITER_NEXT_KV:
+            case OP_POP_TABLE_ITER:
                 return true;                                         // pushes / pops iterator frames
             default:
                 break;                                               // callee-driven changes restore themselves
@@ -834,7 +850,8 @@ int count_vm_sites(BytecodeChunk* chunk, int start, int end, bool basic_mode) {
             case OP_TABLE_APPEND: case OP_LOAD_GLOBAL: case OP_STORE_GLOBAL:
             case OP_FOR_INIT: case OP_FOR_NEXT: case OP_FOR_NEXT_LOOP:
             case OP_POP_ITER: case OP_TABLE_ITER_INIT: case OP_TABLE_ITER_NEXT:
-            case OP_POP_TABLE_ITER: case OP_CALL: case OP_ASYNC_CALL:
+            case OP_TABLE_ITER_NEXT_KV: case OP_POP_TABLE_ITER:
+            case OP_CALL: case OP_ASYNC_CALL:
             case OP_PUSH_ARG: case OP_CALL_BUILTIN: case OP_ASYNC_CALL_BUILTIN:
                 n++;                                                 // basic lowering passes the vm
                 break;
